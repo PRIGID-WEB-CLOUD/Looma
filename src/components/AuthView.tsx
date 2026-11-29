@@ -436,99 +436,161 @@ export function AuthView({
   };
 
   return (
-    <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-blue-50/60 via-slate-50 to-slate-100 dark:from-slate-900 dark:via-slate-950 dark:to-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-center relative overflow-hidden transition-colors py-8 px-4 sm:px-6">
-      {/* Ambient Glow Effects */}
-      <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[350px] bg-blue-400/10 dark:bg-blue-600/10 blur-[120px] rounded-full pointer-events-none" />
-      <div className="absolute bottom-10 right-10 w-[400px] h-[300px] bg-indigo-400/10 dark:bg-indigo-600/10 blur-[100px] rounded-full pointer-events-none" />
+    <div className="min-h-[100dvh] w-full bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 grid grid-cols-1 lg:grid-cols-12 transition-colors">
+      {/* Desktop Full-Height Editorial Brand Panel */}
+      <aside
+        data-testid="auth-hero-logo-panel"
+        aria-label="Looma community highlights"
+        className="hidden lg:flex lg:col-span-5 min-h-[100dvh] bg-slate-950 dark:bg-slate-900 text-white border-r border-slate-200 dark:border-slate-800 px-12 xl:px-16 py-10 flex-col justify-between relative overflow-hidden"
+      >
+        <div className="pointer-events-none absolute -top-24 -left-24 w-96 h-96 rounded-full bg-blue-600/15 blur-[110px]" />
+        <div className="pointer-events-none absolute -bottom-24 -right-24 w-80 h-80 rounded-full bg-sky-500/10 blur-[100px]" />
 
-      {/* Main Responsive Auth Canvas */}
-      <main className="w-full max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch relative z-10">
-        {/* Editorial Visual Column */}
-        <section
-          aria-label="Looma community highlights"
-          className="lg:col-span-5 rounded-3xl overflow-hidden border border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/80 backdrop-blur-xl shadow-2xl shadow-slate-200/50 dark:shadow-none flex flex-col justify-between"
-        >
-          <div
-            data-testid="auth-hero-logo-panel"
-            className="relative px-6 py-8 sm:py-10 bg-gradient-to-b from-blue-50/50 to-transparent dark:from-slate-900 dark:to-slate-950 border-b border-slate-200/60 dark:border-slate-800/60 flex flex-col items-start justify-between gap-6 overflow-hidden"
-          >
-            <div className="w-full flex items-center justify-center py-3">
-              <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-800 shadow-lg shadow-blue-500/10 border border-slate-200/60 dark:border-slate-700/60">
-                <LoomaLogoMark size="hero" />
-              </div>
-            </div>
-            <div className="w-full text-center sm:text-left">
-              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 border border-blue-200/60 dark:border-blue-800/60 mb-3">
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>Secure Authentication Suite</span>
+        {/* Top Brand Wordmark */}
+        <div className="relative z-10 flex items-center gap-3">
+          <LoomaLogoMark size="md" />
+          <span className="font-display text-xl font-bold tracking-tight text-white">
+            Looma
+          </span>
+        </div>
+
+        {/* Center Editorial Statement & Highlights */}
+        <div className="relative z-10 my-auto py-12 space-y-10 max-w-md">
+          <div className="space-y-3">
+            <p className="text-xs font-medium text-sky-400 tracking-wide">
+              Community &amp; Creator Network
+            </p>
+            <h2 className="font-display text-3xl xl:text-[2.25rem] font-bold text-white tracking-tight leading-[1.15] text-balance">
+              {isSignIn
+                ? 'Pick up right where your conversations left off.'
+                : 'Publish notes, connect in chat, and follow studios.'}
+            </h2>
+            <p className="text-sm text-slate-400 leading-relaxed">
+              One account for your feed, real-time messaging, creator profiles, and marketplace storefronts.
+            </p>
+          </div>
+
+          <ol className="space-y-6 border-t border-white/10 pt-8">
+            <li className="flex items-start gap-4">
+              <span className="font-mono text-xs font-semibold text-sky-400 tabular-nums pt-0.5 shrink-0">
+                01.
               </span>
-              <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-                {isSignIn
-                  ? 'Pick up right where your conversations left off.'
-                  : 'Publish notes, connect in chat, and follow studios.'}
-              </h2>
-            </div>
+              <div>
+                <p className="text-sm font-semibold text-white">Live Social Feed</p>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Share photography, studio updates, comments, and stories with instant media optimization.
+                </p>
+              </div>
+            </li>
+            <li className="flex items-start gap-4">
+              <span className="font-mono text-xs font-semibold text-sky-400 tabular-nums pt-0.5 shrink-0">
+                02.
+              </span>
+              <div>
+                <p className="text-sm font-semibold text-white">Direct &amp; Group Messaging</p>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Message creators 1-on-1 or collaborate in studio channels with real-time notifications.
+                </p>
+              </div>
+            </li>
+            <li className="flex items-start gap-4">
+              <span className="font-mono text-xs font-semibold text-sky-400 tabular-nums pt-0.5 shrink-0">
+                03.
+              </span>
+              <div>
+                <p className="text-sm font-semibold text-white">Seamless Sign-In</p>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Continue with Google, Apple ID, or email and password across every device.
+                </p>
+              </div>
+            </li>
+          </ol>
+        </div>
+
+        {/* Quiet Editorial Footer */}
+        <div className="relative z-10 pt-6 border-t border-white/10 flex items-center justify-between text-xs text-slate-400">
+          <span>&copy; {new Date().getFullYear()} Looma</span>
+          <div className="flex items-center gap-2">
+            <a
+              href="/terms"
+              onClick={(e) => {
+                e.preventDefault();
+                openLegal('terms');
+              }}
+              className="hover:text-white transition-colors"
+            >
+              Terms
+            </a>
+            <span aria-hidden="true">&middot;</span>
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                e.preventDefault();
+                openLegal('privacy');
+              }}
+              className="hover:text-white transition-colors"
+            >
+              Privacy
+            </a>
+            <span aria-hidden="true">&middot;</span>
+            <a
+              href="/guidelines"
+              onClick={(e) => {
+                e.preventDefault();
+                openLegal('guidelines');
+              }}
+              className="hover:text-white transition-colors"
+            >
+              Guidelines
+            </a>
           </div>
+        </div>
+      </aside>
 
-          <div className="hidden lg:flex p-6 sm:p-8 flex-1 flex-col justify-between gap-6">
-            <div className="space-y-5 text-sm text-slate-600 dark:text-slate-300">
-              <div className="flex gap-4 items-start">
-                <div className="w-7 h-7 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 font-bold text-xs flex items-center justify-center shrink-0 border border-blue-200/60 dark:border-blue-800/60">
-                  01
-                </div>
-                <div>
-                  <p className="font-semibold text-slate-900 dark:text-white">Live Social Feed</p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                    Infinite scroll stream with photo compression, comments, likes, and creator profiles.
-                  </p>
-                </div>
-              </div>
-              <div className="flex gap-4 items-start">
-                <div className="w-7 h-7 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 font-bold text-xs flex items-center justify-center shrink-0 border border-blue-200/60 dark:border-blue-800/60">
-                  02
-                </div>
-                <div>
-                  <p className="font-semibold text-slate-900 dark:text-white">Instant Direct & Group Chat</p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                    Message creators 1-on-1 or collaborate in studio channels with instant notifications.
-                  </p>
-                </div>
-              </div>
-              <div className="flex gap-4 items-start">
-                <div className="w-7 h-7 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 font-bold text-xs flex items-center justify-center shrink-0 border border-blue-200/60 dark:border-blue-800/60">
-                  03
-                </div>
-                <div>
-                  <p className="font-semibold text-slate-900 dark:text-white">Google, Apple & Email Auth</p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                    Secure sign in with Google OAuth, Apple ID, or Email and password.
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-400 dark:text-slate-500 font-medium">
-              <span>Firebase Auth &amp; Firestore</span>
-              <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            </div>
+      {/* Full-Screen Auth Form Surface (Mobile 100vw x 100dvh, Desktop Full-Height Right Pane) */}
+      <main
+        aria-label={isSignIn ? 'Sign in form' : 'Create account form'}
+        className="col-span-1 lg:col-span-7 min-h-[100dvh] w-full flex flex-col justify-between bg-white dark:bg-slate-950"
+      >
+        {/* Top Bar: Brand on Mobile, Subtle Mode Link on Desktop */}
+        <header className="w-full px-5 sm:px-10 lg:px-14 xl:px-20 pt-5 sm:pt-7 pb-2 flex items-center justify-between gap-4">
+          <div className="flex lg:hidden items-center gap-2.5">
+            <LoomaLogoMark size="md" />
+            <span className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white">
+              Looma
+            </span>
           </div>
-        </section>
+          <div className="hidden lg:block" aria-hidden="true" />
+          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <span className="hidden sm:inline">
+              {isSignIn ? 'New to Looma?' : 'Already have an account?'}
+            </span>
+            <button
+              type="button"
+              onClick={() => switchMode(isSignIn ? 'signup' : 'signin')}
+              className="min-h-[40px] px-2.5 font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap shrink-0"
+            >
+              {isSignIn ? 'Create an account' : 'Sign in instead'}
+            </button>
+          </div>
+        </header>
 
-        {/* Auth Form Column */}
-        <section
-          aria-label={isSignIn ? 'Sign in form' : 'Create account form'}
-          className="lg:col-span-7 rounded-3xl border border-slate-200/80 dark:border-slate-800/80 bg-white/90 dark:bg-slate-900/90 backdrop-blur-xl p-6 sm:p-10 shadow-2xl shadow-slate-200/50 dark:shadow-none flex flex-col justify-between"
-        >
-          <div className="space-y-6">
+        {/* Centered Full-Screen Form Content */}
+        <div className="flex-1 flex flex-col justify-center w-full px-5 sm:px-10 lg:px-14 xl:px-20 py-6 sm:py-10">
+          <div className="w-full max-w-lg mx-auto space-y-6">
             {/* Mode Switcher */}
-            <div className="flex items-center gap-1.5 p-1 rounded-2xl bg-slate-100/80 dark:bg-slate-800/80 border border-slate-200/60 dark:border-slate-700/60 w-full sm:w-fit">
+            <div
+              role="group"
+              aria-label="Authentication mode"
+              className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 w-full"
+            >
               <button
                 type="button"
                 aria-pressed={isSignIn}
                 onClick={() => switchMode('signin')}
-                className={`flex-1 sm:flex-initial min-h-[42px] px-6 rounded-xl text-xs font-semibold transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                className={`min-h-[44px] px-4 rounded-lg text-xs sm:text-sm font-semibold transition-colors duration-150 cursor-pointer whitespace-nowrap ${
                   isSignIn
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-md shadow-slate-200/50 dark:shadow-none border border-slate-200/50 dark:border-slate-700/50'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
@@ -538,9 +600,9 @@ export function AuthView({
                 type="button"
                 aria-pressed={!isSignIn}
                 onClick={() => switchMode('signup')}
-                className={`flex-1 sm:flex-initial min-h-[42px] px-6 rounded-xl text-xs font-semibold transition-all duration-200 cursor-pointer whitespace-nowrap ${
+                className={`min-h-[44px] px-4 rounded-lg text-xs sm:text-sm font-semibold transition-colors duration-150 cursor-pointer whitespace-nowrap ${
                   !isSignIn
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-md shadow-slate-200/50 dark:shadow-none border border-slate-200/50 dark:border-slate-700/50'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
@@ -550,10 +612,10 @@ export function AuthView({
 
             {/* Heading */}
             <div>
-              <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
+              <h1 className="font-display text-2xl sm:text-3xl lg:text-[2rem] font-bold tracking-tight text-slate-900 dark:text-white text-balance">
                 {isSignIn ? 'Welcome back to Looma' : 'Create your Looma account'}
               </h1>
-              <p className="text-sm text-slate-600 dark:text-slate-400 mt-2 leading-relaxed">
+              <p className="text-sm sm:text-[15px] text-slate-600 dark:text-slate-400 mt-2 leading-relaxed">
                 {isSignIn
                   ? 'Sign in with Google, Apple, or Email to access your feed, messages, and profile.'
                   : 'Create your Looma member profile to get started.'}
@@ -646,7 +708,7 @@ export function AuthView({
                           const ok = await onCheckVerified();
                           if (ok) onContinueAuthenticated();
                         }}
-                        className="flex-1 min-h-[44px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-blue-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                        className="flex-1 min-h-[44px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-blue-500 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 whitespace-nowrap"
                       >
                         <RefreshCw className={`w-4 h-4 ${authLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
                         <span>I&apos;ve Verified — Continue</span>
@@ -669,7 +731,7 @@ export function AuthView({
                             // authError is already updated in store
                           }
                         }}
-                        className="min-h-[44px] px-4 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-amber-950/60 cursor-pointer disabled:opacity-60"
+                        className="min-h-[44px] px-4 rounded-xl border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-semibold text-amber-800 dark:text-amber-200 hover:bg-amber-50 dark:hover:bg-amber-950/60 cursor-pointer disabled:opacity-60 whitespace-nowrap"
                       >
                         Resend Verification Email
                       </button>
@@ -678,7 +740,7 @@ export function AuthView({
                     <button
                       type="button"
                       onClick={onLogout}
-                      className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
+                      className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                     >
                       <LogOut className="w-4 h-4" aria-hidden="true" />
                       <span>Sign Out</span>
@@ -686,7 +748,7 @@ export function AuthView({
                   </div>
                 </div>
               ) : (
-                <div className="p-4 rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 space-y-4">
+                <div className="p-4 sm:p-5 rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/70 dark:bg-emerald-950/30 space-y-4">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
                       <Avatar
@@ -699,7 +761,7 @@ export function AuthView({
                           {profile.displayName || firebaseUser.displayName}
                         </p>
                         <p className="text-xs text-slate-600 dark:text-slate-400 truncate">
-                          {firebaseUser.email} · Connected via Firebase Auth
+                          {firebaseUser.email}
                         </p>
                       </div>
                     </div>
@@ -713,7 +775,7 @@ export function AuthView({
                     <button
                       type="button"
                       onClick={onContinueAuthenticated}
-                      className="flex-1 min-h-[44px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-blue-500 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                      className="flex-1 min-h-[48px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-blue-500 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
                     >
                       <span>Continue to Looma</span>
                       <ArrowRight className="w-4 h-4" aria-hidden="true" />
@@ -721,7 +783,7 @@ export function AuthView({
                     <button
                       type="button"
                       onClick={onLogout}
-                      className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
+                      className="min-h-[48px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                     >
                       <LogOut className="w-4 h-4" aria-hidden="true" />
                       <span>Sign Out</span>
@@ -739,9 +801,9 @@ export function AuthView({
                       type="button"
                       disabled={authLoading || (!isSignIn && !registrationsOpen)}
                       onClick={handleGoogleAction}
-                      className="w-full min-h-[48px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600 text-white font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                      className="w-full min-h-[50px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600 text-white font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
                     >
-                      <span className="w-6 h-6 rounded-full bg-white flex items-center justify-center">
+                      <span className="w-6 h-6 rounded-full bg-white flex items-center justify-center shrink-0">
                         <GoogleMark />
                       </span>
                       <span>
@@ -757,7 +819,7 @@ export function AuthView({
                       type="button"
                       disabled={authLoading || (!isSignIn && !registrationsOpen)}
                       onClick={handleAppleAction}
-                      className="w-full min-h-[48px] px-5 rounded-xl bg-black hover:bg-slate-900 dark:bg-white dark:hover:bg-slate-200 dark:text-slate-900 text-white font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                      className="w-full min-h-[50px] px-5 rounded-xl bg-slate-950 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-200 dark:text-slate-950 text-white font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
                     >
                       <AppleMark />
                       <span>
@@ -769,6 +831,12 @@ export function AuthView({
                       </span>
                     </button>
 
+                    <div className="relative py-1 flex items-center gap-3" aria-hidden="true">
+                      <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+                      <span className="text-xs text-slate-400 dark:text-slate-500 font-medium">or</span>
+                      <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+                    </div>
+
                     <button
                       type="button"
                       disabled={authLoading || (!isSignIn && !registrationsOpen)}
@@ -777,9 +845,9 @@ export function AuthView({
                         setConsentErrorHighlight(false);
                         setUseEmailForm(true);
                       }}
-                      className="w-full min-h-[48px] px-5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-900 text-slate-800 dark:text-slate-200 font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                      className="w-full min-h-[50px] px-5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-900 dark:text-slate-100 font-semibold text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
                     >
-                      <Mail className="w-4 h-4 text-slate-500" aria-hidden="true" />
+                      <Mail className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />
                       <span>
                         {isSignIn
                           ? 'Continue with Email & Password'
@@ -792,9 +860,9 @@ export function AuthView({
                     onSubmit={handlePasswordResetSubmit}
                     noValidate
                     data-testid="password-reset-form"
-                    className="space-y-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 sm:p-5"
+                    className="space-y-4 pt-1"
                   >
-                    <div className="flex items-start gap-2.5">
+                    <div className="flex items-start gap-2.5 pb-1">
                       <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" aria-hidden="true" />
                       <div>
                         <p className="text-sm font-bold text-slate-900 dark:text-white">
@@ -809,7 +877,7 @@ export function AuthView({
                     <div>
                       <label
                         htmlFor="auth-reset-email"
-                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
                       >
                         Account Email
                       </label>
@@ -820,27 +888,27 @@ export function AuthView({
                         onChange={(e) => setResetEmail(e.target.value)}
                         placeholder="you@example.com"
                         required
-                        className="w-full min-h-[44px] px-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        className="w-full min-h-[48px] px-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent"
                       />
                     </div>
 
                     {resetNotice && (
                       <p
                         role="status"
-                        className="text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-xl px-3 py-2.5"
+                        className="text-xs font-medium text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 rounded-xl px-3.5 py-2.5"
                       >
                         {resetNotice}
                       </p>
                     )}
 
-                    <div className="flex items-center gap-2.5">
+                    <div className="flex items-center gap-3 pt-1">
                       <button
                         type="submit"
                         disabled={resetSending}
-                        className="flex-1 min-h-[44px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                        className="flex-1 min-h-[48px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 whitespace-nowrap"
                       >
                         <span>{resetSending ? 'Sending link...' : 'Send Reset Link'}</span>
-                        <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                        <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
                       </button>
                       <button
                         type="button"
@@ -849,7 +917,7 @@ export function AuthView({
                           setResetNotice(null);
                           setShowPasswordReset(false);
                         }}
-                        className="min-h-[44px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        className="min-h-[48px] px-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs sm:text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
                       >
                         Back to Sign In
                       </button>
@@ -861,7 +929,7 @@ export function AuthView({
                       <div>
                         <label
                           htmlFor="auth-display-name"
-                          className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                          className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
                         >
                           Display Name
                         </label>
@@ -872,7 +940,7 @@ export function AuthView({
                           onChange={(e) => setDisplayName(e.target.value)}
                           placeholder="e.g. Maya Lin"
                           required
-                          className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                          className="w-full min-h-[48px] px-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent"
                         />
                       </div>
                     )}
@@ -880,7 +948,7 @@ export function AuthView({
                     <div>
                       <label
                         htmlFor="auth-email"
-                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5"
                       >
                         Email Address
                       </label>
@@ -891,12 +959,12 @@ export function AuthView({
                         onChange={(e) => setEmail(e.target.value)}
                         placeholder="you@example.com"
                         required
-                        className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        className="w-full min-h-[48px] px-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent"
                       />
                     </div>
 
                     <div>
-                      <div className="flex items-center justify-between gap-2 mb-1">
+                      <div className="flex items-center justify-between gap-2 mb-1.5">
                         <label
                           htmlFor="auth-password"
                           className="block text-xs font-semibold text-slate-700 dark:text-slate-300"
@@ -926,20 +994,20 @@ export function AuthView({
                         placeholder="••••••••"
                         required
                         minLength={6}
-                        className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                        className="w-full min-h-[48px] px-4 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600 focus:border-transparent"
                       />
                     </div>
 
                     {renderSignupConsentFieldset('email')}
 
-                    <div className="flex items-center gap-2.5 pt-1">
+                    <div className="flex items-center gap-3 pt-1">
                       <button
                         type="submit"
                         disabled={authLoading || (!isSignIn && !registrationsOpen)}
-                        className="flex-1 min-h-[46px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                        className="flex-1 min-h-[50px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap"
                       >
                         <span>{authLoading ? 'Please wait...' : isSignIn ? 'Sign In' : 'Create Account'}</span>
-                        <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                        <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
                       </button>
                       <button
                         type="button"
@@ -949,7 +1017,7 @@ export function AuthView({
                           setShowPasswordReset(false);
                           setUseEmailForm(false);
                         }}
-                        className="min-h-[46px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                        className="min-h-[50px] px-5 rounded-xl border border-slate-200 dark:border-slate-800 text-sm font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer whitespace-nowrap"
                       >
                         Back
                       </button>
@@ -987,23 +1055,55 @@ export function AuthView({
               </div>
             )}
           </div>
+        </div>
 
-          {/* Mode Toggle Footer */}
-          <div className="mt-6 pt-5 border-t border-slate-100 dark:border-slate-800">
-            <div className="flex items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-              <span>
-                {isSignIn ? 'New to Looma?' : 'Already have an account?'}
-              </span>
-              <button
-                type="button"
-                onClick={() => switchMode(isSignIn ? 'signup' : 'signin')}
-                className="min-h-[36px] px-2 font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
-              >
-                {isSignIn ? 'Create an account' : 'Sign in instead'}
-              </button>
-            </div>
+        {/* Bottom Footer: Legal & Switch Mode */}
+        <footer className="w-full px-5 sm:px-10 lg:px-14 xl:px-20 py-5 border-t border-slate-100 dark:border-slate-900 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-500 dark:text-slate-400">
+          <span>
+            {isSignIn ? 'New to Looma?' : 'Already have an account?'}{' '}
+            <button
+              type="button"
+              onClick={() => switchMode(isSignIn ? 'signup' : 'signin')}
+              className="font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+            >
+              {isSignIn ? 'Create an account' : 'Sign in instead'}
+            </button>
+          </span>
+          <div className="flex lg:hidden items-center gap-2">
+            <a
+              href="/terms"
+              onClick={(e) => {
+                e.preventDefault();
+                openLegal('terms');
+              }}
+              className="hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              Terms
+            </a>
+            <span aria-hidden="true">&middot;</span>
+            <a
+              href="/privacy"
+              onClick={(e) => {
+                e.preventDefault();
+                openLegal('privacy');
+              }}
+              className="hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              Privacy
+            </a>
+            <span aria-hidden="true">&middot;</span>
+            <a
+              href="/guidelines"
+              onClick={(e) => {
+                e.preventDefault();
+                openLegal('guidelines');
+              }}
+              className="hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              Guidelines
+            </a>
           </div>
-        </section>
+        </footer>
       </main>
     </div>
   );
