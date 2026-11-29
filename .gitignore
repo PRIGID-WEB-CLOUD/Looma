@@ -3,6 +3,8 @@ build/
 dist/
 dist-admin/
 dist-landing/
+dist-commerce/
+dist-worker/
 coverage/
 .DS_Store
 *.log

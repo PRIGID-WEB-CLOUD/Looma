@@ -1,12 +1,11 @@
 import { Router, type Request, type Response } from "express";
 import { type TenantRequest } from "../middleware/tenantContext";
-import { randomUUID } from "crypto";
+import crypto, { randomUUID } from "node:crypto";
 import path from "node:path";
-import fs from "node:fs";
 import multer from "multer";
 import { addEvent, getChannelCredentials, persistCredentials } from "./channels";
 import { requireAdmin } from "../middleware/requireAdmin";
-import { uploadsDir } from "./upload";
+import { readUploadedObject, saveUploadedObject } from "../lib/objectStorage";
 import {
   db, productsTable, categoriesTable,
   facebookConnectionsTable, facebookCatalogSettingsTable, facebookPixelEventsTable,
@@ -44,42 +43,23 @@ async function getCommerceMetaCreds(storeId: string) {
   return { catalogId, token };
 }
 
-const mediaStorage = multer.diskStorage({
-  destination: (req: TenantRequest, _file, cb) => {
-    const safeStoreSegment = (req.storeId || "shared").replace(/[^a-zA-Z0-9_-]/g, "_");
-    const targetDir = path.join(uploadsDir, safeStoreSegment);
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
-    cb(null, targetDir);
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || ".mp4";
-    const cleanName = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 30);
-    const uniqueName = `fb_${cleanName || "media"}_${Date.now()}_${randomUUID().slice(0, 8)}${ext}`;
-    cb(null, uniqueName);
-  },
-});
+const mediaStorage = multer.memoryStorage();
 
-function toUploadPublicPath(filePath: string): string {
-  const rel = path.relative(uploadsDir, filePath).split(path.sep).join("/");
-  return `/api/uploads/${rel}`;
-}
-
-function resolveLocalUploadPath(rawUrl: string, storeId?: string): string | null {
-  const cleanRel = rawUrl.replace(/^\/?api\/uploads\//, "").replace(/^\/+/, "");
+async function persistFacebookMediaFile(
+  file: Express.Multer.File,
+  storeId: string
+): Promise<{ publicUrl: string; buffer: Buffer }> {
   const safeStoreSegment = (storeId || "shared").replace(/[^a-zA-Z0-9_-]/g, "_");
-  const candidates = [
-    path.join(uploadsDir, cleanRel),
-    path.join(uploadsDir, safeStoreSegment, path.basename(cleanRel)),
-    path.join(uploadsDir, path.basename(cleanRel)),
-  ];
-  for (const candidate of candidates) {
-    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-      return candidate;
-    }
-  }
-  return null;
+  const ext = path.extname(file.originalname || "").toLowerCase() || ".mp4";
+  const cleanName = path.basename(file.originalname || "media", ext).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 30);
+  const uniqueName = `fb_${cleanName || "media"}_${Date.now()}_${randomUUID().slice(0, 8)}${ext}`;
+  const buffer = Buffer.isBuffer(file.buffer) ? file.buffer : Buffer.from(file.buffer || []);
+  const saved = await saveUploadedObject({
+    relativeKey: `${safeStoreSegment}/${uniqueName}`,
+    data: buffer,
+    contentType: file.mimetype || "application/octet-stream",
+  });
+  return { publicUrl: saved.url, buffer };
 }
 
 const mediaUpload = multer({
@@ -209,7 +189,6 @@ router.post("/m-event", async (req: TenantRequest, res) => {
     }
 
     const sha256 = (str: string) => {
-      const crypto = require("crypto");
       return crypto.createHash("sha256").update(str.trim().toLowerCase()).digest("hex");
     };
 
@@ -1144,17 +1123,21 @@ router.post("/facebook/reels/publish", (req, res, next) => {
   }
 
   // Determine local or remote video source
-  let localFilePath: string | null = null;
+  let localMediaBuffer: Buffer | null = null;
+  let localPublicUrl: string | null = null;
   let remoteVideoUrl: string | null = null;
 
   if (req.file) {
-    localFilePath = req.file.path;
+    const saved = await persistFacebookMediaFile(req.file, storeId);
+    localMediaBuffer = saved.buffer;
+    localPublicUrl = saved.publicUrl;
   } else if (videoUrl && videoUrl.trim().length > 0) {
     const trimmed = videoUrl.trim();
     if (trimmed.startsWith("/") || trimmed.startsWith("/api/uploads/")) {
-      const foundPath = resolveLocalUploadPath(trimmed, storeId);
-      if (foundPath) {
-        localFilePath = foundPath;
+      const foundObj = await readUploadedObject(trimmed, storeId);
+      if (foundObj) {
+        localMediaBuffer = foundObj.body;
+        localPublicUrl = trimmed;
       } else {
         remoteVideoUrl = resolveInstagramPublicUrl(req, trimmed);
       }
@@ -1185,22 +1168,17 @@ router.post("/facebook/reels/publish", (req, res, next) => {
     const { video_id: videoId, upload_url: uploadUrl } = initData;
 
     // Phase 2: Transfer the video file
-    if (localFilePath && fs.existsSync(localFilePath)) {
-      const stats = fs.statSync(localFilePath);
-      const fileStream = fs.createReadStream(localFilePath);
-
+    if (localMediaBuffer && localMediaBuffer.length > 0) {
       const transferRes = await fetch(uploadUrl, {
         method: "POST",
         headers: {
           "Authorization": `OAuth ${pageAccessToken}`,
           "offset": "0",
-          "file_size": String(stats.size),
+          "file_size": String(localMediaBuffer.length),
           "Content-Type": "application/octet-stream",
         },
-        // @ts-ignore
-        body: fileStream,
-        duplex: "half",
-      } as any);
+        body: new Uint8Array(localMediaBuffer),
+      });
 
       const transferData = await transferRes.json().catch(() => ({}));
       if (!transferRes.ok) {
@@ -1260,7 +1238,7 @@ router.post("/facebook/reels/publish", (req, res, next) => {
         id: randomUUID(),
         storeId,
         caption: description || title || "Facebook Reel",
-        imageUrl: localFilePath ? toUploadPublicPath(localFilePath) : (remoteVideoUrl || null),
+        imageUrl: localPublicUrl || remoteVideoUrl || null,
         postType: "Reel",
         status: "Published",
         createdAt: new Date(),
@@ -1341,20 +1319,24 @@ router.post("/facebook/stories/publish", (req, res, next) => {
 
   // Detect media type if not specified
   let isVideo = mediaType === "video";
-  let localFilePath: string | null = null;
+  let localMediaBuffer: Buffer | null = null;
+  let localPublicUrl: string | null = null;
   let remoteMediaUrl: string | null = null;
 
   if (req.file) {
-    localFilePath = req.file.path;
+    const saved = await persistFacebookMediaFile(req.file, storeId);
+    localMediaBuffer = saved.buffer;
+    localPublicUrl = saved.publicUrl;
     if (!mediaType) {
       isVideo = req.file.mimetype.startsWith("video/");
     }
   } else if (mediaUrl && mediaUrl.trim().length > 0) {
     const trimmed = mediaUrl.trim();
     if (trimmed.startsWith("/") || trimmed.startsWith("/api/uploads/")) {
-      const foundPath = resolveLocalUploadPath(trimmed, storeId);
-      if (foundPath) {
-        localFilePath = foundPath;
+      const foundObj = await readUploadedObject(trimmed, storeId);
+      if (foundObj) {
+        localMediaBuffer = foundObj.body;
+        localPublicUrl = trimmed;
       } else {
         remoteMediaUrl = resolveInstagramPublicUrl(req, trimmed);
       }
@@ -1390,22 +1372,17 @@ router.post("/facebook/stories/publish", (req, res, next) => {
       const { video_id: videoId, upload_url: uploadUrl } = initData;
 
       // 2. Transfer Phase
-      if (localFilePath && fs.existsSync(localFilePath)) {
-        const stats = fs.statSync(localFilePath);
-        const fileStream = fs.createReadStream(localFilePath);
-
+      if (localMediaBuffer && localMediaBuffer.length > 0) {
         const transferRes = await fetch(uploadUrl, {
           method: "POST",
           headers: {
             "Authorization": `OAuth ${pageAccessToken}`,
             "offset": "0",
-            "file_size": String(stats.size),
+            "file_size": String(localMediaBuffer.length),
             "Content-Type": "application/octet-stream",
           },
-          // @ts-ignore
-          body: fileStream,
-          duplex: "half",
-        } as any);
+          body: new Uint8Array(localMediaBuffer),
+        });
 
         if (!transferRes.ok) {
           const transferData = await transferRes.json().catch(() => ({}));
@@ -1419,6 +1396,7 @@ router.post("/facebook/stories/publish", (req, res, next) => {
             "file_url": remoteMediaUrl,
           },
         });
+
         if (!transferRes.ok) {
           const transferData = await transferRes.json().catch(() => ({}));
           return res.status(400).json({ error: "Failed to upload remote video story.", details: transferData });
@@ -1447,7 +1425,7 @@ router.post("/facebook/stories/publish", (req, res, next) => {
           id: randomUUID(),
           storeId,
           caption: caption || "Facebook Video Story",
-          imageUrl: localFilePath ? toUploadPublicPath(localFilePath) : (remoteMediaUrl || null),
+          imageUrl: localPublicUrl || remoteMediaUrl || null,
           postType: "Story",
           status: "Published",
           createdAt: new Date(),
@@ -1468,8 +1446,8 @@ router.post("/facebook/stories/publish", (req, res, next) => {
       // --- PHOTO STORY PUBLISHING FLOW ---
       // 1. Upload unpublished photo to /{page_id}/photos with published=false
       let photoPublicUrl = remoteMediaUrl;
-      if (localFilePath) {
-        photoPublicUrl = resolveInstagramPublicUrl(req, toUploadPublicPath(localFilePath));
+      if (localPublicUrl) {
+        photoPublicUrl = resolveInstagramPublicUrl(req, localPublicUrl);
       }
 
       if (!photoPublicUrl) {
@@ -1670,7 +1648,8 @@ router.post("/facebook/instagram/publish", (req, res, next) => {
   if (isVideoFile || isReels) {
     // Video handling for Reels / Stories
     if (req.file) {
-      mediaUrl = resolveInstagramPublicUrl(req, toUploadPublicPath(req.file.path));
+      const saved = await persistFacebookMediaFile(req.file, storeId);
+      mediaUrl = resolveInstagramPublicUrl(req, saved.publicUrl);
     } else if (rawUrl) {
       if (rawUrl.startsWith("/") || rawUrl.startsWith("/api/uploads/")) {
         mediaUrl = resolveInstagramPublicUrl(req, rawUrl);

@@ -1,11 +1,12 @@
 import { Router } from "express";
 import { randomUUID } from "node:crypto";
-import { db, productsTable, productVariantsTable, appSettingsTable, storesTable } from "@workspace/db";
+import { db, productsTable, productVariantsTable, appSettingsTable, storesTable, usersTable } from "@workspace/db";
 import { and, eq } from "drizzle-orm";
 import { requireAdmin } from "../middleware/requireAdmin";
 import { eventBus } from "../lib/eventBus";
-import { sendEmail, buildLowStockAlertEmail, getConfiguredSender, getStoreUrl, loadBrandingCache, getBranding } from "../services/mailer";
-import { sendWhatsAppNotification, buildWhatsAppLowStockAlertMessage } from "../services/whatsappService";
+import { sendEmail, buildLowStockAlertEmail, getStoreUrl, loadBrandingCache, getBranding } from "../services/mailer";
+import { dispatchWhatsAppNotification, buildWhatsAppLowStockAlertMessage } from "../services/whatsappService";
+import { resolveStoreNotificationRecipients } from "../lib/notifications";
 import { type TenantRequest } from "../middleware/tenantContext";
 
 const router = Router();
@@ -84,41 +85,67 @@ export async function checkAndEmitLowStock(storeId: string) {
 
   if (products.length === 0) return;
 
-  // Dispatch low stock email & WhatsApp alert
+  // Dispatch low stock email & WhatsApp alert to verified store notification recipients
   try {
     await loadBrandingCache(storeId);
     const brandName = getBranding(storeId).store_name;
-    const adminEmail = await getConfiguredSender(storeId);
+    const settingRows = await db.select().from(appSettingsTable).where(eq(appSettingsTable.storeId, storeId));
+    const storeSettings = Object.fromEntries(settingRows.map((r) => [r.key, r.value]));
+    const storeOwners = await db
+      .select({ email: usersTable.email, role: usersTable.role })
+      .from(usersTable)
+      .where(and(eq(usersTable.storeId, storeId), eq(usersTable.role, "BUSINESS_OWNER")));
+    const recipients = resolveStoreNotificationRecipients(
+      storeSettings,
+      storeOwners.map((o) => o.email)
+    );
     const adminUrl = await getStoreUrl(storeId);
-    const emailData = buildLowStockAlertEmail({ products, threshold, adminUrl, storeId, storeName: brandName });
-    await sendEmail({ to: adminEmail, ...emailData, storeId });
 
-    const itemList = products.map((p) => `• ${p.name}: *${p.stock} units left*`).join("\n");
-    const waText = buildWhatsAppLowStockAlertMessage({
-      itemCount: products.length,
-      threshold,
-      itemList,
-      adminUrl: `${adminUrl}/seller/products`,
-      storeName: brandName,
-    });
-    sendWhatsAppNotification(adminEmail, waText, storeId).catch(() => {});
+    if (recipients.alertEmail) {
+      const emailData = buildLowStockAlertEmail({ products, threshold, adminUrl, storeId, storeName: brandName });
+      const emailRes = await sendEmail({ to: recipients.alertEmail, ...emailData, storeId });
+      if (!emailRes.ok) {
+        console.warn(`[Low Stock Alert Email Failed for store ${storeId}]: ${emailRes.error}`);
+      }
+    } else {
+      console.warn(`[Low Stock Alert] No valid alert email configured for store ${storeId}.`);
+    }
+
+    if (recipients.whatsappPhone) {
+      const itemList = products.map((p) => `• ${p.name}: *${p.stock} units left*`).join("\n");
+      const waText = buildWhatsAppLowStockAlertMessage({
+        itemCount: products.length,
+        threshold,
+        itemList,
+        adminUrl: `${adminUrl}/seller/catalog`,
+        storeName: brandName,
+      });
+      const waRes = await dispatchWhatsAppNotification(recipients.whatsappPhone.e164, waText, storeId);
+      if (!waRes.ok && waRes.skippedReason !== "WHATSAPP_NOT_CONFIGURED") {
+        console.warn(`[Low Stock Alert WhatsApp Failed for store ${storeId}]: ${waRes.error}`);
+      }
+    }
   } catch (err) {
-    console.error(`[Low Stock Alert Email Failed for store ${storeId}]:`, err);
+    console.error(`[Low Stock Alert Failed for store ${storeId}]:`, err);
   }
 }
 
-async function checkAllStores() {
+import { isCloudflareWorkerRuntime } from "../lib/runtime";
+
+export async function checkAllStores() {
   const stores = await db.select().from(storesTable);
   for (const store of stores) {
     await checkAndEmitLowStock(store.id).catch(() => {});
   }
 }
 
-// Run check every 5 minutes
-setInterval(() => { checkAllStores().catch(() => {}); }, 5 * 60 * 1000);
+if (!isCloudflareWorkerRuntime()) {
+  // Run check every 5 minutes in Node.js (Cloudflare Workers uses scheduled() Cron Trigger)
+  setInterval(() => { checkAllStores().catch(() => {}); }, 5 * 60 * 1000).unref();
 
-// Initial check after 30s so the server is fully ready
-setTimeout(() => { checkAllStores().catch(() => {}); }, 30_000);
+  // Initial check after 30s so the server is fully ready
+  setTimeout(() => { checkAllStores().catch(() => {}); }, 30_000).unref();
+}
 
 // ── Routes ────────────────────────────────────────────────────────────────────
 

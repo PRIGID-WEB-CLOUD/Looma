@@ -60,9 +60,13 @@ class EventBus extends EventEmitter {
   }
 }
 
+import { isCloudflareWorkerRuntime } from "./runtime";
+
 export const eventBus = new EventBus();
 
-// Heartbeat every 25 seconds to keep connections alive
-setInterval(() => {
-  eventBus.publish({ type: "heartbeat", payload: { ts: Date.now() } });
-}, 25_000);
+// Heartbeat every 25 seconds to keep Node.js SSE connections alive (disabled in Cloudflare Workers global scope)
+if (!isCloudflareWorkerRuntime()) {
+  setInterval(() => {
+    eventBus.publish({ type: "heartbeat", payload: { ts: Date.now() } });
+  }, 25_000).unref();
+}

@@ -1,6 +1,6 @@
 import { Router, type Response } from "express";
 import { requireAdmin } from "../middleware/requireAdmin";
-import { db, appSettingsTable } from "@workspace/db";
+import { db, appSettingsTable, storesTable, ordersTable } from "@workspace/db";
 import { addEvent } from "./channels";
 import { and, eq } from "drizzle-orm";
 import { randomUUID } from "crypto";
@@ -9,12 +9,53 @@ import { type TenantRequest } from "../middleware/tenantContext";
 const router = Router();
 
 // Public webhook for DHL express flight scans and parcel updates
-// NOTE: DHL webhooks usually contain a reference that helps identify the tenant.
-// For now, this implementation is generic and might need better tenant identification.
 router.post("/shipping/dhl/webhook", async (req: TenantRequest, res: Response) => {
   try {
-    const storeId = req.storeId!;
-    const payload = req.body;
+    const payload = (req.body || {}) as Record<string, any>;
+    let storeId = req.storeId;
+
+    const candidateStoreRef =
+      (typeof req.query.storeId === "string" ? req.query.storeId : undefined) ||
+      (typeof req.headers["x-store-id"] === "string" ? req.headers["x-store-id"] : undefined) ||
+      (typeof payload.storeId === "string" ? payload.storeId : undefined);
+
+    if (!storeId && candidateStoreRef?.trim()) {
+      const [storeRow] = await db
+        .select({ id: storesTable.id })
+        .from(storesTable)
+        .where(eq(storesTable.id, candidateStoreRef.trim()))
+        .limit(1);
+      storeId = storeRow?.id;
+    }
+
+    if (!storeId && typeof payload.storeSlug === "string" && payload.storeSlug.trim()) {
+      const [storeRow] = await db
+        .select({ id: storesTable.id })
+        .from(storesTable)
+        .where(eq(storesTable.slug, payload.storeSlug.trim().toLowerCase()))
+        .limit(1);
+      storeId = storeRow?.id;
+    }
+
+    const orderRef =
+      (typeof payload.orderId === "string" ? payload.orderId : undefined) ||
+      (typeof payload.orderReference === "string" ? payload.orderReference : undefined);
+    if (!storeId && orderRef?.trim()) {
+      const [orderRow] = await db
+        .select({ storeId: ordersTable.storeId })
+        .from(ordersTable)
+        .where(eq(ordersTable.id, orderRef.trim()))
+        .limit(1);
+      storeId = orderRow?.storeId;
+    }
+
+    if (!storeId) {
+      return res.status(400).json({
+        error: "Unable to map DHL webhook event to a store tenant.",
+        code: "UNMAPPED_TENANT",
+      });
+    }
+
     await addEvent(
       "dhl",
       "Scan Update",
@@ -22,7 +63,7 @@ router.post("/shipping/dhl/webhook", async (req: TenantRequest, res: Response) =
       "sync",
       storeId
     );
-    return res.json({ status: "ACKNOWLEDGED" });
+    return res.json({ status: "ACKNOWLEDGED", storeId });
   } catch (err: any) {
     return res.status(500).json({ error: err.message });
   }

@@ -898,7 +898,14 @@ export class PaymentService {
       candidateKeys.add(row.provider);
     }
 
-    // 3. Fallback default if none found
+    // 3. Add any platform-configured providers (e.g. env vars)
+    for (const [provKey, provider] of this.providers.entries()) {
+      if (provider.isPlatformConfigured()) {
+        candidateKeys.add(provKey);
+      }
+    }
+
+    // 4. Fallback default if none found
     if (candidateKeys.size === 0) {
       candidateKeys.add("stripe");
     }

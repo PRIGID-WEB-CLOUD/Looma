@@ -26,6 +26,7 @@ import { enqueueOutboxEvent, processPendingOutbox } from "../services/firestoreS
 import { enqueueProductOutboxSnapshot } from "../services/inventoryService";
 import { eventBus } from "../lib/eventBus";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { countryCodeToCallingCode, resolveOrderCustomerPhone } from "../lib/notifications";
 
 const router = Router();
 
@@ -817,7 +818,7 @@ router.get("/verify/:reference", async (req: TenantRequest, res: Response) => {
         customerEmail: order.customerEmail,
         total: order.total,
         status: order.status,
-        createdAt: order.createdAt.toISOString(),
+        createdAt: new Date(order.createdAt).toISOString(),
       },
     });
 
@@ -834,18 +835,25 @@ router.get("/verify/:reference", async (req: TenantRequest, res: Response) => {
         storeId,
         storeName,
       });
-      sendEmail({ to: order.customerEmail, ...emailData, storeId }).catch(() => {});
+      sendEmail({ to: order.customerEmail, ...emailData, storeId }).then((emailRes) => {
+        if (!emailRes.ok) console.warn(`[Payment Email] Failed for order ${order.id}: ${emailRes.error}`);
+      }).catch(() => {});
 
-      const itemSummary = items.map((i: any) => `${i.name} (x${i.qty})`).join(", ");
-      const waText = buildWhatsAppOrderConfirmationMessage({
-        orderId: order.id,
-        recipientName: order.customerName,
-        total: order.total,
-        itemSummary,
-        orderUrl: `${storeUrl}/account/orders`,
-        storeName,
+      const customerPhone = resolveOrderCustomerPhone(order as any, {
+        defaultCallingCode: countryCodeToCallingCode(brand?.store_country_code),
       });
-      sendWhatsAppNotification(order.customerEmail, waText, storeId).catch(() => {});
+      if (customerPhone) {
+        const itemSummary = items.map((i: any) => `${i.name} (x${i.qty})`).join(", ");
+        const waText = buildWhatsAppOrderConfirmationMessage({
+          orderId: order.id,
+          recipientName: order.customerName,
+          total: order.total,
+          itemSummary,
+          orderUrl: `${storeUrl}/account/orders`,
+          storeName,
+        });
+        sendWhatsAppNotification(customerPhone.e164, waText, storeId).catch(() => {});
+      }
     }).catch(() => {});
 
     return res.json({ status: true, order, verification });

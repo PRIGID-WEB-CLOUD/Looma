@@ -1,7 +1,7 @@
 # Deploying Looma
 
 Looma runs as a unified **Cloudflare Workers** application (`wrangler.jsonc`) combining:
-- **Static SPA Frontend**: React 19, TypeScript, Vite, and Tailwind CSS v4 served via Workers Static Assets (`dist/`).
+- **Static SPA Frontend & Seller Portal**: React 19, TypeScript, Vite, and Tailwind CSS v4 served via Workers Static Assets (`dist/` including Looma main `/`, Admin `/admin/`, Landing `/landingpage/`, and Seller Portal `/seller/`).
 - **Worker API Backend**: Hono (`src/worker.ts`) handling `/api/*` with cryptographic RS256 Firebase ID-token verification, rate limiting, and strict CORS.
 - **Object Storage**: Native Cloudflare **R2** bucket binding (`R2_BUCKET` -> bucket `looma`) with S3 presigned URL fallback when R2 S3 API keys are configured.
 - **Real-Time Calls**: **Cloudflare Calls SFU** (`/api/calls/*`) bound to verified call room membership in Cloud Firestore and optional STUN/TURN ICE traversal.
@@ -66,17 +66,44 @@ Never place server secrets into `VITE_*` variables, `wrangler.jsonc` plaintext `
 | `PUBLIC_APP_URL` | Canonical deployed HTTPS origin | Set in `wrangler.jsonc` |
 | `R2_PUBLIC_URL` | Optional custom public R2 CDN domain (defaults to `/api/storage/file/...` proxy) | Optional |
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | S3 API keys only needed for local Node dev or `/api/storage/presign` (production Worker uses `R2_BUCKET` binding) | Optional in Workers |
-| `COMMERCE_INTERNAL_SSO_SECRET` | Shared HMAC/bearer secret for `/api/internal/*` between Looma Worker and Commerce API (`wrangler secret put COMMERCE_INTERNAL_SSO_SECRET` only — never put in `wrangler.jsonc`) | Yes (for Store Provisioning & Seller SSO) |
-| `COMMERCE_API_URL` | External Commerce API base URL (e.g. `https://looma-commerce-api.onrender.com`) | Yes (for Commerce Proxy & SSO) |
-| `COMMERCE_ADMIN_DASHBOARD_URL` | External Commerce Seller Portal base URL (e.g. `https://looma-commerce-api.onrender.com/seller`) | Yes (for Seller SSO redirect) |
+| `COMMERCE_INTERNAL_SSO_SECRET` | Shared HMAC/bearer secret for `/api/internal/*` between `looma` Worker and `looma-commerce-api` Worker (`wrangler secret put COMMERCE_INTERNAL_SSO_SECRET` only — never put in `wrangler.jsonc`) | Yes (for Store Provisioning & Seller SSO) |
+| `COMMERCE_API_URL` | Commerce API Worker URL (`https://looma-commerce-api.prigidcollection.workers.dev`) — routed internally via `COMMERCE_SERVICE` Service Binding in `wrangler.jsonc` | Yes (for Commerce Proxy & SSO) |
+| `COMMERCE_ADMIN_DASHBOARD_URL` | Seller Portal base URL (`https://looma.prigidcollection.workers.dev/seller` deployed inside Looma main) | Yes (for Seller SSO redirect) |
 | `COMMERCE_PUBLISHABLE_KEY` | Optional default storefront publishable key header (`X-Publishable-Key`) | Optional |
 | `COMMERCE_DEFAULT_STORE_ID` | Optional fallback single-store ID (`X-Store-Id`) for unauthenticated storefront proxy calls | Optional |
 
-> **Security Note on Secrets**: If `COMMERCE_INTERNAL_SSO_SECRET` was ever committed to source control or placed in `wrangler.jsonc`, rotate it immediately in both Cloudflare (`npx wrangler secret put COMMERCE_INTERNAL_SSO_SECRET`) and Render (`COMMERCE_INTERNAL_SSO_SECRET`).
+> **Security Note on Secrets**: Never commit `COMMERCE_INTERNAL_SSO_SECRET` to source control or `wrangler.jsonc`. If rotated, update it in both Workers: `npx wrangler secret put COMMERCE_INTERNAL_SSO_SECRET` (for `looma`) and `npx wrangler secret put COMMERCE_INTERNAL_SSO_SECRET --config wrangler.commerce-api.jsonc` (for `looma-commerce-api`).
 
 ---
 
-## 3. Security Rules & Firebase Deployment
+## 3. Commerce API Worker (`looma-commerce-api`)
+
+The Commerce API (`commerce/artifacts/api-server`) deploys directly to **Cloudflare Workers** (Free plan compatible) using `wrangler.commerce-api.jsonc`:
+- **Database Pooling**: Cloudflare **Hyperdrive** (`HYPERDRIVE` binding) pooled to Neon PostgreSQL.
+- **Media Storage**: Shared Cloudflare **R2** bucket (`R2_BUCKET` binding -> `looma`) with pure-Fetch Cloudinary support.
+- **Scheduled Jobs**: Cloudflare Cron Trigger (`*/5 * * * *`) runs automated low-stock checks across all stores.
+- **Zero-Hop Routing**: `looma` Worker connects to `looma-commerce-api` via the `COMMERCE_SERVICE` Service Binding configured in `wrangler.jsonc`.
+
+Deploy `looma-commerce-api` **before** deploying `looma` (required by the `COMMERCE_SERVICE` Service Binding):
+```bash
+npm run deploy:commerce-api
+npm run deploy
+```
+
+### Required & Optional Secrets for `looma-commerce-api` (`--config wrangler.commerce-api.jsonc`)
+
+| Secret / Variable | Purpose | Required |
+| :--- | :--- | :--- |
+| `COMMERCE_INTERNAL_SSO_SECRET` | Shared secret matching `looma` Worker for `/api/internal/*` & Seller SSO | Yes |
+| `SESSION_SECRET` | Random 32+ byte secret for seller session signing | Yes |
+| `CREDENTIAL_ENCRYPTION_KEY` | 32-byte encryption key for stored channel/payment credentials | Yes |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | Firebase service account JSON for email queue & Firebase Auth verification | Recommended |
+| `RESEND_API_KEY` | Resend HTTPS API key for transactional email delivery in Workers | Optional |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Cloudinary media transforms & uploads | Optional |
+
+---
+
+## 4. Security Rules & Firebase Deployment
 
 Ensure Cloud Firestore security rules stay synchronized with `firestore.rules`:
 ```bash

@@ -3,8 +3,11 @@ import { and, eq } from "drizzle-orm";
 import { buildTenantUrl } from "@workspace/tenant-routing";
 import fs from "fs";
 import path from "path";
-import nodemailer from "nodemailer";
 import { decryptCredential, isEncryptedCredential } from "./credentialVault";
+import { getFirestoreServiceAuth } from "./firestoreSyncWorker";
+import { normalizeEmail } from "../lib/notifications";
+import { isCloudflareWorkerRuntime } from "../lib/runtime";
+import { sendViaSmtpTransport } from "./smtpTransport";
 
 type Email = {
   to: string;
@@ -14,31 +17,44 @@ type Email = {
   storeId?: string;
 };
 
-// Load Firebase Config for Firestore REST API
+export interface SendEmailResult {
+  ok: boolean;
+  channel: "smtp" | "firestore" | "none";
+  to: string;
+  queued?: boolean;
+  messageId?: string;
+  docPath?: string;
+  deliveryState?: string;
+  error?: string;
+}
+
+// Load Firebase Config for Firestore REST API fallback metadata (Node.js only)
 let firebaseConfig: any = null;
 
-try {
-  const possiblePaths = [
-    path.resolve(process.cwd(), "../../firebase-applet-config.json"),
-    path.resolve(process.cwd(), "firebase-applet-config.json"),
-    path.resolve(process.cwd(), "../firebase-applet-config.json"),
-    "/firebase-applet-config.json"
-  ];
-  
-  for (const configPath of possiblePaths) {
-    if (fs.existsSync(configPath)) {
-      firebaseConfig = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-      break;
+if (!isCloudflareWorkerRuntime()) {
+  try {
+    const possiblePaths = [
+      path.resolve(process.cwd(), "../../firebase-applet-config.json"),
+      path.resolve(process.cwd(), "firebase-applet-config.json"),
+      path.resolve(process.cwd(), "../firebase-applet-config.json"),
+      "/firebase-applet-config.json"
+    ];
+
+    for (const configPath of possiblePaths) {
+      if (fs.existsSync(configPath)) {
+        firebaseConfig = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+        break;
+      }
     }
+
+    if (firebaseConfig) {
+      console.log("[Email Service] Loaded Firebase configuration for Firestore REST API on backend.");
+    } else {
+      console.warn("[Email Service] No firebase-applet-config.json found; relying on SMTP or env Firebase credentials.");
+    }
+  } catch (e) {
+    console.error("[Email Service] Failed to read Firebase config:", e);
   }
-  
-  if (firebaseConfig) {
-    console.log("[Email Service] Loaded Firebase configuration for Firestore REST API on backend.");
-  } else {
-    console.warn("[Email Service] No firebase-applet-config.json found. Backend will fallback to console logging.");
-  }
-} catch (e) {
-  console.error("[Email Service] Failed to read Firebase config:", e);
 }
 
 export async function getSmtpConfig(storeId?: string) {
@@ -67,51 +83,112 @@ export async function getSmtpConfig(storeId?: string) {
   }
 }
 
-export async function sendEmail(email: Email): Promise<void> {
+async function verifyFirestoreMailDocStatus(
+  docName: string,
+  headers: Record<string, string>,
+  apiKey?: string
+): Promise<{ state: string; error?: string }> {
+  const qs = !headers.Authorization && apiKey ? `?key=${encodeURIComponent(apiKey)}` : "";
+  const docUrl = `https://firestore.googleapis.com/v1/${docName}${qs}`;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+    try {
+      const checkRes = await fetch(docUrl, {
+        method: "GET",
+        headers,
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!checkRes.ok) {
+        return { state: "PENDING" };
+      }
+      const docJson = (await checkRes.json()) as any;
+      const deliveryFields = docJson?.fields?.delivery?.mapValue?.fields;
+      const state = String(deliveryFields?.state?.stringValue || "PENDING").toUpperCase();
+      const errMsg = deliveryFields?.error?.stringValue;
+      if (state === "SUCCESS" || state === "ERROR") {
+        return { state, error: errMsg };
+      }
+    } catch {
+      // Transient check failure while extension processes asynchronously
+    }
+  }
+  return { state: "PENDING" };
+}
+
+export async function sendEmail(email: Email): Promise<SendEmailResult> {
   const storeId = email.storeId || "";
+  const normalizedTo = normalizeEmail(email.to);
+  if (!normalizedTo) {
+    const error = `Invalid recipient email address: "${email.to}"`;
+    console.error(`[Email Service] [Store: ${storeId}] Rejected invalid recipient: ${email.to}`);
+    return { ok: false, channel: "none", to: String(email.to || ""), error };
+  }
+
   const fromAddress = storeId ? await getConfiguredSender(storeId) : "noreply@prigidcommerce.com";
   const smtp = await getSmtpConfig(storeId || undefined);
   const brand = (storeId ? await loadBrandingCache(storeId) : null) || getBranding(storeId || undefined);
+  let smtpFailureReason = "";
 
-  if (smtp.isConfigured) {
+  if (smtp.isConfigured || (isCloudflareWorkerRuntime() && Boolean(process.env.RESEND_API_KEY))) {
     try {
-      const transporter = nodemailer.createTransport({
+      const info = await sendViaSmtpTransport({
         host: smtp.host,
         port: smtp.port,
         secure: smtp.secure,
-        auth: {
-          user: smtp.user,
-          pass: smtp.pass,
-        },
-      });
-
-      await transporter.sendMail({
+        user: smtp.user,
+        pass: smtp.pass,
         from: `"${brand.store_name}" <${fromAddress}>`,
-        to: email.to,
+        to: normalizedTo,
         subject: email.subject,
         text: email.text,
         html: email.html || email.text,
       });
 
-      console.log(`[Email Service SMTP] Successfully dispatched email for ${storeId} via SMTP (${smtp.host}) to: ${email.to}`);
-      return;
+      if (!info.ok) {
+        smtpFailureReason = info.error || "Email transport failed.";
+        console.error(`[Email Service SMTP] [Store: ${storeId}] ${smtpFailureReason}`);
+      } else {
+        console.log(
+          `[Email Service SMTP] Successfully dispatched email for ${storeId} via SMTP/HTTP (${smtp.host || "resend"}) to: ${normalizedTo} (messageId=${info.messageId || "n/a"})`
+        );
+        return {
+          ok: true,
+          channel: "smtp",
+          to: normalizedTo,
+          queued: false,
+          messageId: info.messageId,
+          deliveryState: "SENT",
+        };
+      }
     } catch (smtpErr: any) {
-      console.error(`[Email Service SMTP Error] Failed sending for ${storeId} via SMTP:`, smtpErr?.message || smtpErr);
-      // Fallback to Firestore / Console
+      smtpFailureReason = smtpErr?.message || String(smtpErr);
+      console.error(`[Email Service SMTP Error] Failed sending for ${storeId} via SMTP:`, smtpFailureReason);
     }
   }
 
-  if (firebaseConfig && firebaseConfig.projectId && firebaseConfig.apiKey) {
+  const fsAuth = await getFirestoreServiceAuth();
+  const projectId = fsAuth.projectId || firebaseConfig?.projectId || "";
+  const databaseId = fsAuth.databaseId || firebaseConfig?.firestoreDatabaseId || "(default)";
+  const apiKey = process.env.FIREBASE_API_KEY || firebaseConfig?.apiKey || "";
+
+  if (projectId && (fsAuth.accessToken || apiKey)) {
     try {
-      const projectId = firebaseConfig.projectId;
-      const apiKey = firebaseConfig.apiKey;
-      const databaseId = firebaseConfig.firestoreDatabaseId || "(default)";
-      
-      const url = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/mail?key=${apiKey}`;
-      
+      const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        projectId
+      )}/databases/${encodeURIComponent(databaseId)}/documents/mail`;
+      const url = fsAuth.accessToken ? baseUrl : `${baseUrl}?key=${encodeURIComponent(apiKey)}`;
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...(fsAuth.accessToken ? { Authorization: `Bearer ${fsAuth.accessToken}` } : {}),
+      };
+
       const payload = {
         fields: {
-          to: { stringValue: email.to },
+          to: { stringValue: normalizedTo },
+          from: { stringValue: `"${brand.store_name}" <${fromAddress}>` },
           storeId: { stringValue: storeId },
           message: {
             mapValue: {
@@ -133,46 +210,87 @@ export async function sendEmail(email: Email): Promise<void> {
         }
       };
 
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 6000); // 6-second timeout
-
       const response = await fetch(url, {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json"
-        },
+        headers,
         body: JSON.stringify(payload),
-        signal: controller.signal
+        signal: AbortSignal.timeout(6000),
       });
-
-      clearTimeout(timeoutId);
 
       if (!response.ok) {
         const errText = await response.text();
-        throw new Error(`Firestore REST returned status ${response.status}: ${errText}`);
+        const errMsg = `Firestore /mail write failed (HTTP ${response.status}): ${errText}`;
+        console.error(`[Email Service REST] [Store: ${storeId}] ${errMsg}`);
+        return {
+          ok: false,
+          channel: "firestore",
+          to: normalizedTo,
+          error: errMsg,
+        };
       }
 
-      const resData = await response.json() as any;
-      const docName = resData.name || "unknown";
-      console.log(`[Email Service] Triggered email via Firestore REST for ${storeId} document: "${docName}" for recipient: ${email.to}`);
+      const resData = (await response.json()) as any;
+      const docName = String(resData.name || "");
+      const status = docName
+        ? await verifyFirestoreMailDocStatus(docName, headers, apiKey)
+        : { state: "PENDING" };
+
+      if (status.state === "ERROR") {
+        const errMsg = status.error || "Firestore Trigger Email extension reported delivery ERROR.";
+        console.error(`[Email Service REST] [Store: ${storeId}] Mail doc ${docName} failed delivery: ${errMsg}`);
+        return {
+          ok: false,
+          channel: "firestore",
+          to: normalizedTo,
+          docPath: docName,
+          deliveryState: "ERROR",
+          error: errMsg,
+        };
+      }
+
+      console.log(
+        `[Email Service REST] Created Firestore mail document for ${storeId}: "${docName}" (to=${normalizedTo}, state=${status.state})`
+      );
+      return {
+        ok: true,
+        channel: "firestore",
+        to: normalizedTo,
+        queued: status.state !== "SUCCESS",
+        docPath: docName,
+        deliveryState: status.state,
+      };
     } catch (error: any) {
-      console.error(`[Email Service REST] Failed to write email for ${storeId} document to Firestore collection:`, error.message || error);
-      // Fallback to console logging
-      console.log(`[Email Service Fallback] Store: ${storeId} | Dispatched to: ${email.to} | Subject: "${email.subject}"`);
-      console.log(`[Email Service Fallback Body]: ${email.text}`);
+      const errMsg = error?.message || String(error);
+      console.error(`[Email Service REST] Failed to write email for ${storeId} document to Firestore collection:`, errMsg);
+      return {
+        ok: false,
+        channel: "firestore",
+        to: normalizedTo,
+        error: smtpFailureReason ? `${smtpFailureReason}; Firestore fallback failed: ${errMsg}` : errMsg,
+      };
     }
-  } else {
-    console.log(`[Email Service Dev Log] Store: ${storeId} | Dispatched to: ${email.to} | Subject: "${email.subject}"`);
-    console.log(`[Email Service Dev Log Body]: ${email.text}`);
   }
+
+  const unconfiguredMsg = smtpFailureReason
+    ? `SMTP delivery failed (${smtpFailureReason}) and Firebase Firestore mail queue is not configured.`
+    : "No live email delivery provider is configured. Configure SMTP settings in Settings -> Email or FIREBASE_SERVICE_ACCOUNT_JSON on the backend.";
+  console.warn(`[Email Service] [Store: ${storeId}] Delivery skipped/failed for ${normalizedTo}: ${unconfiguredMsg}`);
+  return {
+    ok: false,
+    channel: "none",
+    to: normalizedTo,
+    error: unconfiguredMsg,
+  };
 }
 
 export async function getConfiguredSender(storeId: string): Promise<string> {
-  const [row] = await db.select({ value: appSettingsTable.value })
+  const rows = await db
+    .select({ key: appSettingsTable.key, value: appSettingsTable.value })
     .from(appSettingsTable)
-    .where(and(eq(appSettingsTable.key, "store_email"), eq(appSettingsTable.storeId, storeId)))
-    .limit(1);
-  if (row?.value) return row.value;
+    .where(eq(appSettingsTable.storeId, storeId));
+  const settings = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  const candidate = normalizeEmail(settings.sender_email) || normalizeEmail(settings.store_email);
+  if (candidate) return candidate;
 
   const [store] = await db.select().from(storesTable).where(eq(storesTable.id, storeId)).limit(1);
   if (store?.slug) return `noreply@${store.slug}.prigidcommerce.com`;

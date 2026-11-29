@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { and, eq, gt, isNull } from "drizzle-orm";
+import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   appSettingsTable,
@@ -17,6 +17,7 @@ import { ADMIN_IDLE_TTL_MS, SESSION_COOKIE } from "../middleware/requireAdmin";
 import { processPendingOutbox, reconcileStoreOutbox } from "../services/firestoreSyncWorker";
 import { enqueueStoreOutboxSnapshot } from "../services/inventoryService";
 import { isRateLimited } from "./auth";
+import { buildAuxCookieOptions, buildSessionCookieOptions } from "../lib/cookieConfig";
 
 const router = Router();
 const SSO_CODE_TTL_MS = 60 * 1000;
@@ -56,17 +57,6 @@ async function isSsoExchangeRateLimited(req: Request): Promise<boolean> {
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
-}
-
-function isHttpsRequest(req: Request): boolean {
-  const forwardedProto = String(req.headers["x-forwarded-proto"] || "")
-    .split(",")[0]
-    .trim()
-    .toLowerCase();
-  if (forwardedProto) {
-    return forwardedProto === "https";
-  }
-  return Boolean(req.secure || process.env.NODE_ENV === "production");
 }
 
 function verifyInternalSecret(req: Request, res: Response): boolean {
@@ -506,6 +496,7 @@ router.post("/internal/sessions/revoke", async (req: Request, res: Response) => 
     let revokedCount = 0;
 
     if (firebaseUid || email) {
+      const normalizedLookupEmail = email ? email.trim().toLowerCase() : undefined;
       const targetUser = firebaseUid
         ? (
             await db
@@ -518,7 +509,7 @@ router.post("/internal/sessions/revoke", async (req: Request, res: Response) => 
             await db
               .select()
               .from(usersTable)
-              .where(and(eq(usersTable.storeId, store.id), eq(usersTable.email, email!)))
+              .where(and(eq(usersTable.storeId, store.id), sql`lower(${usersTable.email}) = ${normalizedLookupEmail!}`))
               .limit(1)
           )[0];
 
@@ -530,12 +521,12 @@ router.post("/internal/sessions/revoke", async (req: Request, res: Response) => 
           .returning();
         revokedCount += updatedSessions.length;
 
-        const memberEmail = email || targetUser.email;
+        const memberEmail = (email || targetUser.email).trim().toLowerCase();
         if (removeMember) {
           await db
             .update(teamMembersTable)
             .set({ status: "Revoked" })
-            .where(and(eq(teamMembersTable.storeId, store.id), eq(teamMembersTable.email, memberEmail)));
+            .where(and(eq(teamMembersTable.storeId, store.id), sql`lower(${teamMembersTable.email}) = ${memberEmail}`));
           await db
             .update(usersTable)
             .set({ role: "CUSTOMER" })
@@ -545,7 +536,7 @@ router.post("/internal/sessions/revoke", async (req: Request, res: Response) => 
           await db
             .update(teamMembersTable)
             .set({ role: mapped.teamRole, status: "Active" })
-            .where(and(eq(teamMembersTable.storeId, store.id), eq(teamMembersTable.email, memberEmail)));
+            .where(and(eq(teamMembersTable.storeId, store.id), sql`lower(${teamMembersTable.email}) = ${memberEmail}`));
           await db
             .update(usersTable)
             .set({ role: mapped.systemRole })
@@ -623,10 +614,12 @@ router.post("/auth/looma/exchange", async (req: Request, res: Response) => {
       const normalizedRole = (consumed.role || "VIEWER").toUpperCase() as "OWNER" | "ADMIN" | "EDITOR" | "VIEWER";
       const mapped = mapLoomaRoleToCommerce(normalizedRole);
 
+      const normalizedEmail = consumed.email.trim().toLowerCase();
+
       let [user] = await tx
         .select()
         .from(usersTable)
-        .where(and(eq(usersTable.storeId, store.id), eq(usersTable.email, consumed.email)))
+        .where(and(eq(usersTable.storeId, store.id), sql`lower(${usersTable.email}) = ${normalizedEmail}`))
         .limit(1);
 
       if (!user) {
@@ -636,8 +629,8 @@ router.post("/auth/looma/exchange", async (req: Request, res: Response) => {
             id: randomUUID(),
             storeId: store.id,
             firebaseUid: consumed.firebaseUid,
-            name: consumed.displayName || consumed.email.split("@")[0],
-            email: consumed.email,
+            name: consumed.displayName || normalizedEmail.split("@")[0],
+            email: normalizedEmail,
             role: mapped.systemRole,
             passwordHash: "",
           })
@@ -659,7 +652,7 @@ router.post("/auth/looma/exchange", async (req: Request, res: Response) => {
       const [existingMember] = await tx
         .select()
         .from(teamMembersTable)
-        .where(and(eq(teamMembersTable.storeId, store.id), eq(teamMembersTable.email, consumed.email)))
+        .where(and(eq(teamMembersTable.storeId, store.id), sql`lower(${teamMembersTable.email}) = ${normalizedEmail}`))
         .limit(1);
 
       if (existingMember) {
@@ -675,8 +668,8 @@ router.post("/auth/looma/exchange", async (req: Request, res: Response) => {
         await tx.insert(teamMembersTable).values({
           id: randomUUID(),
           storeId: store.id,
-          name: consumed.displayName || consumed.email.split("@")[0],
-          email: consumed.email,
+          name: consumed.displayName || normalizedEmail.split("@")[0],
+          email: normalizedEmail,
           role: mapped.teamRole,
           status: "Active",
         });
@@ -720,20 +713,8 @@ router.post("/auth/looma/exchange", async (req: Request, res: Response) => {
       return res.status(result.status).json({ error: result.error });
     }
 
-    const isHttps = isHttpsRequest(req);
-    res.cookie(SESSION_COOKIE, result.sessionToken, {
-      httpOnly: true,
-      sameSite: isHttps ? "none" : "lax",
-      secure: isHttps,
-      path: "/",
-      maxAge: ADMIN_SESSION_ABS_TTL_MS,
-    });
-    res.cookie("prigid_store_slug", result.store.slug, {
-      sameSite: isHttps ? "none" : "lax",
-      secure: isHttps,
-      path: "/",
-      maxAge: 86400 * 1000,
-    });
+    res.cookie(SESSION_COOKIE, result.sessionToken, buildSessionCookieOptions(req, ADMIN_SESSION_ABS_TTL_MS));
+    res.cookie("prigid_store_slug", result.store.slug, buildAuxCookieOptions(req, 86400 * 1000));
 
     const hostHeader = (req.headers["x-forwarded-host"] || req.get("host") || req.hostname) as string;
     const canonicalUrl = buildTenantUrl(

@@ -1,18 +1,15 @@
 import { Router, type Response } from "express";
 import { createHash, randomBytes, randomUUID } from "crypto";
 import { db, usersTable, sessionsTable, authRateLimitsTable, appSettingsTable } from "@workspace/db";
-import { eq, and, inArray } from "drizzle-orm";
+import { eq, and, inArray, sql } from "drizzle-orm";
 import { SESSION_COOKIE, extractToken, getSessionUser, requireAdmin } from "../middleware/requireAdmin";
 import { validate } from "../middleware/validate";
 import { z } from "zod";
 import bcrypt from "bcryptjs";
 import { sendEmail, buildWelcomeEmail, getStoreUrl, loadBrandingCache, getBranding } from "../services/mailer";
-import {
-  sendWhatsAppNotification,
-  buildWhatsAppWelcomeMessage,
-} from "../services/whatsappService";
 import { type TenantRequest } from "../middleware/tenantContext";
 import { verifyFirebaseIdToken } from "../services/firebaseAuth";
+import { buildClearCookieOptions, buildSessionCookieOptions } from "../lib/cookieConfig";
 
 const router = Router();
 const PASSWORD_SCHEMA = z.string().min(8).max(128);
@@ -39,17 +36,6 @@ export async function isRateLimited(key: string, limit: number, windowMs: number
   return false;
 }
 
-function isHttpsRequest(req: TenantRequest): boolean {
-  const forwardedProto = String(req.headers["x-forwarded-proto"] || "")
-    .split(",")[0]
-    .trim()
-    .toLowerCase();
-  if (forwardedProto) {
-    return forwardedProto === "https";
-  }
-  return Boolean(req.secure || process.env.NODE_ENV === "production");
-}
-
 async function setSession(
   req: TenantRequest,
   res: Response,
@@ -73,14 +59,7 @@ async function setSession(
     idleExpiresAt,
     revokedAt: null,
   });
-  const isHttps = isHttpsRequest(req);
-  res.cookie(SESSION_COOKIE, token, {
-    httpOnly: true,
-    sameSite: isHttps ? "none" : "lax",
-    secure: isHttps,
-    path: "/",
-    maxAge: absTtlMs,
-  });
+  res.cookie(SESSION_COOKIE, token, buildSessionCookieOptions(req, absTtlMs));
   return token;
 }
 
@@ -93,13 +72,7 @@ async function clearSession(req: TenantRequest, res: Response) {
       : eq(sessionsTable.token, tokenDigest);
     await db.delete(sessionsTable).where(filters).catch(() => {});
   }
-  const isHttps = isHttpsRequest(req);
-  res.clearCookie(SESSION_COOKIE, {
-    httpOnly: true,
-    sameSite: isHttps ? "none" : "lax",
-    secure: isHttps,
-    path: "/",
-  });
+  res.clearCookie(SESSION_COOKIE, buildClearCookieOptions(req));
 }
 
 const registerSchema = z.object({ name: z.string().trim().min(1).max(120), email: emailSchema, password: PASSWORD_SCHEMA });
@@ -149,16 +122,17 @@ router.post("/auth/firebase", validate(firebaseAuthSchema), async (req: TenantRe
   }
 
   const { email, name, uid } = verified;
+  const normalizedEmail = email.trim().toLowerCase();
   
-  let [user] = await db.select().from(usersTable).where(and(eq(usersTable.email, email), eq(usersTable.storeId, storeId))).limit(1);
+  let [user] = await db.select().from(usersTable).where(and(sql`lower(${usersTable.email}) = ${normalizedEmail}`, eq(usersTable.storeId, storeId))).limit(1);
   if (!user) {
     const userId = uid || randomUUID();
     const newUser = {
       id: userId,
       storeId,
       firebaseUid: uid,
-      name: name || email.split("@")[0] || "Valued Customer",
-      email,
+      name: name || normalizedEmail.split("@")[0] || "Valued Customer",
+      email: normalizedEmail,
       role: "CUSTOMER" as const,
       passwordHash: "",
     };
@@ -184,13 +158,7 @@ router.post("/auth/logout", async (req: TenantRequest, res: Response) => { await
 router.post("/auth/logout-all", requireAdmin, async (req: TenantRequest, res: Response) => {
   const storeId = req.storeId!;
   await db.delete(sessionsTable).where(and(eq(sessionsTable.userId, req.adminUser!.id), eq(sessionsTable.storeId, storeId)));
-  const isHttps = isHttpsRequest(req);
-  res.clearCookie(SESSION_COOKIE, {
-    httpOnly: true,
-    sameSite: isHttps ? "none" : "lax",
-    secure: isHttps,
-    path: "/",
-  });
+  res.clearCookie(SESSION_COOKIE, buildClearCookieOptions(req));
   return res.json({ ok: true });
 });
 
@@ -348,7 +316,7 @@ router.get("/auth/google/callback", async (req: TenantRequest, res: Response) =>
     // 5. Look up or create user in usersTable
     let [user] = await db.select()
       .from(usersTable)
-      .where(and(eq(usersTable.email, email), eq(usersTable.storeId, storeId)))
+      .where(and(sql`lower(${usersTable.email}) = ${email}`, eq(usersTable.storeId, storeId)))
       .limit(1);
 
     if (!user) {

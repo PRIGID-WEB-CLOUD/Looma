@@ -131,10 +131,32 @@ export interface WorkerEnv {
   TURN_CREDENTIAL?: string;
   GEMINI_API_KEY?: string;
   COMMERCE_API_URL?: string;
+  COMMERCE_SERVICE?: Fetcher;
   COMMERCE_DEFAULT_STORE_ID?: string;
   COMMERCE_INTERNAL_SSO_SECRET?: string;
   COMMERCE_PUBLISHABLE_KEY?: string;
   COMMERCE_ADMIN_DASHBOARD_URL?: string;
+}
+
+async function fetchCommerceUpstream(
+  env: WorkerEnv,
+  url: string,
+  init?: RequestInit
+): Promise<Response> {
+  if (env.COMMERCE_SERVICE) {
+    try {
+      const parsed = new URL(url);
+      if (parsed.hostname.endsWith('.workers.dev') || parsed.hostname === 'looma-commerce-api.internal') {
+        const req = new Request(url, init);
+        return (await env.COMMERCE_SERVICE.fetch(
+          req as unknown as Parameters<Fetcher['fetch']>[0]
+        )) as unknown as Response;
+      }
+    } catch {
+      // Fall through to standard fetch on invalid URL
+    }
+  }
+  return fetch(url, init);
 }
 
 type AppVariables = {
@@ -1896,8 +1918,11 @@ export function createWorkerApp() {
     }
 
     try {
-      const upstream = await fetch(`${cfg.apiUrl}/api/internal/stores/provision`, {
-        method: 'POST',
+      const upstream = await fetchCommerceUpstream(
+        c.env,
+        `${cfg.apiUrl}/api/internal/stores/provision`,
+        {
+          method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Looma-Internal-Secret': cfg.internalSsoSecret,
@@ -1989,8 +2014,11 @@ export function createWorkerApp() {
     }
 
     try {
-      const upstream = await fetch(`${cfg.apiUrl}/api/internal/stores/sync`, {
-        method: 'POST',
+      const upstream = await fetchCommerceUpstream(
+        c.env,
+        `${cfg.apiUrl}/api/internal/stores/sync`,
+        {
+          method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Looma-Internal-Secret': cfg.internalSsoSecret,
@@ -2082,8 +2110,11 @@ export function createWorkerApp() {
         );
       }
 
-      const provRes = await fetch(`${cfg.apiUrl}/api/internal/stores/provision`, {
-        method: 'POST',
+      const provRes = await fetchCommerceUpstream(
+        c.env,
+        `${cfg.apiUrl}/api/internal/stores/provision`,
+        {
+          method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Looma-Internal-Secret': cfg.internalSsoSecret,
@@ -2122,8 +2153,11 @@ export function createWorkerApp() {
     }
 
     try {
-      const issueRes = await fetch(`${cfg.apiUrl}/api/internal/sso/issue-code`, {
-        method: 'POST',
+      const issueRes = await fetchCommerceUpstream(
+        c.env,
+        `${cfg.apiUrl}/api/internal/sso/issue-code`,
+        {
+          method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Looma-Internal-Secret': cfg.internalSsoSecret,
@@ -2212,8 +2246,11 @@ export function createWorkerApp() {
     }
 
     try {
-      const upstream = await fetch(`${cfg.apiUrl}/api/internal/sessions/revoke`, {
-        method: 'POST',
+      const upstream = await fetchCommerceUpstream(
+        c.env,
+        `${cfg.apiUrl}/api/internal/sessions/revoke`,
+        {
+          method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Looma-Internal-Secret': cfg.internalSsoSecret,
@@ -2327,16 +2364,21 @@ export function createWorkerApp() {
     const bodyBuffer = hasBody ? await c.req.arrayBuffer() : undefined;
 
     try {
-      const upstreamRes = await fetch(upstreamUrl, {
+      const upstreamRes = await fetchCommerceUpstream(c.env, upstreamUrl, {
         method,
         headers: forwardHeaders,
         body: bodyBuffer && bodyBuffer.byteLength > 0 ? bodyBuffer : undefined,
+        redirect: 'manual',
       });
 
       const responseHeaders = new Headers();
       const upstreamType = upstreamRes.headers.get('content-type');
       if (upstreamType) {
         responseHeaders.set('Content-Type', upstreamType);
+      }
+      const upstreamLocation = upstreamRes.headers.get('location');
+      if (upstreamLocation) {
+        responseHeaders.set('Location', upstreamLocation);
       }
       const upstreamCookies =
         typeof (upstreamRes.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie === 'function'
@@ -2582,10 +2624,34 @@ export function createWorkerApp() {
       const url = new URL(c.req.url);
       const pathname = url.pathname;
 
-      const fetchAssetHtml = async (assetPath: string): Promise<Response> => {
-        const primary = (await c.env.ASSETS!.fetch(
-          new Request(new URL(assetPath, url.origin), c.req.raw)
+      const fetchSingleAsset = async (assetPath: string): Promise<Response> => {
+        const assetMethod = c.req.method === 'HEAD' ? 'HEAD' : 'GET';
+        const res = (await c.env.ASSETS!.fetch(
+          new Request(new URL(assetPath, url.origin), {
+            method: assetMethod,
+            headers: c.req.raw.headers,
+          }) as unknown as Parameters<Fetcher['fetch']>[0]
         )) as unknown as Response;
+
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers.get('location');
+          if (location) {
+            const redirected = new URL(location, url.origin);
+            if (redirected.origin === url.origin && redirected.pathname !== assetPath) {
+              return (await c.env.ASSETS!.fetch(
+                new Request(redirected.toString(), {
+                  method: assetMethod,
+                  headers: c.req.raw.headers,
+                }) as unknown as Parameters<Fetcher['fetch']>[0]
+              )) as unknown as Response;
+            }
+          }
+        }
+        return res;
+      };
+
+      const fetchAssetHtml = async (assetPath: string): Promise<Response> => {
+        const primary = await fetchSingleAsset(assetPath);
         if (primary.ok || assetPath === '/index.html') {
           return primary;
         }
@@ -2593,16 +2659,18 @@ export function createWorkerApp() {
           const cfg = parseCommerceConfig(c.env);
           if (cfg.apiUrl) {
             try {
-              const upstream = await fetch(new Request(new URL('/seller/', cfg.apiUrl), c.req.raw));
+              const upstream = await fetchCommerceUpstream(
+                c.env,
+                new URL('/seller/', cfg.apiUrl).toString(),
+                c.req.raw
+              );
               if (upstream.ok) return upstream;
             } catch {
               // fallback to root index if upstream fails
             }
           }
         }
-        return c.env.ASSETS!.fetch(
-          new Request(new URL('/index.html', url.origin), c.req.raw)
-        ) as unknown as Response;
+        return fetchSingleAsset('/index.html');
       };
 
       const isStaticAssetFile = (p: string): boolean =>
@@ -2643,7 +2711,11 @@ export function createWorkerApp() {
           const cfg = parseCommerceConfig(c.env);
           if (cfg.apiUrl) {
             try {
-              const upstream = await fetch(new Request(new URL(pathname + url.search, cfg.apiUrl), c.req.raw));
+              const upstream = await fetchCommerceUpstream(
+                c.env,
+                new URL(pathname + url.search, cfg.apiUrl).toString(),
+                c.req.raw
+              );
               if (upstream.ok) return upstream;
             } catch {
               // fallback below

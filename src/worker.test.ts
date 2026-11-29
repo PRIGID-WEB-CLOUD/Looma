@@ -1015,6 +1015,63 @@ test('Worker static asset routing serves /admin and /landingpage cleanly with tr
   );
   assert.equal(standaloneAdminRes.status, 200);
   assert.equal((await standaloneAdminRes.text()).includes('Standalone Admin'), true);
+
+  // Real Cloudflare Workers Static Assets (auto-trailing-slash) returns 307 for */index.html -> */
+  const cfCanonicalAssets: Fetcher = {
+    async fetch(input: RequestInfo | URL) {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+      if (url.pathname === '/seller/index.html') {
+        return new Response(null, { status: 307, headers: { location: '/seller/' } });
+      }
+      if (url.pathname === '/seller/') {
+        return new Response('<html><title>Seller Portal CF</title></html>', { status: 200 });
+      }
+      if (url.pathname === '/admin/index.html') {
+        return new Response(null, { status: 307, headers: { location: '/admin/' } });
+      }
+      if (url.pathname === '/admin/') {
+        return new Response('<html><title>Admin App CF</title></html>', { status: 200 });
+      }
+      if (url.pathname === '/landingpage/index.html') {
+        return new Response(null, { status: 307, headers: { location: '/landingpage/' } });
+      }
+      if (url.pathname === '/landingpage/') {
+        return new Response('<html><title>Landing App CF</title></html>', { status: 200 });
+      }
+      if (url.pathname === '/index.html') {
+        return new Response(null, { status: 307, headers: { location: '/' } });
+      }
+      return new Response('<html><title>Main App CF</title></html>', { status: 200 });
+    },
+  } as unknown as Fetcher;
+
+  const cfSellerSlash = await app.fetch(
+    new Request('https://looma.prigidcollection.workers.dev/seller/'),
+    { ASSETS: cfCanonicalAssets }
+  );
+  assert.equal(cfSellerSlash.status, 200);
+  assert.equal((await cfSellerSlash.text()).includes('Seller Portal CF'), true);
+
+  const cfSellerSubpath = await app.fetch(
+    new Request('https://looma.prigidcollection.workers.dev/seller/sso?code=abc'),
+    { ASSETS: cfCanonicalAssets }
+  );
+  assert.equal(cfSellerSubpath.status, 200);
+  assert.equal((await cfSellerSubpath.text()).includes('Seller Portal CF'), true);
+
+  const cfAdminSlash = await app.fetch(
+    new Request('https://looma.prigidcollection.workers.dev/admin/'),
+    { ASSETS: cfCanonicalAssets }
+  );
+  assert.equal(cfAdminSlash.status, 200);
+  assert.equal((await cfAdminSlash.text()).includes('Admin App CF'), true);
+
+  const cfLandingSlash = await app.fetch(
+    new Request('https://looma.prigidcollection.workers.dev/landingpage/'),
+    { ASSETS: cfCanonicalAssets }
+  );
+  assert.equal(cfLandingSlash.status, 200);
+  assert.equal((await cfLandingSlash.text()).includes('Landing App CF'), true);
 });
 
 test('Worker commerce and marketplace proxy routes report status, block admin paths, and enforce SSO auth', async () => {
@@ -1375,6 +1432,143 @@ test('Worker SSO authorize/revoke/status and Commerce proxy enforce membership, 
     clearJwkCacheForTests();
   }
 });
+
+test('Worker routes Commerce API proxy and internal SSO calls through COMMERCE_SERVICE binding when bound', async () => {
+  const originalFetch = globalThis.fetch;
+  clearJwkCacheForTests();
+
+  const auth = await setupAuthFixture('service_binding_owner', true);
+  const serviceBindingCalls: Array<{ url: string; headers: Record<string, string> }> = [];
+  const externalFetchCalls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+    if (url.includes('googleapis.com/service_accounts/v1/jwk/securetoken')) {
+      return new Response(JSON.stringify({ keys: [auth.publicJwk] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=300' },
+      });
+    }
+    if (url.includes('identitytoolkit.googleapis.com/v1/accounts:lookup')) {
+      return new Response(
+        JSON.stringify({
+          users: [{ localId: 'service_binding_owner', email: 'owner@looma.app', emailVerified: true, disabled: false }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('firestore.googleapis.com/v1/projects/')) {
+      if (url.endsWith('/documents/businessProfiles/bp_cf_worker')) {
+        return new Response(
+          JSON.stringify({
+            fields: {
+              ownerUid: { stringValue: 'service_binding_owner' },
+              status: { stringValue: 'ACTIVE' },
+              slug: { stringValue: 'atelier-cf' },
+              name: { stringValue: 'Atelier CF' },
+              commerceStoreId: { stringValue: 'store-cf-1' },
+              commerceStoreSlug: { stringValue: 'atelier-cf' },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/documents/businessMemberships/bp_cf_worker_service_binding_owner')) {
+        return new Response(
+          JSON.stringify({
+            fields: {
+              role: { stringValue: 'OWNER' },
+              status: { stringValue: 'ACTIVE' },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
+    }
+
+    externalFetchCalls.push(url);
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  const mockCommerceService: Fetcher = {
+    async fetch(input: RequestInfo | URL, init?: RequestInit) {
+      const req = input instanceof Request ? input : new Request(input, init);
+      const headersObj: Record<string, string> = {};
+      req.headers.forEach((v, k) => {
+        headersObj[k] = v;
+      });
+      serviceBindingCalls.push({ url: req.url, headers: headersObj });
+      if (req.url.endsWith('/api/internal/sso/issue-code')) {
+        return new Response(
+          JSON.stringify({
+            code: 'cf_service_code_1',
+            storeId: 'store-cf-1',
+            storeSlug: 'atelier-cf',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true, via: 'service-binding' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  } as unknown as Fetcher;
+
+  try {
+    const app = createWorkerApp();
+    const env: WorkerEnv = {
+      ASSETS: createMockAssets(),
+      FIREBASE_PROJECT_ID: auth.projectId,
+      FIREBASE_API_KEY: 'test_api_key',
+      COMMERCE_API_URL: 'https://looma-commerce-api.prigidcollection.workers.dev',
+      COMMERCE_ADMIN_DASHBOARD_URL: 'https://looma.prigidcollection.workers.dev/seller',
+      COMMERCE_INTERNAL_SSO_SECRET: 'internal_secret_cf_test',
+      COMMERCE_SERVICE: mockCommerceService,
+    };
+
+    const marketRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/marketplace/products'),
+      env
+    );
+    assert.equal(marketRes.status, 200);
+    assert.deepEqual(await marketRes.json(), { ok: true, via: 'service-binding' });
+
+    const ssoRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/commerce/sso/authorize', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${auth.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ businessProfileId: 'bp_cf_worker' }),
+      }),
+      env
+    );
+    assert.equal(ssoRes.status, 200);
+    const ssoJson = (await ssoRes.json()) as { redirectUrl: string };
+    assert.equal(
+      ssoJson.redirectUrl,
+      'https://looma.prigidcollection.workers.dev/seller/sso?code=cf_service_code_1'
+    );
+
+    assert.equal(externalFetchCalls.length, 0);
+    assert.equal(
+      serviceBindingCalls.some((c) => c.url === 'https://looma-commerce-api.prigidcollection.workers.dev/api/marketplace/products'),
+      true
+    );
+    assert.equal(
+      serviceBindingCalls.some((c) => c.url === 'https://looma-commerce-api.prigidcollection.workers.dev/api/internal/sso/issue-code'),
+      true
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearJwkCacheForTests();
+  }
+});
+
 
 
 

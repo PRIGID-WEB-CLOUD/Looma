@@ -619,8 +619,11 @@ function ApiKeysPanel() {
 export default function AdminSettingsPage() {
   const [activeSection, setActiveSection] = useState<Section>("email");
 
-  const [senderName,    setSenderName]    = useState("Store Concierge");
-  const [senderEmail,   setSenderEmail]   = useState("");
+  const [senderName,         setSenderName]         = useState("Store Concierge");
+  const [senderEmail,        setSenderEmail]        = useState("");
+  const [storeWhatsappPhone, setStoreWhatsappPhone] = useState("");
+  const [lowStockAlertEmail, setLowStockAlertEmail] = useState("");
+  const [lowStockAlertPhone, setLowStockAlertPhone] = useState("");
 
   const [cloudName,    setCloudName]    = useState("");
   const [cloudApiKey,  setCloudApiKey]  = useState("");
@@ -709,6 +712,7 @@ export default function AdminSettingsPage() {
   };
 
   const [testEmailResult,    setTestEmailResult]    = useState<{ ok: boolean; msg: string } | null>(null);
+  const [testWhatsappResult, setTestWhatsappResult] = useState<{ ok: boolean; msg: string } | null>(null);
   const [testCloudResult,    setTestCloudResult]    = useState<{ ok: boolean; msg: string } | null>(null);
   const [testKlaviyoResult,  setTestKlaviyoResult]  = useState<{ ok: boolean; msg: string } | null>(null);
   const [savedSection,       setSavedSection]       = useState<Section | null>(null);
@@ -745,6 +749,9 @@ export default function AdminSettingsPage() {
     const s = data.settings;
     setSenderName(s.sender_name ?? "Store Concierge");
     setSenderEmail(s.store_email ?? s.sender_email ?? "");
+    setStoreWhatsappPhone(s.store_whatsapp_phone ?? s.notification_phone ?? s.store_phone ?? "");
+    setLowStockAlertEmail(s.low_stock_alert_email ?? "");
+    setLowStockAlertPhone(s.low_stock_alert_phone ?? "");
     setCloudName(s.cloudinary_cloud_name    ?? "");
     setCloudApiKey(s.cloudinary_api_key     ?? "");
     setCloudSecret(s.cloudinary_api_secret ? MASK : "");
@@ -803,8 +810,12 @@ export default function AdminSettingsPage() {
       sender_name: senderName,
       store_email: senderEmail,
       sender_email: senderEmail,
+      store_whatsapp_phone: storeWhatsappPhone.trim(),
+      low_stock_alert_email: lowStockAlertEmail.trim(),
+      low_stock_alert_phone: lowStockAlertPhone.trim(),
     });
     setTestEmailResult(null);
+    setTestWhatsappResult(null);
   };
 
   const saveStore = async () => {
@@ -860,9 +871,31 @@ export default function AdminSettingsPage() {
     try {
       const res = await fetch("/api/settings/test/email", { method: "POST" });
       const data = await res.json();
-      if (res.ok) setTestEmailResult({ ok: true, msg: `Notification dispatched to ${data.sentTo}` });
-      else setTestEmailResult({ ok: false, msg: data.error });
+      if (res.ok && data.ok) {
+        const channelLabel =
+          data.channel === "smtp"
+            ? `Delivered via SMTP to ${data.sentTo}`
+            : data.deliveryState === "SUCCESS"
+              ? `Delivered via Firestore Mail to ${data.sentTo}`
+              : `Queued for delivery (${data.deliveryState || "PENDING"}) to ${data.sentTo}`;
+        setTestEmailResult({ ok: true, msg: channelLabel });
+      } else {
+        setTestEmailResult({ ok: false, msg: data.error || "Email dispatch failed" });
+      }
     } catch { setTestEmailResult({ ok: false, msg: "Connection failed" }); }
+  };
+
+  const testWhatsapp = async () => {
+    setTestWhatsappResult(null);
+    try {
+      const res = await fetch("/api/settings/test/whatsapp", { method: "POST" });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        setTestWhatsappResult({ ok: true, msg: `WhatsApp message dispatched to ${data.sentTo}` });
+      } else {
+        setTestWhatsappResult({ ok: false, msg: data.error || "WhatsApp dispatch failed" });
+      }
+    } catch { setTestWhatsappResult({ ok: false, msg: "Connection failed" }); }
   };
 
   const testCloudinary = async () => {
@@ -1020,24 +1053,63 @@ export default function AdminSettingsPage() {
                             placeholder="concierge@yourdomain.com"
                             hint="Address used for system dispatches and order alerts."
                           />
+                          <Field
+                            label="Low-Stock Alert Email (Optional)"
+                            value={lowStockAlertEmail}
+                            onChange={setLowStockAlertEmail}
+                            placeholder="inventory@yourdomain.com"
+                            hint="Dedicated recipient for low-stock threshold alerts (defaults to Store Email)."
+                          />
+                          <Field
+                            label="Store WhatsApp Notification Phone"
+                            value={storeWhatsappPhone}
+                            onChange={setStoreWhatsappPhone}
+                            placeholder="+14155552671"
+                            hint="International E.164 phone number for store WhatsApp alerts (e.g. +233..., +1...)."
+                          />
+                          <div className="sm:col-span-2">
+                            <Field
+                              label="Low-Stock WhatsApp Phone Override (Optional)"
+                              value={lowStockAlertPhone}
+                              onChange={setLowStockAlertPhone}
+                              placeholder="+14155552671"
+                              hint="Dedicated international WhatsApp phone number for inventory threshold alerts (defaults to Store WhatsApp Phone)."
+                            />
+                          </div>
                         </div>
 
                         {testEmailResult && (
                           <div className={`p-4 rounded-lg flex items-center gap-3 ${
                             testEmailResult.ok ? "bg-[#e6f7f1] text-[#006c49]" : "bg-[#ffdad6] text-[#ba1a1a]"
                           }`}>
-                            {testEmailResult.ok ? <MdCheckCircle className="text-lg" /> : <MdError className="text-lg" />}
+                            {testEmailResult.ok ? <MdCheckCircle className="text-lg shrink-0" /> : <MdError className="text-lg shrink-0" />}
                             <p className="text-sm font-[Manrope] font-bold">{testEmailResult.msg}</p>
+                          </div>
+                        )}
+
+                        {testWhatsappResult && (
+                          <div className={`p-4 rounded-lg flex items-center gap-3 ${
+                            testWhatsappResult.ok ? "bg-[#e6f7f1] text-[#006c49]" : "bg-[#ffdad6] text-[#ba1a1a]"
+                          }`}>
+                            {testWhatsappResult.ok ? <MdCheckCircle className="text-lg shrink-0" /> : <MdError className="text-lg shrink-0" />}
+                            <p className="text-sm font-[Manrope] font-bold">{testWhatsappResult.msg}</p>
                           </div>
                         )}
                       </div>
 
                       <div className="px-4 sm:px-8 py-5 border-t border-[#e5eeff] bg-[#f8f9ff] flex flex-col sm:flex-row items-center justify-between gap-4">
-                        <button onClick={testEmail}
-                          className="w-full sm:w-auto px-5 py-2 border border-[#c6c6cd] font-[Manrope] font-bold text-[10px] tracking-widest uppercase hover:bg-white transition-all rounded-lg flex items-center justify-center gap-2">
-                          <MdSend className="text-sm" />
-                          Test Notification
-                        </button>
+                        <div className="flex flex-col sm:flex-row gap-3 w-full sm:w-auto">
+                          <button onClick={testEmail}
+                            className="w-full sm:w-auto px-5 py-2 border border-[#c6c6cd] font-[Manrope] font-bold text-[10px] tracking-widest uppercase hover:bg-white transition-all rounded-lg flex items-center justify-center gap-2">
+                            <MdSend className="text-sm" />
+                            Test Email
+                          </button>
+                          <button onClick={testWhatsapp}
+                            className="w-full sm:w-auto px-5 py-2 border border-[#c6c6cd] font-[Manrope] font-bold text-[10px] tracking-widest uppercase hover:bg-white transition-all rounded-lg flex items-center justify-center gap-2">
+                            <MdChatBubble className="text-sm" />
+                            Test WhatsApp
+                          </button>
+                        </div>
                         <button onClick={saveEmail} disabled={saveMutation.isPending}
                           className="w-full sm:w-auto px-8 py-2.5 bg-black text-white font-[Manrope] font-bold text-[10px] tracking-widest uppercase hover:bg-[#006c49] transition-all rounded-lg shadow disabled:opacity-60 flex items-center justify-center gap-2">
                           {saveMutation.isPending

@@ -27,6 +27,8 @@ import {
 import { enqueueOutboxEvent, processPendingOutbox } from "../services/firestoreSyncWorker";
 import { enqueueProductOutboxSnapshot, restoreOrderInventoryTx } from "../services/inventoryService";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { isHttpsRequest } from "../lib/cookieConfig";
+import { countryCodeToCallingCode, resolveOrderCustomerPhone } from "../lib/notifications";
 
 const router = Router();
 const CART_COOKIE = "luxe_cart";
@@ -188,7 +190,7 @@ async function checkoutSessionId(req: TenantRequest, res: Response) {
   res.cookie(CART_COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: isHttpsRequest(req),
     maxAge: 180 * 24 * 60 * 60 * 1000,
   });
   return `anon:${token}`;
@@ -767,7 +769,7 @@ async function tryAutoForwardToEprolo(order: typeof ordersTable.$inferSelect) {
   }
 }
 
-async function finalizePaidTransaction(reference: string, gatewayData: Record<string, unknown>, expectedStoreId?: string) {
+export async function finalizePaidTransaction(reference: string, gatewayData: Record<string, unknown>, expectedStoreId?: string) {
   const order = await db.transaction(async (tx) => {
     const [transaction] = await tx.select().from(paymentTransactionsTable)
       .where(expectedStoreId
@@ -910,7 +912,7 @@ async function finalizePaidTransaction(reference: string, gatewayData: Record<st
 
   eventBus.publish({ type: "new_order", storeId: order.storeId, payload: {
     id: order.id, storeId: order.storeId, customerName: order.customerName, customerEmail: order.customerEmail,
-    total: order.total, status: order.status, createdAt: order.createdAt.toISOString(),
+    total: order.total, status: order.status, createdAt: new Date(order.createdAt).toISOString(),
   }});
   void tryAutoForwardToEprolo(order);
 
@@ -927,18 +929,25 @@ async function finalizePaidTransaction(reference: string, gatewayData: Record<st
       storeId: order.storeId,
       storeName,
     });
-    sendEmail({ to: order.customerEmail, ...emailData, storeId: order.storeId }).catch(() => {});
+    sendEmail({ to: order.customerEmail, ...emailData, storeId: order.storeId }).then((res) => {
+      if (!res.ok) console.warn(`[Order Email] Failed for order ${order.id}: ${res.error}`);
+    }).catch(() => {});
 
-    const itemSummary = items.map((i) => `${i.name} (x${i.qty})`).join(", ");
-    const waText = buildWhatsAppOrderConfirmationMessage({
-      orderId: order.id,
-      recipientName: order.customerName,
-      total: order.total,
-      itemSummary,
-      orderUrl: `${storeUrl}/account/orders`,
-      storeName,
+    const customerPhone = resolveOrderCustomerPhone(order as any, {
+      defaultCallingCode: countryCodeToCallingCode(brand?.store_country_code),
     });
-    sendWhatsAppNotification(order.customerEmail, waText, order.storeId).catch(() => {});
+    if (customerPhone) {
+      const itemSummary = items.map((i) => `${i.name} (x${i.qty})`).join(", ");
+      const waText = buildWhatsAppOrderConfirmationMessage({
+        orderId: order.id,
+        recipientName: order.customerName,
+        total: order.total,
+        itemSummary,
+        orderUrl: `${storeUrl}/account/orders`,
+        storeName,
+      });
+      sendWhatsAppNotification(customerPhone.e164, waText, order.storeId).catch(() => {});
+    }
   }).catch(() => {});
 
   return order;
@@ -1044,16 +1053,23 @@ router.put("/orders/:id", requireAdmin, async (req: TenantRequest, res) => {
         storeId,
         storeName,
       });
-      sendEmail({ to: updatedOrder.customerEmail, ...emailData, storeId }).catch(() => {});
+      sendEmail({ to: updatedOrder.customerEmail, ...emailData, storeId }).then((emailRes) => {
+        if (!emailRes.ok) console.warn(`[Order Status Email] Failed for order ${updatedOrder.id}: ${emailRes.error}`);
+      }).catch(() => {});
 
-      const waText = buildWhatsAppOrderStatusUpdateMessage({
-        orderId: updatedOrder.id,
-        recipientName: updatedOrder.customerName,
-        status: updatedOrder.status,
-        orderUrl: `${storeUrl}/account/orders`,
-        storeName,
+      const customerPhone = resolveOrderCustomerPhone(updatedOrder as any, {
+        defaultCallingCode: countryCodeToCallingCode(brand?.store_country_code),
       });
-      sendWhatsAppNotification(updatedOrder.customerEmail, waText, storeId).catch(() => {});
+      if (customerPhone) {
+        const waText = buildWhatsAppOrderStatusUpdateMessage({
+          orderId: updatedOrder.id,
+          recipientName: updatedOrder.customerName,
+          status: updatedOrder.status,
+          orderUrl: `${storeUrl}/account/orders`,
+          storeName,
+        });
+        sendWhatsAppNotification(customerPhone.e164, waText, storeId).catch(() => {});
+      }
     }).catch(() => {});
   }
 
@@ -1135,16 +1151,23 @@ router.put("/orders", requireAdmin, async (req: TenantRequest, res) => {
         storeId,
         storeName,
       });
-      sendEmail({ to: updatedOrder.customerEmail, ...emailData, storeId }).catch(() => {});
+      sendEmail({ to: updatedOrder.customerEmail, ...emailData, storeId }).then((emailRes) => {
+        if (!emailRes.ok) console.warn(`[Order Status Email] Failed for order ${updatedOrder.id}: ${emailRes.error}`);
+      }).catch(() => {});
 
-      const waText = buildWhatsAppOrderStatusUpdateMessage({
-        orderId: updatedOrder.id,
-        recipientName: updatedOrder.customerName,
-        status: updatedOrder.status,
-        orderUrl: `${storeUrl}/account/orders`,
-        storeName,
+      const customerPhone = resolveOrderCustomerPhone(updatedOrder as any, {
+        defaultCallingCode: countryCodeToCallingCode(brand?.store_country_code),
       });
-      sendWhatsAppNotification(updatedOrder.customerEmail, waText, storeId).catch(() => {});
+      if (customerPhone) {
+        const waText = buildWhatsAppOrderStatusUpdateMessage({
+          orderId: updatedOrder.id,
+          recipientName: updatedOrder.customerName,
+          status: updatedOrder.status,
+          orderUrl: `${storeUrl}/account/orders`,
+          storeName,
+        });
+        sendWhatsAppNotification(customerPhone.e164, waText, storeId).catch(() => {});
+      }
     }).catch(() => {});
   }
 
@@ -1278,7 +1301,7 @@ router.get("/media", requireAdmin, async (req: TenantRequest, res: Response) => 
     height: null,
     bytes: i.size,
     folder: "uploads",
-    createdAt: i.createdAt.toISOString(),
+    createdAt: new Date(i.createdAt).toISOString(),
   }));
   return res.json({
     assets,

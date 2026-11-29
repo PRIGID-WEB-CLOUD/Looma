@@ -15,6 +15,7 @@ import { getSessionUser, requireAdmin } from "../middleware/requireAdmin";
 import { validate } from "../middleware/validate";
 import { z } from "zod";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { isHttpsRequest } from "../lib/cookieConfig";
 
 const router = Router();
 const CART_COOKIE = "luxe_cart";
@@ -47,7 +48,7 @@ async function sessionId(req: TenantRequest, res: Response) {
   res.cookie(CART_COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: isHttpsRequest(req),
     maxAge: 180 * 24 * 60 * 60 * 1000,
   });
   return `anon:${token}`;

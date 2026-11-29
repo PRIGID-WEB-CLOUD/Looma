@@ -15,7 +15,10 @@ import { z } from "zod";
 import { type TenantRequest } from "../middleware/tenantContext";
 
 const router = Router();
-router.use("/channels", requireAdmin);
+router.use("/channels", (req, res, next) => {
+  if (req.path === "/meta/callback") return next();
+  return requireAdmin(req, res, next);
+});
 
 type ChannelStatus = "CONNECTED" | "PAUSED" | "DISCONNECTED";
 type EventType = "sync" | "error" | "warning" | "info";
@@ -311,6 +314,7 @@ export async function addEvent(
     // Publish via eventBus to admin clients in real time
     eventBus.publish({
       type: "channel_event",
+      storeId,
       payload: {
         ...payload,
         createdAt: createdAt.toISOString(),

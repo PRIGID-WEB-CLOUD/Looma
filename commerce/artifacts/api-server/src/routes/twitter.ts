@@ -7,7 +7,10 @@ import { db, twitterHashtagsTable, twitterAutoRulesTable, twitterTweetQueueTable
 import { and, desc, eq } from "drizzle-orm";
 
 const router = Router();
-router.use("/twitter", requireAdmin);
+router.use("/twitter", (req, res, next) => {
+  if (req.path === "/callback") return next();
+  return requireAdmin(req, res, next);
+});
 router.use("/channels/twitter", requireAdmin);
 
 // ── Helpers ───────────────────────────────────────────────────────────────────

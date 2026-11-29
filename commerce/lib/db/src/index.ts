@@ -3,11 +3,23 @@ import pg from "pg";
 import * as schema from "./schema/index";
 import fs from "fs";
 import path from "path";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { resolvePgPoolConfig } from "./pgConfig";
 
 const { Pool } = pg;
 
-let pool: any;
-let db: any;
+interface RequestDbScope {
+  db: any;
+  pool: any;
+}
+
+const requestDbStorage = new AsyncLocalStorage<RequestDbScope>();
+const isWorkerRuntime =
+  typeof (globalThis as any).WebSocketPair !== "undefined" ||
+  process.env.CLOUDFLARE_WORKER === "true";
+
+let globalPool: any;
+let globalDb: any;
 
 const dbFilePath = process.env.DB_FALLBACK_FILE || path.resolve(process.cwd(), "artifacts/db-fallback/db.json");
 let seedingPromise: Promise<void> | null = null;
@@ -82,6 +94,11 @@ function evaluateCondition(row: any, cond: any): boolean {
       }
     }
 
+    // Unpack single-condition SQL wrappers e.g. and(cond, undefined) -> new SQL([cond])
+    if (chunks.length === 1 && chunks[0] && chunks[0].queryChunks) {
+      return evaluateCondition(row, chunks[0]);
+    }
+
     const isAnd = chunks.some((k: any) => Array.isArray(k?.value) && k.value.some((v: any) => typeof v === "string" && v.includes(" and ")));
     const isOr = chunks.some((k: any) => Array.isArray(k?.value) && k.value.some((v: any) => typeof v === "string" && v.includes(" or ")));
 
@@ -98,20 +115,28 @@ function evaluateCondition(row: any, cond: any): boolean {
     let colTableName = "";
     let op = "=";
     let rightVal: any = undefined;
+    const rightList: any[] = [];
+    let isLowerCol = false;
 
     for (const chunk of chunks) {
-      if (!chunk) continue;
-      if (chunk.name || chunk.key) {
+      if (chunk === null || chunk === undefined) continue;
+      if (typeof chunk === "string" || typeof chunk === "number" || typeof chunk === "boolean" || chunk instanceof Date) {
+        rightVal = chunk;
+        rightList.push(chunk);
+      } else if (chunk.name || chunk.key) {
         colName = chunk.name || chunk.key;
         if (chunk.table) {
           colTableName = getTableName(chunk.table);
         }
       } else if (chunk.value !== undefined && !Array.isArray(chunk.value)) {
         rightVal = chunk.value;
+        rightList.push(chunk.value);
       } else if (chunk.constructor?.name === "Param") {
         rightVal = chunk.value;
+        rightList.push(chunk.value);
       } else if (Array.isArray(chunk.value)) {
         const str = chunk.value.join("");
+        if (str.toLowerCase().includes("lower(")) isLowerCol = true;
         if (str.includes(" = ")) op = "=";
         else if (str.includes(" <> ") || str.includes(" != ")) op = "<>";
         else if (str.includes(" >= ")) op = ">=";
@@ -126,7 +151,8 @@ function evaluateCondition(row: any, cond: any): boolean {
 
     if (colName) {
       const targetRow = (colTableName && row?.__tables?.[colTableName]) ? row.__tables[colTableName] : row;
-      const rawVal = readRowValue(targetRow, colName);
+      const rawField = readRowValue(targetRow, colName);
+      const rawVal = isLowerCol && typeof rawField === "string" ? rawField.toLowerCase() : rawField;
 
       const normalizeComparable = (v: any): any => {
         if (v instanceof Date) return v.getTime();
@@ -146,7 +172,10 @@ function evaluateCondition(row: any, cond: any): boolean {
       if (op === ">=") return val >= cmpRight;
       if (op === "<") return val < cmpRight;
       if (op === "<=") return val <= cmpRight;
-      if (op === "in") return Array.isArray(rightVal) ? rightVal.includes(rawVal) : false;
+      if (op === "in") {
+        const expanded = Array.isArray(rightVal) ? rightVal : rightList;
+        return expanded.includes(rawVal);
+      }
       if (op === "is_not_null") return rawVal !== null && rawVal !== undefined;
       if (op === "is_null") return rawVal === null || rawVal === undefined;
       return val == cmpRight;
@@ -374,11 +403,12 @@ async function executeQuery(chain: QueryChain) {
             const chunks = (v as any).queryChunks;
             const colChunk = chunks.find((c: any) => c && (c.name || c.key));
             const opChunk = chunks.find((c: any) => Array.isArray(c?.value) && (c.value.join('').includes('-') || c.value.join('').includes('+')));
-            const paramChunk = chunks.find((c: any) => c && !Array.isArray(c.value) && typeof c.value === 'number');
-            if (colChunk && opChunk && paramChunk) {
+            const numChunk = chunks.find((c: any) => typeof c === 'number' || (c && !Array.isArray(c.value) && typeof c.value === 'number'));
+            const numericDelta = typeof numChunk === 'number' ? numChunk : numChunk?.value;
+            if (colChunk && opChunk && typeof numericDelta === 'number') {
               const cur = Number(rows[i][colChunk.name] ?? rows[i][k] ?? 0);
               const isSub = opChunk.value.join('').includes('-');
-              resolvedUpdate[k] = isSub ? cur - Number(paramChunk.value) : cur + Number(paramChunk.value);
+              resolvedUpdate[k] = isSub ? cur - numericDelta : cur + numericDelta;
             } else if (colChunk) {
               resolvedUpdate[k] = rows[i][colChunk.name] ?? rows[i][k];
             }
@@ -506,52 +536,140 @@ class QueryChain {
   }
 }
 
-if (process.env.DATABASE_URL) {
+if (!isWorkerRuntime && process.env.DATABASE_URL) {
   try {
-    pool = new Pool({ connectionString: process.env.DATABASE_URL });
-    db = drizzle(pool, { schema });
+    const resolvedPg = resolvePgPoolConfig(process.env.DATABASE_URL);
+    globalPool = new Pool(resolvedPg.poolConfig);
+    globalDb = drizzle(globalPool, { schema });
+    console.log(
+      `[DB] Initialized PostgreSQL pool (ssl=${resolvedPg.sslEnabled ? resolvedPg.sslMode : "disabled"}, rejectUnauthorized=${resolvedPg.rejectUnauthorized}, customCa=${resolvedPg.hasCustomCa})`
+    );
   } catch (err) {
     console.warn("[AI Studio] Database connection failed:", err);
   }
 }
 
-if (!db) {
-  console.warn("[AI Studio] DATABASE_URL is not set or connection failed — using local JSON file-based persistent db fallback");
+if (!globalDb) {
+  if (!isWorkerRuntime) {
+    console.warn("[AI Studio] DATABASE_URL is not set or connection failed — using local JSON file-based persistent db fallback");
+  }
   
-  pool = {
+  globalPool = {
+    query: async () => {
+      throw new Error(
+        isWorkerRuntime
+          ? "PostgreSQL connection is not configured for this Cloudflare Worker request (bind HYPERDRIVE or set DATABASE_URL)."
+          : "PostgreSQL pool is unavailable (JSON fallback active)."
+      );
+    },
     end: async () => {
-      console.log("[Fallback DB] Pool ending (no-op)");
+      if (!isWorkerRuntime) {
+        console.log("[Fallback DB] Pool ending (no-op)");
+      }
     }
   };
 
-  db = {
-    select: (fields?: any) => new QueryChain('select', null, fields),
-    insert: (table: any) => new QueryChain('insert', table),
-    update: (table: any) => new QueryChain('update', table),
-    delete: (table: any) => new QueryChain('delete', table),
-    execute: async () => [],
-    transaction: async (cb: (tx: any) => Promise<any>) => cb(db),
-  };
+  if (isWorkerRuntime) {
+    const missingDbError = () => {
+      throw new Error(
+        "Commerce PostgreSQL database is not configured in Cloudflare Workers. Bind HYPERDRIVE or set DATABASE_URL secret."
+      );
+    };
+    globalDb = {
+      select: missingDbError,
+      insert: missingDbError,
+      update: missingDbError,
+      delete: missingDbError,
+      execute: missingDbError,
+      transaction: missingDbError,
+    };
+  } else {
+    globalDb = {
+      select: (fields?: any) => new QueryChain('select', null, fields),
+      insert: (table: any) => new QueryChain('insert', table),
+      update: (table: any) => new QueryChain('update', table),
+      delete: (table: any) => new QueryChain('delete', table),
+      execute: async () => [],
+      transaction: async (cb: (tx: any) => Promise<any>) => cb(globalDb),
+    };
 
-  const dbData = loadDb();
-  if (!dbData.stores || dbData.stores.length === 0) {
-    if (!seedingPromise) {
-      console.log("[Fallback DB] Database is empty. Running automatic seed...");
-      seedingPromise = (async () => {
-        isSeeding = true;
-        try {
-          const { seed } = await import("./seed");
-          await seed();
-          console.log("[Fallback DB] Automatic seed completed successfully!");
-        } catch (err) {
-          console.error("[Fallback DB] Failed to run automatic seed:", err);
-        } finally {
-          isSeeding = false;
-        }
-      })();
+    const dbData = loadDb();
+    if (!dbData.stores || dbData.stores.length === 0) {
+      if (!seedingPromise) {
+        console.log("[Fallback DB] Database is empty. Running automatic seed...");
+        seedingPromise = (async () => {
+          isSeeding = true;
+          try {
+            const { seed } = await import("./seed");
+            await seed();
+            console.log("[Fallback DB] Automatic seed completed successfully!");
+          } catch (err) {
+            console.error("[Fallback DB] Failed to run automatic seed:", err);
+          } finally {
+            isSeeding = false;
+          }
+        })();
+      }
     }
   }
 }
+
+export async function runWithDbConnection<T>(
+  connectionString: string | undefined,
+  fn: () => Promise<T>,
+  waitUntil?: (promise: Promise<unknown>) => void,
+  options?: { isHyperdrive?: boolean }
+): Promise<T> {
+  const conn = connectionString?.trim();
+  if (!conn) {
+    return fn();
+  }
+
+  const resolvedPg = resolvePgPoolConfig(conn, {
+    ...process.env,
+    ...(options?.isHyperdrive ? { PG_HYPERDRIVE: "true" } : {}),
+  });
+  const reqPool = new Pool({
+    ...resolvedPg.poolConfig,
+    max: options?.isHyperdrive ? 2 : 3,
+    idleTimeoutMillis: 5_000,
+    connectionTimeoutMillis: 10_000,
+  });
+  const reqDb = drizzle(reqPool, { schema });
+
+  try {
+    return await requestDbStorage.run({ db: reqDb, pool: reqPool }, fn);
+  } finally {
+    const cleanup = reqPool.end().catch(() => {});
+    if (waitUntil) {
+      waitUntil(cleanup);
+    } else {
+      await cleanup;
+    }
+  }
+}
+
+const db: any = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      const targetDb = requestDbStorage.getStore()?.db ?? globalDb;
+      const value = Reflect.get(targetDb, prop, targetDb);
+      return typeof value === "function" ? value.bind(targetDb) : value;
+    },
+  }
+);
+
+const pool: any = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      const targetPool = requestDbStorage.getStore()?.pool ?? globalPool;
+      const value = Reflect.get(targetPool, prop, targetPool);
+      return typeof value === "function" ? value.bind(targetPool) : value;
+    },
+  }
+);
 
 export { pool, db };
 export * from "./schema/index";

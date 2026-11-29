@@ -5,8 +5,9 @@ import { requireAdmin } from "../middleware/requireAdmin";
 import { addEvent, getChannelCredentials } from "./channels";
 import { eventBus } from "../lib/eventBus";
 import { logger } from "../lib/logger";
-import { eq, desc, asc, sql, or, and } from "drizzle-orm";
+import { eq, desc, asc, or, and, inArray, isNull } from "drizzle-orm";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { normalizeWhatsAppPhone } from "../lib/notifications";
 
 const router = Router();
 router.use("/chat", requireAdmin);
@@ -34,8 +35,8 @@ async function getActiveAssetIds(storeId: string) {
 router.get("/chat/health", async (req: TenantRequest, res: Response) => {
   const storeId = req.storeId!;
   try {
-    const rows = await db.execute(sql`SELECT count(*) as count FROM ${messagesTable} WHERE store_id = ${storeId}`);
-    res.json({ ok: true, count: rows.rows[0].count });
+    const rows = await db.select({ id: messagesTable.id }).from(messagesTable).where(eq(messagesTable.storeId, storeId));
+    res.json({ ok: true, count: rows.length });
   } catch (err: any) {
     logger.error({ err }, "CRM Health Check Failed");
     res.status(500).json({ ok: false, error: err.message });
@@ -60,8 +61,8 @@ router.get("/chat/messages", async (req: TenantRequest, res: Response) => {
       filters = and(
         filters,
         or(
-          sql`${messagesTable.recipientId} IN (${activeIds.join(',')})`,
-          sql`${messagesTable.recipientId} IS NULL`,
+          inArray(messagesTable.recipientId, activeIds),
+          isNull(messagesTable.recipientId),
           eq(messagesTable.channel, "whatsapp") // WhatsApp often uses phone_number_id but let's be safe
         )
       ) as any;
@@ -135,33 +136,39 @@ router.post("/chat/messages", async (req: TenantRequest, res: Response) => {
     // Trigger Outgoing Live Messaging API if credentials exist
     if (type === "message" && channelType === "chat" && phone) {
       if (channel === "whatsapp") {
-        const waCreds = await getChannelCredentials("whatsapp", storeId);
-        const phoneNumberId = waCreds["phone_number_id"];
-        const token = waCreds["system_access_token"];
-        if (phoneNumberId && token) {
-          try {
-            const r = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-              body: JSON.stringify({
-                messaging_product: "whatsapp",
-                to: phone.replace(/\D/g, ""), // clean non-digits
-                type: "text",
-                text: { preview_url: false, body: text },
-              }),
-            });
-            const resData = await r.json() as Record<string, any>;
-            if (!r.ok || resData.error) {
-              const errorMsg = resData.error?.message || "Unknown Meta API error";
-              logger.warn({ error: resData.error }, "WhatsApp API rejection on outgoing message");
-              await addEvent("whatsapp", "Outbound message failed", `Meta API Error: ${errorMsg}`, "error", storeId);
-            } else {
-              await db.update(messagesTable).set({ status: "delivered" }).where(and(eq(messagesTable.id, messageId), eq(messagesTable.storeId, storeId)));
-              inserted.status = "delivered";
+        const normalizedPhone = normalizeWhatsAppPhone(phone);
+        if (!normalizedPhone) {
+          logger.warn({ phone, storeId, messageId }, "Rejected outgoing WhatsApp CRM reply: invalid international phone number");
+          await addEvent("whatsapp", "Outbound message skipped", "Recipient is not a valid international WhatsApp phone number.", "warning", storeId);
+        } else {
+          const waCreds = await getChannelCredentials("whatsapp", storeId);
+          const phoneNumberId = waCreds["phone_number_id"];
+          const token = waCreds["system_access_token"];
+          if (phoneNumberId && token) {
+            try {
+              const r = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+                body: JSON.stringify({
+                  messaging_product: "whatsapp",
+                  to: normalizedPhone.waDigits,
+                  type: "text",
+                  text: { preview_url: false, body: text },
+                }),
+              });
+              const resData = await r.json() as Record<string, any>;
+              if (!r.ok || resData.error) {
+                const errorMsg = resData.error?.message || "Unknown Meta API error";
+                logger.warn({ error: resData.error }, "WhatsApp API rejection on outgoing message");
+                await addEvent("whatsapp", "Outbound message failed", `Meta API Error: ${errorMsg}`, "error", storeId);
+              } else {
+                await db.update(messagesTable).set({ status: "delivered" }).where(and(eq(messagesTable.id, messageId), eq(messagesTable.storeId, storeId)));
+                inserted.status = "delivered";
+              }
+            } catch (err) {
+              logger.error({ err }, "Error calling outgoing WhatsApp API");
+              await addEvent("whatsapp", "Outbound message failed", `Network Error: ${String(err)}`, "error", storeId);
             }
-          } catch (err) {
-            logger.error({ err }, "Error calling outgoing WhatsApp API");
-            await addEvent("whatsapp", "Outbound message failed", `Network Error: ${String(err)}`, "error", storeId);
           }
         }
       } else if (channel === "facebook" || channel === "instagram") {
@@ -203,6 +210,7 @@ router.post("/chat/messages", async (req: TenantRequest, res: Response) => {
     // Broadcast in real-time to other connected dashboards
     eventBus.publish({
       type: "new_message",
+      storeId,
       payload: inserted
     } as any);
 
@@ -227,6 +235,7 @@ router.post("/chat/threads/:threadId/clear-unread", async (req: TenantRequest, r
     // Also broadcast a system read sync event to any active UI clients
     eventBus.publish({
       type: "new_message",
+      storeId,
       payload: { threadId, action: "clear-unread", sender: "system", storeId } as any
     } as any);
 
@@ -246,6 +255,7 @@ router.delete("/chat/messages", async (req: TenantRequest, res: Response) => {
     // Broadcast sync event to all active UI clients to refresh threads
     eventBus.publish({
       type: "new_message",
+      storeId,
       payload: { action: "clear-all", sender: "system", storeId } as any
     } as any);
 
@@ -265,6 +275,7 @@ router.delete("/chat/threads/:threadId", async (req: TenantRequest, res: Respons
 
     eventBus.publish({
       type: "new_message",
+      storeId,
       payload: { action: "delete-thread", threadId, sender: "system", storeId } as any
     } as any);
 
@@ -286,6 +297,7 @@ router.delete("/chat/messages/:messageId", async (req: TenantRequest, res: Respo
     if (msg) {
       eventBus.publish({
         type: "new_message",
+        storeId,
         payload: { action: "delete-message", messageId, threadId: msg.threadId, sender: "system", storeId } as any
       } as any);
     }

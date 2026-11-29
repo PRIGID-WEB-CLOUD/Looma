@@ -1,13 +1,15 @@
 import express, { type Express } from "express";
 import cors from "cors";
 import cookieParser from "cookie-parser";
-import pinoHttp from "pino-http";
 import path from "path";
 import fs from "fs";
 import router from "./routes";
 import seoRouter from "./routes/seo";
 import { logger } from "./lib/logger";
+import { createHttpLogger } from "./lib/httpLogger";
 import { uploadsDir } from "./routes/upload";
+import { readUploadedObject, saveUploadedObject } from "./lib/objectStorage";
+import { isCloudflareWorkerRuntime } from "./lib/runtime";
 import { tenantResolver } from "./middleware/tenantContext";
 import { db, storesTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
@@ -49,35 +51,12 @@ const developmentOrigins = [
 const allowedOrigins = [
   ...new Set([
     ...configuredOrigins,
-    ...(configuredOrigins.length > 0 && sanitizedLoomaAppUrl ? [new URL(sanitizedLoomaAppUrl).origin] : []),
+    ...(sanitizedLoomaAppUrl ? [new URL(sanitizedLoomaAppUrl).origin] : []),
     ...developmentOrigins,
   ]),
 ];
 
-app.use(
-  pinoHttp({
-    logger,
-    customLogLevel(req, res, err) {
-      if (res.statusCode >= 500 || err) return "error";
-      if (res.statusCode >= 400) return "info";
-      return "info";
-    },
-    serializers: {
-      req(req) {
-        return {
-          id: req.id,
-          method: req.method,
-          url: req.url?.split("?")[0],
-        };
-      },
-      res(res) {
-        return {
-          statusCode: res.statusCode,
-        };
-      },
-    },
-  }),
-);
+app.use(createHttpLogger());
 app.use(cors({
   origin: (origin, callback) => {
     if (!origin) return callback(null, true);
@@ -151,15 +130,47 @@ app.use(express.json({
 }));
 app.use(express.urlencoded({ extended: false, limit: "64kb", parameterLimit: 100 }));
 
-// Static serving for local media and product image uploads
-app.use("/api/uploads", express.static(uploadsDir));
+// Static / R2 serving for media and product image uploads
+app.get(/^\/api\/uploads\/(.+)$/, async (req, res, next) => {
+  try {
+    const found = await readUploadedObject(req.path);
+    if (found) {
+      res.setHeader("Content-Type", found.contentType);
+      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+      return res.status(200).send(found.body);
+    }
+  } catch (err) {
+    logger.warn({ err, path: req.path }, "Failed reading uploaded object from R2/storage");
+  }
+  return next();
+});
+if (!isCloudflareWorkerRuntime()) {
+  app.use("/api/uploads", express.static(uploadsDir));
+}
 
-app.post("/api/waitlist", (req, res) => {
+app.post("/api/waitlist", async (req, res) => {
   const { email } = req.body;
-  if (!email || !email.includes("@")) {
+  if (!email || !String(email).includes("@")) {
     return res.status(400).json({ error: "Please enter a valid email address." });
   }
   try {
+    if (isCloudflareWorkerRuntime()) {
+      const existing = await readUploadedObject("waitlist/emails.json").catch(() => null);
+      let current: string[] = [];
+      if (existing) {
+        try { current = JSON.parse(existing.body.toString("utf8")); } catch { current = []; }
+      }
+      if (!current.includes(email)) {
+        current.push(email);
+        await saveUploadedObject({
+          relativeKey: "waitlist/emails.json",
+          data: Buffer.from(JSON.stringify(current, null, 2), "utf8"),
+          contentType: "application/json",
+        });
+      }
+      return res.status(201).json({ success: true, message: "Thank you for your interest! You have been added to the waitlist." });
+    }
+
     const dirPath = path.join(process.cwd(), "artifacts/db-fallback");
     if (!fs.existsSync(dirPath)) {
       fs.mkdirSync(dirPath, { recursive: true });
@@ -187,19 +198,72 @@ app.post("/api/waitlist", (req, res) => {
 app.use(seoRouter);
 app.use("/api", tenantResolver, router);
 
-// Serve static frontend assets for Admin Dashboard
+// Serve static frontend assets for Admin Dashboard (Node.js only; Cloudflare hosts Seller Portal on Looma main /seller/)
 const adminCandidates = [
   path.resolve(process.cwd(), "dist/seller"),
+  path.resolve(process.cwd(), "../dist/seller"),
   path.resolve(process.cwd(), "dist/public/seller"),
+  path.resolve(process.cwd(), "../dist/public/seller"),
   path.resolve(process.cwd(), "commerce/dist/seller"),
   path.resolve(process.cwd(), "artifacts/luxe-boutique-admin/dist/public"),
   path.resolve(process.cwd(), "commerce/artifacts/luxe-boutique-admin/dist/public"),
   path.resolve(process.cwd(), "../luxe-boutique-admin/dist/public"),
 ];
 
-const resolvedAdminDir = adminCandidates.find((d) => fs.existsSync(path.join(d, "index.html")));
+const resolvedAdminDir = isCloudflareWorkerRuntime()
+  ? undefined
+  : adminCandidates.find((d) => fs.existsSync(path.join(d, "index.html")));
+const COMMERCE_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#0f172a" />
+  <rect x="24" y="24" width="464" height="464" rx="92" fill="#111827" stroke="#006c49" stroke-width="10" />
+  <path d="M164 132h56v200h132v48H164V132z" fill="#f8fafc" />
+  <circle cx="352" cy="168" r="28" fill="#006c49" />
+</svg>
+`;
+
+const UNREGISTER_SW_SCRIPT = `self.addEventListener("install", () => {
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    Promise.all([
+      typeof caches !== "undefined"
+        ? caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+        : Promise.resolve(),
+      self.registration ? self.registration.unregister() : Promise.resolve(),
+    ])
+  );
+});
+`;
+
+app.get(["/favicon.svg", "/seller/favicon.svg"], (_req, res) => {
+  if (resolvedAdminDir) {
+    const filePath = path.join(resolvedAdminDir, "favicon.svg");
+    if (fs.existsSync(filePath)) {
+      res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+      res.setHeader("Cache-Control", "public, max-age=86400");
+      return res.sendFile(filePath);
+    }
+  }
+  res.setHeader("Content-Type", "image/svg+xml; charset=utf-8");
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  return res.status(200).send(COMMERCE_FAVICON_SVG);
+});
+
+app.get(["/sw.js", "/seller/sw.js"], (_req, res) => {
+  res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Service-Worker-Allowed", "/");
+  return res.status(200).send(UNREGISTER_SW_SCRIPT);
+});
+
 if (resolvedAdminDir) {
-  const sendAdminHtml = (_req: express.Request, res: express.Response) => {
+  const sendAdminHtml = (req: express.Request, res: express.Response) => {
+    const ext = path.extname(req.path || "").toLowerCase();
+    if (ext && ext !== ".html") {
+      return res.status(404).type("text/plain").send("Not found");
+    }
     const indexPath = path.join(resolvedAdminDir, "index.html");
     if (!sanitizedLoomaAppUrl) {
       return res.sendFile(indexPath);

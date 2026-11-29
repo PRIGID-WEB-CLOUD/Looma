@@ -1,6 +1,6 @@
 import { type Request, type Response, type NextFunction } from "express";
 import { db, sessionsTable, usersTable, teamMembersTable } from "@workspace/db";
-import { eq, and } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { type TenantRequest } from "./tenantContext";
 
@@ -87,8 +87,8 @@ export async function resolveTeamRole(
 
   const normalizedEmail = email.trim().toLowerCase();
   const filter = storeId
-    ? and(eq(teamMembersTable.email, normalizedEmail), eq(teamMembersTable.storeId, storeId))
-    : eq(teamMembersTable.email, normalizedEmail);
+    ? and(sql`lower(${teamMembersTable.email}) = ${normalizedEmail}`, eq(teamMembersTable.storeId, storeId))
+    : sql`lower(${teamMembersTable.email}) = ${normalizedEmail}`;
 
   const [member] = await db
     .select({ role: teamMembersTable.role, status: teamMembersTable.status })
@@ -230,11 +230,12 @@ export async function getSessionUser(req: Request, storeId?: string): Promise<St
   const token = extractToken(req);
   if (!token) return null;
 
+  const tokenHash = sessionDigest(token);
   const rows = await db
     .select({ user: usersTable, session: sessionsTable })
     .from(sessionsTable)
     .innerJoin(usersTable, eq(sessionsTable.userId, usersTable.id))
-    .where(eq(sessionsTable.token, sessionDigest(token)))
+    .where(eq(sessionsTable.token, tokenHash))
     .limit(1);
   const row = rows[0];
   if (!row || !isSessionActive(row.session)) return null;
@@ -251,6 +252,10 @@ export async function getSessionUser(req: Request, storeId?: string): Promise<St
   // Fail closed for merchant accounts whose team membership was revoked or disabled
   if ((systemRole === "BUSINESS" || systemRole === "BUSINESS_OWNER") && !teamRole) {
     return null;
+  }
+
+  if (row.session.idleExpiresAt) {
+    void slideIdleExpiration(tokenHash, row.session.expiresAt, row.session.idleExpiresAt);
   }
 
   return toStoredUser(row.user, teamRole, row.session.businessProfileId);

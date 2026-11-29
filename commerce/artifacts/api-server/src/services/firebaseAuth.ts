@@ -1,24 +1,27 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isCloudflareWorkerRuntime } from "../lib/runtime";
 
 let cachedPublicKeys: Record<string, string> | null = null;
 let cacheExpiresAt = 0;
 
 export function getFirebaseProjectId(): string {
   if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID;
-  const configPaths = [
-    path.resolve(process.cwd(), "firebase-applet-config.json"),
-    path.resolve(process.cwd(), "../firebase-applet-config.json"),
-    path.resolve(process.cwd(), "../../firebase-applet-config.json"),
-    "/firebase-applet-config.json",
-  ];
-  for (const p of configPaths) {
-    if (fs.existsSync(p)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(p, "utf-8"));
-        if (parsed.projectId) return parsed.projectId;
-      } catch {}
+  if (!isCloudflareWorkerRuntime()) {
+    const configPaths = [
+      path.resolve(process.cwd(), "firebase-applet-config.json"),
+      path.resolve(process.cwd(), "../firebase-applet-config.json"),
+      path.resolve(process.cwd(), "../../firebase-applet-config.json"),
+      "/firebase-applet-config.json",
+    ];
+    for (const p of configPaths) {
+      if (fs.existsSync(p)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(p, "utf-8"));
+          if (parsed.projectId) return parsed.projectId;
+        } catch {}
+      }
     }
   }
   throw new Error("FIREBASE_PROJECT_ID is not configured and firebase-applet-config.json was not found.");

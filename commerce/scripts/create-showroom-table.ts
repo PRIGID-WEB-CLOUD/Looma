@@ -1,4 +1,5 @@
 import pg from "pg";
+import { buildPgPoolConfig } from "../lib/db/src/pgConfig";
 const { Pool } = pg;
 
 async function run() {
@@ -8,7 +9,7 @@ async function run() {
     process.exit(1);
   }
 
-  const pool = new Pool({ connectionString: url });
+  const pool = new Pool(buildPgPoolConfig(url));
   try {
     console.log("Checking if showroom_locations table exists...");
     const checkRes = await pool.query(`

@@ -47,7 +47,7 @@ export class PaystackPaymentProvider implements IPaymentProvider {
   }
 
   isPlatformConfigured(): boolean {
-    return Boolean(this.getClientId() && this.getPlatformSecretKey());
+    return Boolean(this.getClientId() || this.getPlatformSecretKey());
   }
 
   async getAuthorizationUrl(storeId: string, state: string, redirectUri: string): Promise<string> {

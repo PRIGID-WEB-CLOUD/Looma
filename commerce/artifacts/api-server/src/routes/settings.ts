@@ -10,6 +10,8 @@ import { testCloudinaryConnection } from "../services/cloudinary";
 import { type TenantRequest } from "../middleware/tenantContext";
 import { enqueueStoreOutboxSnapshot } from "../services/inventoryService";
 import { processPendingOutbox } from "../services/firestoreSyncWorker";
+import { dispatchWhatsAppNotification } from "../services/whatsappService";
+import { normalizeEmail, resolveStoreNotificationRecipients } from "../lib/notifications";
 
 const router = Router();
 router.use("/settings", requireAdmin);
@@ -17,9 +19,21 @@ router.use("/apikeys", requireAdmin);
 router.use("/providers", requireAdmin);
 
 const DEFAULT_SETTINGS: Record<string, string> = {};
+const SECRET_MASKS = new Set(["●●●●●●●●", "●●●●●●●●●●●●"]);
 const SECRET_SETTINGS = new Set([
-  "cloudinary_api_secret", "paystack_secret_key", "flutterwave_secret_key",
-  "stripe_secret_key", "eprolo_api_key", "eprolo_api_secret", "smtp_pass",
+  "cloudinary_api_secret",
+  "paystack_secret_key",
+  "flutterwave_secret_key",
+  "stripe_secret_key",
+  "paypal_secret",
+  "klaviyo_api_key",
+  "ga4_api_secret",
+  "dhl_password",
+  "dhl_api_secret",
+  "google_client_secret",
+  "eprolo_api_key",
+  "eprolo_api_secret",
+  "smtp_pass",
 ]);
 const PROVIDER_CATALOG = [
   { name: "eprolo", label: "Eprolo", description: "Dropshipping and fulfillment automation." },
@@ -188,7 +202,7 @@ router.put("/settings", async (req: TenantRequest, res: Response) => {
   const body = req.body as Record<string, unknown>;
   for (const [key, value] of Object.entries(body)) {
     if (typeof value !== "string") continue;
-    if (SECRET_SETTINGS.has(key) && value === "●●●●●●●●") continue;
+    if (SECRET_SETTINGS.has(key) && SECRET_MASKS.has(value)) continue;
     const storedValue = SECRET_SETTINGS.has(key) && value
       ? (isEncryptedCredential(value) ? value : encryptCredential(value))
       : value;
@@ -218,24 +232,80 @@ router.put("/settings", async (req: TenantRequest, res: Response) => {
 router.post("/settings/test/email", async (req: TenantRequest, res: Response) => {
   const storeId = req.storeId!;
   const settings = await readSettings(storeId);
-  const sentTo = settings.store_email || req.adminUser?.email;
+  const recipients = resolveStoreNotificationRecipients(settings, [req.adminUser?.email]);
+  const explicitTo = normalizeEmail(typeof req.body?.to === "string" ? req.body.to : undefined);
+  const sentTo = explicitTo || recipients.alertEmail;
   const storeName = settings.store_name || req.store?.name || "Boutique";
   if (!sentTo) {
-    return res.status(400).json({ error: "Store email address is not configured. Please save a Store Email in settings first." });
+    return res.status(400).json({ error: "A valid Store Email or Alert Email address is required before sending a test notification." });
   }
   try {
-    await sendEmail({
+    const result = await sendEmail({
       to: sentTo,
       subject: `${storeName} Notification Test`,
       text: `Your ${storeName} notification settings are operational.`,
       html: `<p>Your <strong>${storeName}</strong> notification settings are operational.</p>`,
       storeId,
     });
-    return res.json({ ok: true, sentTo });
+    if (!result.ok) {
+      const status = result.channel === "none" ? 400 : 502;
+      return res.status(status).json({
+        ok: false,
+        error: result.error || "Email delivery failed.",
+        channel: result.channel,
+        deliveryState: result.deliveryState,
+      });
+    }
+    return res.json({
+      ok: true,
+      sentTo: result.to,
+      channel: result.channel,
+      queued: Boolean(result.queued),
+      deliveryState: result.deliveryState,
+      docPath: result.docPath,
+      messageId: result.messageId,
+    });
   } catch (error) {
     console.error("[Settings] Notification test failed:", error instanceof Error ? error.message : error);
     return res.status(500).json({ error: "Failed to dispatch test notification." });
   }
+});
+
+router.post("/settings/test/whatsapp", async (req: TenantRequest, res: Response) => {
+  const storeId = req.storeId!;
+  const settings = await readSettings(storeId);
+  const storeName = settings.store_name || req.store?.name || "Boutique";
+  const explicitTo = typeof req.body?.to === "string" ? req.body.to : undefined;
+  const recipients = resolveStoreNotificationRecipients(settings);
+  const targetPhone = explicitTo || recipients.whatsappPhone?.e164;
+
+  if (!targetPhone) {
+    return res.status(400).json({
+      ok: false,
+      error: "No valid WhatsApp notification phone number configured (expected international E.164 format, e.g. +14155552671).",
+    });
+  }
+
+  const result = await dispatchWhatsAppNotification(
+    targetPhone,
+    `[${storeName}] WhatsApp alert channel verification test.`,
+    storeId
+  );
+
+  if (!result.ok) {
+    const status = result.skippedReason === "INVALID_PHONE" || result.skippedReason === "WHATSAPP_NOT_CONFIGURED" ? 400 : 502;
+    return res.status(status).json({
+      ok: false,
+      error: result.error || "WhatsApp test dispatch failed.",
+      skippedReason: result.skippedReason,
+    });
+  }
+
+  return res.json({
+    ok: true,
+    sentTo: result.to,
+    messageId: result.messageId,
+  });
 });
 
 router.post("/settings/test/cloudinary", async (req: TenantRequest, res: Response) => {
@@ -329,7 +399,7 @@ router.put("/providers/:name", async (req: TenantRequest, res: Response) => {
     if (!(key in raw)) continue;
     const value = raw[key];
     if ((key === "apiKey" || key === "apiSecret") && typeof value === "string") {
-      if (value === "●●●●●●●●") continue;
+      if (SECRET_MASKS.has(value)) continue;
       updates[key] = value ? encryptCredential(value) : null;
     } else {
       updates[key] = value;

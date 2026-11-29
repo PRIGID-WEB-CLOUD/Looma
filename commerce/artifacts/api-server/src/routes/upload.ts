@@ -8,36 +8,11 @@ import { requireAdmin } from "../middleware/requireAdmin";
 import { logger } from "../lib/logger";
 import { getCloudinaryConfig, uploadToCloudinary } from "../services/cloudinary";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { getUploadsDir, saveUploadedObject } from "../lib/objectStorage";
 
 const router = Router();
 
-// Determine and ensure uploads directory
-const rootUploads = path.resolve(process.cwd(), "uploads");
-const artifactUploads = path.resolve(process.cwd(), "artifacts/api-server/uploads");
-export const uploadsDir = fs.existsSync(path.dirname(artifactUploads)) ? artifactUploads : rootUploads;
-
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true });
-}
-
-// Storage engine for multer
-const storage = multer.diskStorage({
-  destination: (req, _file, cb) => {
-    const storeId = (req as TenantRequest).storeId || "shared";
-    const safeStoreSegment = storeId.replace(/[^a-zA-Z0-9_-]/g, "_");
-    const targetDir = path.join(uploadsDir, safeStoreSegment);
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
-    cb(null, targetDir);
-  },
-  filename: (_req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase() || ".jpg";
-    const cleanName = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
-    const uniqueName = `${cleanName || "img"}-${Date.now()}-${randomUUID().slice(0, 8)}${ext}`;
-    cb(null, uniqueName);
-  },
-});
+export const uploadsDir = getUploadsDir();
 
 const fileFilter = (
   _req: any,
@@ -60,7 +35,7 @@ const fileFilter = (
 };
 
 const upload = multer({
-  storage,
+  storage: multer.memoryStorage(),
   fileFilter,
   limits: {
     fileSize: 20 * 1024 * 1024, // 20 MB max
@@ -100,32 +75,52 @@ const handleUpload = async (req: TenantRequest, res: Response) => {
     const cloudinaryFolder = `tenants/${storeId}/uploads`;
 
     for (const file of files) {
-      let fileUrl = `/api/uploads/${safeStoreSegment}/${file.filename}`;
+      const ext = path.extname(file.originalname || "").toLowerCase() || ".jpg";
+      const cleanName = path.basename(file.originalname || "img", ext).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+      const uniqueName = `${cleanName || "img"}-${Date.now()}-${randomUUID().slice(0, 8)}${ext}`;
+      const relativeKey = `${safeStoreSegment}/${uniqueName}`;
+      const fileBuffer = file.buffer && file.buffer.length > 0
+        ? file.buffer
+        : file.path
+          ? await fs.promises.readFile(file.path)
+          : Buffer.alloc(0);
+
+      let fileUrl = `/api/uploads/${relativeKey}`;
       let publicId: string = randomUUID();
-      let format = path.extname(file.filename).replace(".", "") || "jpg";
+      let format = ext.replace(".", "") || "jpg";
       let width: number | null = null;
       let height: number | null = null;
+      let uploadedToCloud = false;
 
       if (cloudinaryCfg.isConfigured && cloudinaryCfg.cloudName && cloudinaryCfg.cloudName !== "undefined") {
         try {
-          const cloudRes = await uploadToCloudinary(file.path, storeId, cloudinaryFolder);
+          const cloudRes = await uploadToCloudinary(
+            { buffer: fileBuffer, filename: uniqueName, mimeType: file.mimetype },
+            storeId,
+            cloudinaryFolder
+          );
           if (cloudRes.url && !cloudRes.url.includes("/undefined/")) {
             fileUrl = cloudRes.url;
             publicId = cloudRes.publicId;
             format = cloudRes.format || format;
             width = cloudRes.width || null;
             height = cloudRes.height || null;
-
-            // Remove temporary file from local disk after successful upload to Cloudinary
-            try {
-              if (fs.existsSync(file.path)) fs.unlinkSync(file.path);
-            } catch {}
+            uploadedToCloud = true;
           } else {
-            logger.warn("Cloudinary returned a malformed URL with 'undefined'; retaining local storage fallback");
+            logger.warn("Cloudinary returned a malformed URL with 'undefined'; saving to R2/local storage fallback");
           }
         } catch (cErr: any) {
-          logger.warn({ err: cErr }, "Cloudinary upload failed, falling back to local storage");
+          logger.warn({ err: cErr }, "Cloudinary upload failed, falling back to R2/local storage");
         }
+      }
+
+      if (!uploadedToCloud) {
+        const stored = await saveUploadedObject({
+          relativeKey,
+          data: fileBuffer,
+          contentType: file.mimetype || "image/jpeg",
+        });
+        fileUrl = stored.url;
       }
 
       const id = randomUUID();
@@ -134,10 +129,10 @@ const handleUpload = async (req: TenantRequest, res: Response) => {
       const record = {
         id,
         storeId,
-        filename: file.originalname || file.filename,
+        filename: file.originalname || uniqueName,
         url: fileUrl,
         mimeType: file.mimetype,
-        size: file.size,
+        size: file.size || fileBuffer.length,
         createdAt: new Date(),
       };
 
@@ -152,13 +147,13 @@ const handleUpload = async (req: TenantRequest, res: Response) => {
         publicId,
         url: fileUrl,
         secureUrl: fileUrl,
-        originalName: file.originalname || file.filename,
+        originalName: file.originalname || uniqueName,
         format,
         width,
         height,
-        bytes: file.size,
-        folder: cloudinaryCfg.isConfigured ? cloudinaryFolder : `uploads/${safeStoreSegment}`,
-        createdAt: record.createdAt.toISOString(),
+        bytes: record.size,
+        folder: uploadedToCloud ? cloudinaryFolder : `uploads/${safeStoreSegment}`,
+        createdAt: new Date(record.createdAt).toISOString(),
       });
     }
 
@@ -166,12 +161,12 @@ const handleUpload = async (req: TenantRequest, res: Response) => {
       ok: true,
       url: urls[0],
       urls,
-      files: savedRecords.map(r => ({
+      files: savedRecords.map((r) => ({
         id: r.id,
         url: r.url,
         filename: r.originalName,
         size: r.bytes,
-        mimeType: files.find(f => f.filename.includes(r.id.slice(0, 8)))?.mimetype || "image/jpeg",
+        mimeType: files.find((f) => r.originalName === f.originalname)?.mimetype || "image/jpeg",
       })),
       assets: savedRecords,
     });

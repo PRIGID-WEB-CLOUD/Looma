@@ -139,6 +139,24 @@ async function getGoogleServiceAccessToken(sa: {
   return cachedServiceToken.token;
 }
 
+export async function getFirestoreServiceAuth(): Promise<{
+  projectId: string;
+  databaseId: string;
+  accessToken: string | null;
+}> {
+  const { projectId, databaseId, serviceAccount } = getFirestoreTargetConfig();
+  if (!serviceAccount) {
+    return { projectId, databaseId, accessToken: null };
+  }
+  try {
+    const accessToken = await getGoogleServiceAccessToken(serviceAccount);
+    return { projectId, databaseId, accessToken };
+  } catch (err) {
+    console.warn("[FirestoreAuth] Unable to obtain Google OAuth2 token:", err);
+    return { projectId, databaseId, accessToken: null };
+  }
+}
+
 export async function enqueueOutboxEvent(
   params: EnqueueOutboxParams,
   txExecutor: typeof db = db

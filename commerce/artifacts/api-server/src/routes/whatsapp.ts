@@ -5,6 +5,7 @@ import { requireAdmin } from "../middleware/requireAdmin";
 import { db, whatsappTemplatesTable, whatsappJourneysTable, whatsappOptinSettingsTable, newsletterSubscribersTable, storesTable } from "@workspace/db";
 import { and, desc, eq } from "drizzle-orm";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { normalizeWhatsAppPhone } from "../lib/notifications";
 
 const router = Router();
 router.use("/whatsapp", requireAdmin);
@@ -572,6 +573,10 @@ router.post("/whatsapp/messages/send", async (req: TenantRequest, res: Response)
 
   if (!phoneNumberId || !token) return res.status(400).json({ error: "Missing Phone Number ID or System Access Token." });
   if (!to || !text) return res.status(400).json({ error: "to and text are required." });
+  const normalizedPhone = normalizeWhatsAppPhone(to);
+  if (!normalizedPhone) {
+    return res.status(400).json({ error: "Recipient must be a valid international E.164 phone number (e.g. +14155552671)." });
+  }
 
   try {
     const r = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
@@ -579,15 +584,15 @@ router.post("/whatsapp/messages/send", async (req: TenantRequest, res: Response)
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify({
         messaging_product: "whatsapp",
-        to,
+        to: normalizedPhone.waDigits,
         type: "text",
         text: { preview_url: false, body: text },
       }),
     });
-    const data = await r.json() as Record<string, unknown>;
-    if (!r.ok || data["error"]) return res.status(400).json({ error: (data["error"] as Record<string, string>)?.message ?? `HTTP ${r.status}` });
-    addEvent("whatsapp", `Message sent to +${to}`, `"${text.slice(0, 50)}${text.length > 50 ? "…" : ""}"`, "sync", storeId);
-    return res.json({ result: data });
+    const data = await r.json() as Record<string, any>;
+    if (!r.ok || data["error"]) return res.status(400).json({ error: data.error?.error_user_msg ?? data.error?.message ?? `HTTP ${r.status}` });
+    addEvent("whatsapp", `Message sent to ${normalizedPhone.e164}`, `"${text.slice(0, 50)}${text.length > 50 ? "…" : ""}"`, "sync", storeId);
+    return res.json({ result: data, to: normalizedPhone.e164 });
   } catch (err) {
     return res.status(500).json({ error: String(err) });
   }
@@ -636,27 +641,41 @@ router.post("/whatsapp/broadcast", async (req: TenantRequest, res: Response) => 
     return res.status(400).json({ error: "Invalid template name." });
   }
 
-  // Get active subscribers list from DB
-  let targetPhones: string[] = [];
+  // Validate active phone recipients using strict E.164 parsing
+  const targetPhones: string[] = [];
+  const invalidRecipients: string[] = [];
   if (Array.isArray(recipients) && recipients.length > 0) {
-    targetPhones = recipients.map((p) => String(p).replace(/\D/g, "")).filter(Boolean);
+    for (const raw of recipients) {
+      const normalized = normalizeWhatsAppPhone(String(raw));
+      if (normalized) targetPhones.push(normalized.waDigits);
+      else invalidRecipients.push(String(raw));
+    }
   } else if (broadcastAllSubscribers) {
     const subscribers = await db.select().from(newsletterSubscribersTable)
       .where(and(eq(newsletterSubscribersTable.active, true), eq(newsletterSubscribersTable.storeId, storeId)));
-    
-    // Extract phone numbers or emails formatted as phones
+
     for (const sub of subscribers) {
-      if ((sub as any).phone) {
-        const clean = String((sub as any).phone).replace(/\D/g, "");
-        if (clean) targetPhones.push(clean);
+      const candidate = (sub as any).phone;
+      if (typeof candidate === "string" && candidate.trim()) {
+        const normalized = normalizeWhatsAppPhone(candidate);
+        if (normalized) targetPhones.push(normalized.waDigits);
       }
     }
   }
 
   if (targetPhones.length === 0) {
     return res.status(400).json({
-      error: "No recipient phone numbers found for this broadcast campaign.",
+      error: invalidRecipients.length > 0
+        ? "No valid international E.164 WhatsApp phone numbers found in recipient list."
+        : "No valid recipient phone numbers found for this broadcast campaign.",
       code: "NO_RECIPIENTS_FOUND",
+    });
+  }
+
+  if (!phoneNumberId || !token) {
+    return res.status(400).json({
+      error: "WhatsApp Cloud API credentials are not configured for this store.",
+      code: "WHATSAPP_NOT_CONFIGURED",
     });
   }
 
@@ -673,47 +692,41 @@ router.post("/whatsapp/broadcast", async (req: TenantRequest, res: Response) => 
       ]
     : [];
 
-  // Dispatch to recipients via WhatsApp API if credentials present
-  if (phoneNumberId && token) {
-    for (const phone of targetPhones) {
-      try {
-        const payload: Record<string, any> = {
-          messaging_product: "whatsapp",
-          to: phone,
-          type: "template",
-          template: {
-            name: selectedTplName,
-            language: { code: language },
-            ...(components.length > 0 ? { components } : {}),
-          },
-        };
+  for (const phone of targetPhones) {
+    try {
+      const payload: Record<string, any> = {
+        messaging_product: "whatsapp",
+        to: phone,
+        type: "template",
+        template: {
+          name: selectedTplName,
+          language: { code: language },
+          ...(components.length > 0 ? { components } : {}),
+        },
+      };
 
-        const r = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-          body: JSON.stringify(payload),
-        });
+      const r = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify(payload),
+      });
 
-        const data = await r.json() as Record<string, any>;
-        if (r.ok && !data.error) {
-          successCount++;
-        } else {
-          failedCount++;
-          const msg = data.error?.error_user_msg || data.error?.message || `HTTP ${r.status}`;
-          errors.push(`+${phone}: ${msg}`);
-        }
-      } catch (err) {
+      const data = await r.json() as Record<string, any>;
+      if (r.ok && !data.error) {
+        successCount++;
+      } else {
         failedCount++;
-        errors.push(`+${phone}: ${String(err)}`);
+        const msg = data.error?.error_user_msg || data.error?.message || `HTTP ${r.status}`;
+        errors.push(`+${phone}: ${msg}`);
       }
+    } catch (err) {
+      failedCount++;
+      errors.push(`+${phone}: ${String(err)}`);
     }
-  } else {
-    // Simulated dispatch when Meta credentials are not configured yet
-    successCount = targetPhones.length;
   }
 
   // Update sentCount on template
-  if (targetTplId) {
+  if (targetTplId && successCount > 0) {
     const [tpl] = await db.select().from(whatsappTemplatesTable)
       .where(and(eq(whatsappTemplatesTable.id, targetTplId), eq(whatsappTemplatesTable.storeId, storeId))).limit(1);
     if (tpl) {
@@ -726,10 +739,23 @@ router.post("/whatsapp/broadcast", async (req: TenantRequest, res: Response) => 
   addEvent(
     "whatsapp",
     `Broadcast "${selectedTplName}" to ${targetPhones.length} subscribers`,
-    `Delivered: ${successCount}, Failed: ${failedCount}. ${phoneNumberId ? "Dispatched via Meta Cloud API." : "Simulated broadcast mode."}`,
+    `Delivered: ${successCount}, Failed: ${failedCount}. Dispatched via Meta Cloud API.`,
     failedCount > 0 ? "warning" : "sync",
     storeId
   );
+
+  if (successCount === 0 && failedCount > 0) {
+    return res.status(502).json({
+      success: false,
+      templateName: selectedTplName,
+      recipientCount: targetPhones.length,
+      sentCount: successCount,
+      failedCount,
+      errors: errors.slice(0, 5),
+      liveMode: true,
+      error: errors[0] || "All WhatsApp broadcast deliveries failed.",
+    });
+  }
 
   return res.json({
     success: true,
@@ -738,8 +764,8 @@ router.post("/whatsapp/broadcast", async (req: TenantRequest, res: Response) => 
     sentCount: successCount,
     failedCount,
     errors: errors.slice(0, 5),
-    liveMode: Boolean(phoneNumberId && token),
-    message: `WhatsApp template "${selectedTplName}" broadcast completed successfully to ${successCount} subscriber(s).`,
+    liveMode: true,
+    message: `WhatsApp template "${selectedTplName}" broadcast sent to ${successCount} subscriber(s).`,
   });
 });
 

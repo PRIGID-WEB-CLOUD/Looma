@@ -9,6 +9,7 @@ import { eventBus } from "../lib/eventBus";
 import { sendEmail, buildOrderStatusUpdateEmail, getStoreUrl } from "../services/mailer";
 import { sendWhatsAppNotification, buildWhatsAppOrderStatusUpdateMessage } from "../services/whatsappService";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { resolveOrderCustomerPhone } from "../lib/notifications";
 
 const router = Router();
 
@@ -220,15 +221,20 @@ router.post("/webhooks/eprolo", async (req, res) => {
               status: "SHIPPED",
               storeUrl,
             });
-            sendEmail({ to: updatedOrder.customerEmail, ...emailData, storeId }).catch(() => {});
+            sendEmail({ to: updatedOrder.customerEmail, ...emailData, storeId }).then((emailRes) => {
+              if (!emailRes.ok) console.warn(`[Eprolo Email] Failed for order ${updatedOrder.id}: ${emailRes.error}`);
+            }).catch(() => {});
 
-            const waText = buildWhatsAppOrderStatusUpdateMessage({
-              orderId: updatedOrder.id,
-              recipientName: updatedOrder.customerName,
-              status: "SHIPPED",
-              orderUrl: `${storeUrl}/account/orders`,
-            });
-            sendWhatsAppNotification(updatedOrder.customerEmail, waText, storeId).catch(() => {});
+            const customerPhone = resolveOrderCustomerPhone(updatedOrder as any);
+            if (customerPhone) {
+              const waText = buildWhatsAppOrderStatusUpdateMessage({
+                orderId: updatedOrder.id,
+                recipientName: updatedOrder.customerName,
+                status: "SHIPPED",
+                orderUrl: `${storeUrl}/account/orders`,
+              });
+              sendWhatsAppNotification(customerPhone.e164, waText, storeId).catch(() => {});
+            }
           }).catch(() => {});
         }
       } catch (err) {

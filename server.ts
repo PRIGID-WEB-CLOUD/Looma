@@ -58,18 +58,34 @@ const MIME_BY_EXT: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
+function isStaticAssetPath(relPath: string): boolean {
+  const ext = path.extname(relPath).toLowerCase();
+  return Boolean(ext && ext !== '.html');
+}
+
 function serveDistAsset(req: http.IncomingMessage, res: http.ServerResponse): void {
   const distDir = path.resolve(process.cwd(), 'dist');
   const commerceDistDir = path.resolve(process.cwd(), 'dist-commerce');
+  const publicDir = path.resolve(process.cwd(), 'public');
   const reqUrl = new URL(req.url || '/', 'http://localhost');
-  let cleanRel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '');
+  const cleanRel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '');
+  const assetRequest = isStaticAssetPath(cleanRel);
 
   let targetPath = path.resolve(distDir, cleanRel || 'index.html');
 
   if (cleanRel.startsWith('commerce') || cleanRel.startsWith('looma-commerce') || cleanRel.startsWith('seller')) {
     const commerceRel = cleanRel.replace(/^(commerce|looma-commerce|seller)\/?/, '');
     targetPath = path.resolve(commerceDistDir, commerceRel || 'index.html');
-    if (!fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+    if (
+      !targetPath.startsWith(commerceDistDir) ||
+      !fs.existsSync(targetPath) ||
+      fs.statSync(targetPath).isDirectory()
+    ) {
+      if (assetRequest) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      }
       targetPath = path.join(commerceDistDir, 'index.html');
     }
   } else {
@@ -78,7 +94,14 @@ function serveDistAsset(req: http.IncomingMessage, res: http.ServerResponse): vo
     }
 
     if (!targetPath.startsWith(distDir) || !fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
-      if (cleanRel.startsWith('admin')) {
+      const publicFallback = path.resolve(publicDir, cleanRel);
+      if (cleanRel && publicFallback.startsWith(publicDir) && fs.existsSync(publicFallback) && fs.statSync(publicFallback).isFile()) {
+        targetPath = publicFallback;
+      } else if (assetRequest) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not found');
+        return;
+      } else if (cleanRel.startsWith('admin')) {
         targetPath = path.join(distDir, 'admin', 'index.html');
       } else if (cleanRel.startsWith('landingpage')) {
         targetPath = path.join(distDir, 'landingpage', 'index.html');
@@ -147,6 +170,30 @@ async function startDevServer(): Promise<void> {
 
     if (pathname.startsWith('/api/')) {
       void honoListener(req, res);
+      return;
+    }
+
+    if (pathname === '/sw.js' && !isProd) {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-store, max-age=0',
+        'Service-Worker-Allowed': '/',
+      });
+      res.end(
+        "self.addEventListener('install', () => self.skipWaiting());\nself.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));\nimportScripts('/sw-push-handler.js');\n"
+      );
+      return;
+    }
+
+    if (pathname === '/seller/sw.js' && !isProd) {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-store, max-age=0',
+        'Service-Worker-Allowed': '/',
+      });
+      res.end(
+        "self.addEventListener('install', () => self.skipWaiting());\nself.addEventListener('activate', (event) => {\n  event.waitUntil(\n    Promise.all([\n      typeof caches !== 'undefined' ? caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))) : Promise.resolve(),\n      self.registration ? self.registration.unregister() : Promise.resolve(),\n    ])\n  );\n});\n"
+      );
       return;
     }
 

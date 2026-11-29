@@ -53,6 +53,33 @@ export default defineConfig({
       input: {
         index: path.resolve(commerceAdminRoot, 'index.html'),
       },
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('/react/') || id.includes('/react-dom/') || id.includes('/scheduler/') || id.includes('/wouter/')) {
+            return 'vendor-react';
+          }
+          if (id.includes('/@tanstack/react-query')) return 'vendor-query';
+          if (id.includes('/recharts/') || id.includes('/d3-') || id.includes('/victory-vendor/')) {
+            return 'vendor-charts';
+          }
+          if (id.includes('/react-icons/') || id.includes('/lucide-react/')) return 'vendor-icons';
+          if (id.includes('/@radix-ui/')) return 'vendor-radix';
+          if (id.includes('/motion/') || id.includes('/framer-motion/')) return 'vendor-motion';
+          if (
+            id.includes('/react-markdown/') ||
+            id.includes('/remark-') ||
+            id.includes('/rehype-') ||
+            id.includes('/unified/') ||
+            id.includes('/mdast-') ||
+            id.includes('/micromark') ||
+            id.includes('/hast-')
+          ) {
+            return 'vendor-markdown';
+          }
+          return undefined;
+        },
+      },
     },
   },
   server: {

@@ -1,6 +1,7 @@
-import { db, whatsappTemplatesTable } from "@workspace/db";
-import { eq } from "drizzle-orm";
+import { db, appSettingsTable } from "@workspace/db";
+import { and, eq } from "drizzle-orm";
 import { getChannelCredentials, addEvent } from "../routes/channels";
+import { countryCodeToCallingCode, normalizeWhatsAppPhone } from "../lib/notifications";
 
 // ── WhatsApp System Template Builders ─────────────────────────────────────
 
@@ -113,38 +114,93 @@ export function buildWhatsAppLowStockAlertMessage(options: {
   });
 }
 
-// ── Dispatcher Function ────────────────────────────────────────────────────
+// ── Dispatcher Functions ───────────────────────────────────────────────────
 
-export async function sendWhatsAppNotification(toPhoneNumber: string, textContent: string, storeId: string): Promise<boolean> {
+export interface SendWhatsAppResult {
+  ok: boolean;
+  to?: string;
+  messageId?: string;
+  skippedReason?: string;
+  error?: string;
+}
+
+export async function dispatchWhatsAppNotification(
+  toPhoneNumber: string,
+  textContent: string,
+  storeId: string
+): Promise<SendWhatsAppResult> {
+  if (!toPhoneNumber || !storeId) {
+    return { ok: false, skippedReason: "MISSING_INPUT", error: "Recipient phone number and storeId are required." };
+  }
+
+  let defaultCallingCode: string | undefined;
+  try {
+    const [countryRow] = await db
+      .select({ value: appSettingsTable.value })
+      .from(appSettingsTable)
+      .where(and(eq(appSettingsTable.storeId, storeId), eq(appSettingsTable.key, "store_country_code")))
+      .limit(1);
+    defaultCallingCode = countryCodeToCallingCode(countryRow?.value);
+  } catch {
+    defaultCallingCode = undefined;
+  }
+
+  const normalized = normalizeWhatsAppPhone(toPhoneNumber, { defaultCallingCode });
+  if (!normalized) {
+    console.warn(
+      `[WhatsApp Service] [Store: ${storeId}] Rejected invalid WhatsApp recipient "${toPhoneNumber}". Expected international E.164 phone number.`
+    );
+    return {
+      ok: false,
+      skippedReason: "INVALID_PHONE",
+      error: `Invalid WhatsApp recipient phone number: "${toPhoneNumber}". Expected E.164 format (e.g. +14155552671).`,
+    };
+  }
+
   const creds = await getChannelCredentials("whatsapp", storeId);
   const phoneNumberId = creds["phone_number_id"];
   const token = creds["system_access_token"];
 
-  console.log(`[WhatsApp Service] [Store: ${storeId}] Dispatched to +${toPhoneNumber}:\n${textContent}`);
-
-  if (!phoneNumberId || !token || !toPhoneNumber) {
-    return false;
+  if (!phoneNumberId || !token) {
+    console.warn(`[WhatsApp Service] [Store: ${storeId}] Skipped send to ${normalized.e164}: WhatsApp Cloud API credentials are not configured.`);
+    return {
+      ok: false,
+      to: normalized.e164,
+      skippedReason: "WHATSAPP_NOT_CONFIGURED",
+      error: "WhatsApp Cloud API Phone Number ID or System Access Token is not configured for this store.",
+    };
   }
 
   try {
-    const cleanPhone = toPhoneNumber.replace(/\D/g, "");
     const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
       body: JSON.stringify({
         messaging_product: "whatsapp",
-        to: cleanPhone,
+        to: normalized.waDigits,
         type: "text",
         text: { preview_url: false, body: textContent },
       }),
+      signal: AbortSignal.timeout(10_000),
     });
-    const data = (await res.json()) as Record<string, unknown>;
-    if (res.ok && !data["error"]) {
-      addEvent("whatsapp", `Notification sent to +${cleanPhone}`, textContent.slice(0, 60) + "…", "sync", storeId);
-      return true;
+    const data = (await res.json()) as Record<string, any>;
+    if (res.ok && !data.error) {
+      const messageId = Array.isArray(data.messages) ? data.messages[0]?.id : undefined;
+      console.log(`[WhatsApp Service] [Store: ${storeId}] Sent to ${normalized.e164} (messageId=${messageId || "n/a"})`);
+      await addEvent("whatsapp", `Notification sent to ${normalized.e164}`, textContent.slice(0, 60) + "…", "sync", storeId);
+      return { ok: true, to: normalized.e164, messageId };
     }
-  } catch (err) {
-    console.error(`[WhatsApp Send Error] [Store: ${storeId}]:`, err);
+    const errMsg = data.error?.error_user_msg || data.error?.message || `HTTP ${res.status}`;
+    console.error(`[WhatsApp Service] [Store: ${storeId}] Graph API rejected send to ${normalized.e164}: ${errMsg}`);
+    return { ok: false, to: normalized.e164, error: errMsg };
+  } catch (err: any) {
+    const errMsg = err?.message || String(err);
+    console.error(`[WhatsApp Send Error] [Store: ${storeId}] to ${normalized.e164}:`, errMsg);
+    return { ok: false, to: normalized.e164, error: errMsg };
   }
-  return false;
+}
+
+export async function sendWhatsAppNotification(toPhoneNumber: string, textContent: string, storeId: string): Promise<boolean> {
+  const result = await dispatchWhatsAppNotification(toPhoneNumber, textContent, storeId);
+  return result.ok;
 }
