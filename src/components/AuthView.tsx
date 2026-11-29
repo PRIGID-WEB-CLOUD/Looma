@@ -436,28 +436,33 @@ export function AuthView({
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-center transition-colors">
+    <div className="min-h-screen bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-blue-50/60 via-slate-50 to-slate-100 dark:from-slate-900 dark:via-slate-950 dark:to-slate-950 text-slate-900 dark:text-slate-100 flex flex-col justify-center relative overflow-hidden transition-colors py-8 px-4 sm:px-6">
+      {/* Ambient Glow Effects */}
+      <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[600px] h-[350px] bg-blue-400/10 dark:bg-blue-600/10 blur-[120px] rounded-full pointer-events-none" />
+      <div className="absolute bottom-10 right-10 w-[400px] h-[300px] bg-indigo-400/10 dark:bg-indigo-600/10 blur-[100px] rounded-full pointer-events-none" />
+
       {/* Main Responsive Auth Canvas */}
-      <main className="w-full max-w-6xl mx-auto px-4 md:px-8 py-6 md:py-12 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
+      <main className="w-full max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch relative z-10">
         {/* Editorial Visual Column */}
         <section
           aria-label="Looma community highlights"
-          className="lg:col-span-5 rounded-3xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col"
+          className="lg:col-span-5 rounded-3xl overflow-hidden border border-slate-200/80 dark:border-slate-800/80 bg-white/80 dark:bg-slate-900/80 backdrop-blur-xl shadow-2xl shadow-slate-200/50 dark:shadow-none flex flex-col justify-between"
         >
           <div
             data-testid="auth-hero-logo-panel"
-            className="relative px-6 py-7 sm:py-9 lg:py-10 bg-slate-100/80 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 flex flex-col items-start justify-between gap-5 overflow-hidden"
+            className="relative px-6 py-8 sm:py-10 bg-gradient-to-b from-blue-50/50 to-transparent dark:from-slate-900 dark:to-slate-950 border-b border-slate-200/60 dark:border-slate-800/60 flex flex-col items-start justify-between gap-6 overflow-hidden"
           >
-            <div className="w-full flex items-center justify-center py-2 sm:py-4">
-              <LoomaLogoMark size="hero" />
+            <div className="w-full flex items-center justify-center py-3">
+              <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-800 shadow-lg shadow-blue-500/10 border border-slate-200/60 dark:border-slate-700/60">
+                <LoomaLogoMark size="hero" />
+              </div>
             </div>
-            <div className="w-full">
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {isSignIn
-                  ? 'Real-time community · Direct messaging'
-                  : 'Join creators · Share visual stories'}
-              </p>
-              <h2 className="font-display text-lg sm:text-xl font-bold mt-1 text-slate-900 dark:text-white text-balance">
+            <div className="w-full text-center sm:text-left">
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 border border-blue-200/60 dark:border-blue-800/60 mb-3">
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>Secure Authentication Suite</span>
+              </span>
+              <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
                 {isSignIn
                   ? 'Pick up right where your conversations left off.'
                   : 'Publish notes, connect in chat, and follow studios.'}
@@ -465,36 +470,46 @@ export function AuthView({
             </div>
           </div>
 
-          <div className="hidden lg:flex p-6 flex-1 flex-col justify-between gap-6">
-            <div className="space-y-4 text-sm text-slate-600 dark:text-slate-300">
-              <div>
-                <p className="font-semibold text-slate-900 dark:text-white">
-                  01. Live Social Feed
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                  Infinite scroll stream with photo compression, comments, likes, and creator profiles.
-                </p>
+          <div className="hidden lg:flex p-6 sm:p-8 flex-1 flex-col justify-between gap-6">
+            <div className="space-y-5 text-sm text-slate-600 dark:text-slate-300">
+              <div className="flex gap-4 items-start">
+                <div className="w-7 h-7 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 font-bold text-xs flex items-center justify-center shrink-0 border border-blue-200/60 dark:border-blue-800/60">
+                  01
+                </div>
+                <div>
+                  <p className="font-semibold text-slate-900 dark:text-white">Live Social Feed</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                    Infinite scroll stream with photo compression, comments, likes, and creator profiles.
+                  </p>
+                </div>
               </div>
-              <div>
-                <p className="font-semibold text-slate-900 dark:text-white">
-                  02. Instant Direct & Group Chat
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                  Message creators 1-on-1 or collaborate in studio channels with instant notifications.
-                </p>
+              <div className="flex gap-4 items-start">
+                <div className="w-7 h-7 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 font-bold text-xs flex items-center justify-center shrink-0 border border-blue-200/60 dark:border-blue-800/60">
+                  02
+                </div>
+                <div>
+                  <p className="font-semibold text-slate-900 dark:text-white">Instant Direct & Group Chat</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                    Message creators 1-on-1 or collaborate in studio channels with instant notifications.
+                  </p>
+                </div>
               </div>
-              <div>
-                <p className="font-semibold text-slate-900 dark:text-white">
-                  03. Google, Apple & Email Auth
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                  Secure sign in with Google OAuth, Apple ID, or Email and password.
-                </p>
+              <div className="flex gap-4 items-start">
+                <div className="w-7 h-7 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 font-bold text-xs flex items-center justify-center shrink-0 border border-blue-200/60 dark:border-blue-800/60">
+                  03
+                </div>
+                <div>
+                  <p className="font-semibold text-slate-900 dark:text-white">Google, Apple & Email Auth</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                    Secure sign in with Google OAuth, Apple ID, or Email and password.
+                  </p>
+                </div>
               </div>
             </div>
 
-            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-              Secured with Firebase Authentication & Cloud Firestore
+            <div className="pt-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-400 dark:text-slate-500 font-medium">
+              <span>Firebase Auth &amp; Firestore</span>
+              <span className="inline-block w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
             </div>
           </div>
         </section>
@@ -502,18 +517,18 @@ export function AuthView({
         {/* Auth Form Column */}
         <section
           aria-label={isSignIn ? 'Sign in form' : 'Create account form'}
-          className="lg:col-span-7 rounded-3xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-8 flex flex-col justify-between"
+          className="lg:col-span-7 rounded-3xl border border-slate-200/80 dark:border-slate-800/80 bg-white/90 dark:bg-slate-900/90 backdrop-blur-xl p-6 sm:p-10 shadow-2xl shadow-slate-200/50 dark:shadow-none flex flex-col justify-between"
         >
           <div className="space-y-6">
             {/* Mode Switcher */}
-            <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 w-full sm:w-fit">
+            <div className="flex items-center gap-1.5 p-1 rounded-2xl bg-slate-100/80 dark:bg-slate-800/80 border border-slate-200/60 dark:border-slate-700/60 w-full sm:w-fit">
               <button
                 type="button"
                 aria-pressed={isSignIn}
                 onClick={() => switchMode('signin')}
-                className={`flex-1 sm:flex-initial min-h-[40px] px-5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                className={`flex-1 sm:flex-initial min-h-[42px] px-6 rounded-xl text-xs font-semibold transition-all duration-200 cursor-pointer whitespace-nowrap ${
                   isSignIn
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-md shadow-slate-200/50 dark:shadow-none border border-slate-200/50 dark:border-slate-700/50'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
@@ -523,9 +538,9 @@ export function AuthView({
                 type="button"
                 aria-pressed={!isSignIn}
                 onClick={() => switchMode('signup')}
-                className={`flex-1 sm:flex-initial min-h-[40px] px-5 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                className={`flex-1 sm:flex-initial min-h-[42px] px-6 rounded-xl text-xs font-semibold transition-all duration-200 cursor-pointer whitespace-nowrap ${
                   !isSignIn
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-md shadow-slate-200/50 dark:shadow-none border border-slate-200/50 dark:border-slate-700/50'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
@@ -538,7 +553,7 @@ export function AuthView({
               <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
                 {isSignIn ? 'Welcome back to Looma' : 'Create your Looma account'}
               </h1>
-              <p className="text-sm text-slate-600 dark:text-slate-400 mt-1.5 leading-relaxed">
+              <p className="text-sm text-slate-600 dark:text-slate-400 mt-2 leading-relaxed">
                 {isSignIn
                   ? 'Sign in with Google, Apple, or Email to access your feed, messages, and profile.'
                   : 'Create your Looma member profile to get started.'}
