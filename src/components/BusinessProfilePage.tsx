@@ -458,6 +458,7 @@ export function BusinessProfilePage({
           where('publishStatus', '==', 'PUBLISHED')
         ),
         (storeSnap) => {
+          if (!active) return;
           const discoveredId = storeSnap.docs[0]?.id || '';
           if (
             discoveredId &&

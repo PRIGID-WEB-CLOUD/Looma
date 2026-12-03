@@ -70,6 +70,7 @@ export function isTransientFirestoreError(error: unknown): boolean {
     message.includes('could not reach cloud firestore backend') ||
     message.includes('failed to get document because the client is offline') ||
     message.includes('failed to get document from server because the client is offline') ||
+    message.includes('internal assertion failed') ||
     message.includes('network error') ||
     message.includes('failed to fetch')
   );

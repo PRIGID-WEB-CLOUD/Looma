@@ -16,9 +16,8 @@ import {
 } from 'firebase/auth';
 import {
   doc,
-  enableNetwork,
   getDocFromServer,
-  initializeFirestore,
+  getFirestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
@@ -28,16 +27,7 @@ import {
 
 const app = initializeApp(firebaseConfig);
 
-export const db = initializeFirestore(
-  app,
-  {
-    experimentalForceLongPolling: true,
-    experimentalLongPollingOptions: {
-      timeoutSeconds: 20,
-    },
-  },
-  firebaseConfig.firestoreDatabaseId
-);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -126,9 +116,8 @@ export async function testFirestoreConnection(): Promise<boolean> {
         return true;
       }
 
-      // Retry once after ensuring Firestore network is active
+      // Retry once after brief delay
       try {
-        await enableNetwork(db).catch(() => {});
         await new Promise((resolve) => setTimeout(resolve, 600));
         await probe();
         return true;
