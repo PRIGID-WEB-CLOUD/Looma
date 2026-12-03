@@ -26,6 +26,9 @@ import {
   shouldPeerJoinActivateCall,
   reconcileCallSessionWithRemoteStatus,
   reconcileCallSessionWithPeers,
+  formatCallDuration,
+  resolveCallStatusPresentation,
+  resolveCallStageLayout,
   CLOUDFLARE_CALLS_API_BASE,
 } from './callsLogic';
 
@@ -544,6 +547,34 @@ test('call ringing and active state reconciliation preserves ringing for caller 
   assert.equal(peerActivated?.status, 'active');
   assert.equal(peerActivated?.startedAtMs, 7500);
   assert.equal(peerActivated?.participants.find((p) => p.uid === 'callee_2')?.cfSessionId, 'sess_callee_2');
+});
+
+test('formatCallDuration, resolveCallStatusPresentation, and resolveCallStageLayout produce consistent studio state', () => {
+  assert.equal(formatCallDuration(0), '00:00');
+  assert.equal(formatCallDuration(65), '01:05');
+  assert.equal(formatCallDuration(3665), '1:01:05');
+  assert.equal(formatCallDuration(-10), '00:00');
+
+  assert.equal(
+    resolveCallStatusPresentation({ sessionStatus: 'ringing', cfStatus: 'connecting' }).tone,
+    'ringing'
+  );
+  assert.equal(
+    resolveCallStatusPresentation({ sessionStatus: 'active', cfStatus: 'connected' }).label,
+    'Live'
+  );
+  assert.equal(
+    resolveCallStatusPresentation({ sessionStatus: 'active', cfStatus: 'reconnecting' }).tone,
+    'reconnecting'
+  );
+  assert.equal(
+    resolveCallStatusPresentation({ sessionStatus: 'active', cfStatus: 'error' }).tone,
+    'error'
+  );
+
+  assert.equal(resolveCallStageLayout(0), 'solo');
+  assert.equal(resolveCallStageLayout(1), 'one-on-one');
+  assert.equal(resolveCallStageLayout(3), 'grid');
 });
 
 

@@ -1,9 +1,10 @@
 import { Router, type Request, type Response } from "express";
 import { type TenantRequest } from "../middleware/tenantContext";
-import { createHmac, randomBytes, randomUUID } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { db, channelConfigsTable, channelEventLogsTable, facebookConnectionsTable, channelCredentialsTable } from "@workspace/db";
 import { and, eq } from "drizzle-orm";
 import { requireAdmin } from "../middleware/requireAdmin";
+import { escapeHtml, safeInlineJson } from "../services/payments/paymentSecurity";
 import {
   getChannelCredentials,
   persistCredentials,
@@ -129,7 +130,9 @@ function verifyOAuthState(state: string): { valid: boolean; adminId?: string; re
     if (!encoded || !signature) return { valid: false, error: "Malformed OAuth state parameter." };
 
     const expectedSignature = createHmac("sha256", encryptionKey()).update(encoded).digest("base64url");
-    if (signature !== expectedSignature) {
+    const sigBuf = Buffer.from(signature, "utf8");
+    const expectedBuf = Buffer.from(expectedSignature, "utf8");
+    if (sigBuf.length !== expectedBuf.length || !timingSafeEqual(sigBuf, expectedBuf)) {
       return { valid: false, error: "Invalid state signature." };
     }
 
@@ -730,7 +733,27 @@ async function provisionDiscoveredAssets(
 
 // ── HTML Response Builders for OAuth Popup ───────────────────────────────────
 
-function renderOAuthSuccessHtml(): string {
+function resolveSafeTargetOrigin(req: Request, redirectUri?: string): string {
+  const candidates = [
+    redirectUri,
+    process.env.PUBLIC_APP_URL,
+    process.env.APP_URL,
+    resolvePublicBaseUrl(req),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.origin;
+      }
+    } catch {}
+  }
+  return "https://admin.loomahub.com";
+}
+
+function renderOAuthSuccessHtml(targetOrigin: string): string {
+  const originJson = safeInlineJson(targetOrigin);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -789,7 +812,7 @@ function renderOAuthSuccessHtml(): string {
   </div>
   <script>
     if (window.opener) {
-      window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', provider: 'meta' }, '*');
+      window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', provider: 'meta' }, ${originJson});
       setTimeout(function() { window.close(); }, 1200);
     } else {
       setTimeout(function() { window.location.href = '/seller/channels/meta-business?status=connected'; }, 1500);
@@ -799,7 +822,14 @@ function renderOAuthSuccessHtml(): string {
 </html>`;
 }
 
-function renderOAuthErrorHtml(errorMsg: string): string {
+function renderOAuthErrorHtml(errorMsg: string, targetOrigin: string): string {
+  const safeMsgHtml = escapeHtml(errorMsg);
+  const safePayloadJson = safeInlineJson({
+    type: "OAUTH_AUTH_ERROR",
+    provider: "meta",
+    error: String(errorMsg),
+  });
+  const originJson = safeInlineJson(targetOrigin);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -855,11 +885,11 @@ function renderOAuthErrorHtml(errorMsg: string): string {
     </div>
     <h2>Connection Failed</h2>
     <p>We could not complete your Meta Business authentication.</p>
-    <div class="err-box">${errorMsg}</div>
+    <div class="err-box">${safeMsgHtml}</div>
   </div>
   <script>
     if (window.opener) {
-      window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', provider: 'meta', error: ${JSON.stringify(errorMsg)} }, '*');
+      window.opener.postMessage(${safePayloadJson}, ${originJson});
       setTimeout(function() { window.close(); }, 3500);
     }
   </script>
@@ -994,27 +1024,31 @@ router.get("/channels/meta/callback", async (req: Request, res: Response) => {
   const code = req.query.code as string | undefined;
   const state = req.query.state as string | undefined;
   const error = (req.query.error_description || req.query.error) as string | undefined;
+  const fallbackOrigin = resolveSafeTargetOrigin(req);
+
+  res.setHeader("X-Content-Type-Options", "nosniff");
 
   if (error) {
-    return res.status(400).send(renderOAuthErrorHtml(error));
+    return res.status(400).send(renderOAuthErrorHtml(error, fallbackOrigin));
   }
 
   if (!code || !state) {
-    return res.status(400).send(renderOAuthErrorHtml("Missing authorization code or state token."));
+    return res.status(400).send(renderOAuthErrorHtml("Missing authorization code or state token.", fallbackOrigin));
   }
 
   const stateResult = verifyOAuthState(state);
   if (!stateResult.valid || !stateResult.storeId) {
-    return res.status(403).send(renderOAuthErrorHtml(stateResult.error || "Security verification failed."));
+    return res.status(403).send(renderOAuthErrorHtml(stateResult.error || "Security verification failed.", fallbackOrigin));
   }
 
   const storeId = stateResult.storeId;
+  const targetOrigin = resolveSafeTargetOrigin(req, stateResult.redirectUri);
 
   const appId = process.env.META_APP_ID;
   const appSecret = process.env.META_APP_SECRET;
 
   if (!appId || !appSecret) {
-    return res.status(500).send(renderOAuthErrorHtml("Meta credentials missing on server."));
+    return res.status(500).send(renderOAuthErrorHtml("Meta credentials missing on server.", targetOrigin));
   }
 
   // Use the verified signed redirectUri from state, or compute with resolvePublicBaseUrl
@@ -1033,7 +1067,7 @@ router.get("/channels/meta/callback", async (req: Request, res: Response) => {
 
     if (!tokenRes.ok || tokenData.error) {
       const errDetail = (tokenData.error as Record<string, string>)?.message || `HTTP ${tokenRes.status}`;
-      return res.status(502).send(renderOAuthErrorHtml(`Token exchange failed: ${errDetail}`));
+      return res.status(502).send(renderOAuthErrorHtml(`Token exchange failed: ${errDetail}`, targetOrigin));
     }
 
     const shortLivedToken = String(tokenData.access_token);
@@ -1065,10 +1099,10 @@ router.get("/channels/meta/callback", async (req: Request, res: Response) => {
     // 4. Provision assets into database
     await provisionDiscoveredAssets(discoveredAssets, masterToken, expiresAt, storeId, user);
 
-    return res.send(renderOAuthSuccessHtml());
+    return res.send(renderOAuthSuccessHtml(targetOrigin));
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
-    return res.status(500).send(renderOAuthErrorHtml(`Integration error: ${detail}`));
+    return res.status(500).send(renderOAuthErrorHtml(`Integration error: ${detail}`, targetOrigin));
   }
 });
 

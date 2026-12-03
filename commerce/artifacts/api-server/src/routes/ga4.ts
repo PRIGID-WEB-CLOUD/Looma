@@ -2,8 +2,9 @@ import { Router } from "express";
 import { requireAdmin } from "../middleware/requireAdmin";
 import { db, appSettingsTable } from "@workspace/db";
 import { addEvent } from "./channels";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { encryptCredential, isEncryptedCredential } from "../services/credentialVault";
 
 const router = Router();
 
@@ -61,8 +62,9 @@ router.post("/analytics/ga4/config", async (req: TenantRequest, res) => {
       ["ga4_enabled", String(enabled ?? true)],
     ];
 
-    if (apiSecret && apiSecret !== "●●●●●●●●") {
-      entries.push(["ga4_api_secret", apiSecret]);
+    if (typeof apiSecret === "string" && apiSecret.trim() && apiSecret !== "●●●●●●●●") {
+      const encryptedSecret = isEncryptedCredential(apiSecret) ? apiSecret : encryptCredential(apiSecret.trim());
+      entries.push(["ga4_api_secret", encryptedSecret]);
     }
 
     const { randomUUID } = await import("crypto");

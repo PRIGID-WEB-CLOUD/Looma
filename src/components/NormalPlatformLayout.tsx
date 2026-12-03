@@ -27,6 +27,7 @@ import { PushToast } from './PushToast';
 import { PWAInstallButton } from './PWAInstallButton';
 import { TopBar } from './TopBar';
 import { VerifiedBadge } from './VerifiedBadge';
+import { prefetchTab } from '../utils/routePrefetch';
 
 interface NormalPlatformLayoutProps {
   profile: UserProfile;
@@ -208,6 +209,8 @@ export function NormalPlatformLayout({
               <div className="flex items-start justify-between gap-2">
                 <button
                   type="button"
+                  onMouseEnter={() => prefetchTab('profile')}
+                  onFocus={() => prefetchTab('profile')}
                   onClick={() => onSelectTab('profile')}
                   className="flex items-center gap-3 text-left cursor-pointer group min-w-0 flex-1"
                 >
@@ -219,7 +222,7 @@ export function NormalPlatformLayout({
                   <div className="min-w-0">
                     <p className="text-sm font-semibold truncate group-hover:text-blue-600 dark:group-hover:text-blue-400 inline-flex items-center gap-1.5 max-w-full">
                       <span className="truncate">{profile.displayName}</span>
-                      {(profile.isVerified || isUserAdmin) && (
+                      {profile.isVerified && (
                         <VerifiedBadge size={14} />
                       )}
                     </p>
@@ -283,6 +286,8 @@ export function NormalPlatformLayout({
 
               <button
                 type="button"
+                onMouseEnter={() => prefetchTab('notifications')}
+                onFocus={() => prefetchTab('notifications')}
                 onClick={() => onSelectTab('notifications')}
                 className="w-full min-h-[42px] px-3 rounded-xl flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer tabular-nums"
               >
@@ -297,6 +302,8 @@ export function NormalPlatformLayout({
 
               <button
                 type="button"
+                onMouseEnter={() => prefetchTab('connections')}
+                onFocus={() => prefetchTab('connections')}
                 onClick={() => onOpenConnections('friends')}
                 className={`w-full min-h-[42px] px-3 rounded-xl flex items-center justify-between text-xs font-medium transition-colors cursor-pointer tabular-nums ${
                   activeTab === 'connections'
@@ -313,6 +320,8 @@ export function NormalPlatformLayout({
 
               <button
                 type="button"
+                onMouseEnter={() => prefetchTab('marketplace')}
+                onFocus={() => prefetchTab('marketplace')}
                 onClick={() => onSelectTab('marketplace')}
                 className="w-full min-h-[42px] px-3 rounded-xl flex items-center justify-between text-xs font-medium transition-colors cursor-pointer text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
@@ -325,6 +334,8 @@ export function NormalPlatformLayout({
 
               <button
                 type="button"
+                onMouseEnter={() => prefetchTab('settings')}
+                onFocus={() => prefetchTab('settings')}
                 onClick={() => onSelectTab('settings')}
                 className={`w-full min-h-[42px] px-3 rounded-xl flex items-center justify-between text-xs font-medium transition-colors cursor-pointer ${
                   activeTab === 'settings'

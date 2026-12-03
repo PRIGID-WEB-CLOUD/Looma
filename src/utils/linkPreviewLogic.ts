@@ -1,3 +1,5 @@
+import { getActiveProfileHeaders } from '../services/activeProfileHeaders';
+
 export interface LinkPreviewMetadata {
   url: string;
   finalUrl: string;
@@ -16,6 +18,8 @@ function isPrivateOrBlockedIpv4(hostname: string): boolean {
   if (parts.length !== 4) return false;
   const nums = parts.map((p) => {
     if (!/^\d{1,3}$/.test(p)) return -1;
+    // Block octal-looking leading zeros like 0177.0.0.1
+    if (p.length > 1 && p.startsWith('0')) return -1;
     return Number.parseInt(p, 10);
   });
   if (nums.some((n) => n < 0 || n > 255)) return false;
@@ -25,6 +29,27 @@ function isPrivateOrBlockedIpv4(hostname: string): boolean {
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true; // Multicast / reserved
+  return false;
+}
+
+function isBlockedIpv6Literal(host: string): boolean {
+  if (!host.includes(':')) return false;
+  const normalized = host.toLowerCase();
+  if (
+    normalized === '::' ||
+    normalized === '::1' ||
+    normalized === '0:0:0:0:0:0:0:0' ||
+    normalized === '0:0:0:0:0:0:0:1' ||
+    normalized.startsWith('::ffff:') ||
+    normalized.startsWith('0:0:0:0:0:ffff:') ||
+    normalized.startsWith('fc') ||
+    normalized.startsWith('fd') ||
+    /^fe[89ab][0-9a-f]:/i.test(normalized) ||
+    normalized.startsWith('ff')
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -50,33 +75,99 @@ export function isSafePublicPreviewUrl(rawUrl: string): {
     return { valid: false, reason: 'Embedded URL credentials are not allowed.' };
   }
 
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host) {
     return { valid: false, reason: 'Missing hostname.' };
   }
   if (
     host === 'localhost' ||
+    host === 'metadata' ||
+    host === 'metadata.google.internal' ||
+    host === 'instance-data' ||
     host.endsWith('.localhost') ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
     host.endsWith('.lan') ||
     host === '0.0.0.0' ||
-    host === '::1' ||
-    host.startsWith('fc') ||
-    host.startsWith('fd') ||
-    host.startsWith('fe80:')
+    isBlockedIpv6Literal(host)
   ) {
     return { valid: false, reason: 'Private or internal hosts are blocked.' };
   }
   if (isPrivateOrBlockedIpv4(host)) {
     return { valid: false, reason: 'Private IP ranges are blocked.' };
   }
-  // Block single-integer / hex IP tricks like http://2130706433 or http://0x7f000001
-  if (/^(0x[0-9a-f]+|\d+)$/i.test(host)) {
-    return { valid: false, reason: 'Numeric host literals are blocked.' };
+  // Block single-integer / hex / octal / shorthand numeric IP tricks like http://2130706433, http://0x7f000001, http://127.1, http://0177.0.0.1
+  if (/^(0x[0-9a-f]+|\d+)$/i.test(host) || /^[\d.]+$/.test(host) && !/^(?:[1-9]\d{0,2}|0)\.(?:[1-9]\d{0,2}|0)\.(?:[1-9]\d{0,2}|0)\.(?:[1-9]\d{0,2}|0)$/.test(host)) {
+    return { valid: false, reason: 'Numeric or shorthand IP literals are blocked.' };
+  }
+  // Require either a valid dotted-quad public IPv4 or a hostname with a dot (no bare internal service names like http://redis)
+  if (!host.includes('.')) {
+    return { valid: false, reason: 'Single-label internal hostnames are blocked.' };
   }
 
   return { valid: true, parsed };
+}
+
+export async function fetchSafePublicUrl(
+  rawUrl: string,
+  options?: {
+    fetchImpl?: typeof fetch;
+    maxRedirects?: number;
+    headers?: Record<string, string>;
+    signal?: AbortSignal;
+  }
+): Promise<
+  | { ok: true; response: Response; finalUrl: string }
+  | { ok: false; status: number; reason: string }
+> {
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const maxRedirects = options?.maxRedirects ?? 3;
+  let currentUrl = rawUrl;
+
+  for (let hop = 0; hop <= maxRedirects; hop += 1) {
+    const check = isSafePublicPreviewUrl(currentUrl);
+    if (!check.valid || !check.parsed) {
+      return {
+        ok: false,
+        status: 400,
+        reason: hop === 0 ? (check.reason || 'Invalid or unsafe URL.') : 'Redirect target is not a safe public URL.',
+      };
+    }
+
+    const response = await fetchImpl(check.parsed.href, {
+      method: 'GET',
+      redirect: 'manual',
+      signal: options?.signal,
+      headers: options?.headers,
+    });
+
+    const isRedirect =
+      response.status === 301 ||
+      response.status === 302 ||
+      response.status === 303 ||
+      response.status === 307 ||
+      response.status === 308;
+
+    if (!isRedirect) {
+      return { ok: true, response, finalUrl: check.parsed.href };
+    }
+
+    const location = response.headers.get('location');
+    if (!location) {
+      return { ok: false, status: 400, reason: 'Redirect response missing Location header.' };
+    }
+    if (hop === maxRedirects) {
+      return { ok: false, status: 400, reason: 'Too many redirects.' };
+    }
+
+    try {
+      currentUrl = new URL(location, check.parsed.href).href;
+    } catch {
+      return { ok: false, status: 400, reason: 'Malformed redirect Location URL.' };
+    }
+  }
+
+  return { ok: false, status: 400, reason: 'Too many redirects.' };
 }
 
 export function decodeHtmlEntities(raw: string): string {
@@ -274,26 +365,6 @@ export function extractLinkMetadataFromHtml(
   };
 }
 
-export function buildFallbackLinkPreview(rawUrl: string): LinkPreviewMetadata {
-  let hostname = 'link';
-  try {
-    hostname = new URL(rawUrl).hostname.replace(/^www\./, '');
-  } catch {
-    hostname = 'link';
-  }
-  return {
-    url: rawUrl,
-    finalUrl: rawUrl,
-    hostname,
-    siteName: hostname,
-    title: hostname,
-    description: '',
-    imageUrl: '',
-    videoUrl: '',
-    mediaKind: 'link',
-  };
-}
-
 const clientLinkPreviewCache = new Map<string, LinkPreviewMetadata | null>();
 const clientLinkPreviewInFlight = new Map<string, Promise<LinkPreviewMetadata | null>>();
 
@@ -319,7 +390,10 @@ export async function fetchDerivedLinkPreview(
         `/api/link-preview?url=${encodeURIComponent(clean)}`,
         {
           method: 'GET',
-          headers: { Accept: 'application/json' },
+          headers: {
+            Accept: 'application/json',
+            ...getActiveProfileHeaders(),
+          },
         }
       );
       if (!res.ok) {

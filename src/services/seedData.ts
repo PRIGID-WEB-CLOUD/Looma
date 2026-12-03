@@ -151,7 +151,7 @@ export function createInitialMemberProfile(
     bio: 'Exploring cross-platform product design, daylight photography, and quiet morning routines.',
     avatarUrl: '',
     location: 'San Francisco',
-    interests: ['Architecture', 'Photography', 'Industrial Design'],
+    interests: [],
     followersCount: 0,
     followingCount: 0,
     onboardingCompleted: false,

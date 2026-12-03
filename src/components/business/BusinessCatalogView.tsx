@@ -174,7 +174,11 @@ export function BusinessCatalogView({
     try {
       await launchCommerceDashboardSso(businessProfile.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to open Seller Portal.');
+      console.warn('[BusinessCatalogView] Failed to open portal via SSO, redirecting directly to /seller/:', err);
+      if (typeof window !== 'undefined') {
+        window.location.assign(`/seller/?businessProfileId=${encodeURIComponent(businessProfile.id)}`);
+      }
+    } finally {
       setPortalBusy(false);
     }
   };

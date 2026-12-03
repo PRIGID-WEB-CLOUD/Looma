@@ -6,6 +6,7 @@ import { eprolo } from "../services/eprolo";
 import { sendEmail, loadBrandingCache } from "../services/mailer";
 import { db, apiKeysTable, appSettingsTable, providerPluginsTable, storesTable } from "@workspace/db";
 import { encryptCredential, decryptCredential, isEncryptedCredential } from "../services/credentialVault";
+import { isSensitiveSettingKey } from "../services/externalWebhookSecurity";
 import { testCloudinaryConnection } from "../services/cloudinary";
 import { type TenantRequest } from "../middleware/tenantContext";
 import { enqueueStoreOutboxSnapshot } from "../services/inventoryService";
@@ -26,6 +27,8 @@ const SECRET_SETTINGS = new Set([
   "flutterwave_secret_key",
   "stripe_secret_key",
   "paypal_secret",
+  "paypal_client_secret",
+  "tiktok_app_secret",
   "klaviyo_api_key",
   "ga4_api_secret",
   "dhl_password",
@@ -35,6 +38,11 @@ const SECRET_SETTINGS = new Set([
   "eprolo_api_secret",
   "smtp_pass",
 ]);
+
+function isSecretSetting(key: string): boolean {
+  return SECRET_SETTINGS.has(key) || isSensitiveSettingKey(key);
+}
+
 const PROVIDER_CATALOG = [
   { name: "eprolo", label: "Eprolo", description: "Dropshipping and fulfillment automation." },
   { name: "printful", label: "Printful", description: "Print-on-demand fulfillment." },
@@ -51,7 +59,7 @@ async function readSettings(storeId: string) {
 function safeSettings(settings: Record<string, string>) {
   return Object.fromEntries(Object.entries(settings).map(([key, value]) => [
     key,
-    SECRET_SETTINGS.has(key) && value ? "●●●●●●●●" : value,
+    isSecretSetting(key) && value ? "●●●●●●●●" : value,
   ]));
 }
 
@@ -190,10 +198,11 @@ router.get("/settings/google-config", async (req: TenantRequest, res: Response) 
   const storeId = req.storeId!;
   const rows = await db.select().from(appSettingsTable).where(and(eq(appSettingsTable.storeId, storeId), inArray(appSettingsTable.key, ["google_client_id", "google_client_secret"])));
   const settings = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-  
+
   return res.json({
     clientId: settings.google_client_id || process.env.GOOGLE_CLIENT_ID || "",
-    clientSecret: (settings.google_client_secret ? decryptCredential(settings.google_client_secret) : "") || process.env.GOOGLE_CLIENT_SECRET || "",
+    hasClientSecret: Boolean(settings.google_client_secret || process.env.GOOGLE_CLIENT_SECRET),
+    usingStoreSecret: Boolean(settings.google_client_secret),
   });
 });
 
@@ -202,8 +211,8 @@ router.put("/settings", async (req: TenantRequest, res: Response) => {
   const body = req.body as Record<string, unknown>;
   for (const [key, value] of Object.entries(body)) {
     if (typeof value !== "string") continue;
-    if (SECRET_SETTINGS.has(key) && SECRET_MASKS.has(value)) continue;
-    const storedValue = SECRET_SETTINGS.has(key) && value
+    if (isSecretSetting(key) && SECRET_MASKS.has(value)) continue;
+    const storedValue = isSecretSetting(key) && value
       ? (isEncryptedCredential(value) ? value : encryptCredential(value))
       : value;
     await db.insert(appSettingsTable).values({ id: randomUUID(), storeId, key, value: storedValue, updatedAt: new Date() })

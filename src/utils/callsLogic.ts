@@ -817,3 +817,71 @@ export function validateCallsClosePayload(body: unknown): {
   return { valid: true };
 }
 
+export function formatCallDuration(totalSec: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(totalSec) ? totalSec : 0));
+  const hours = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hours > 0) {
+    return `${hours}:${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  }
+  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+}
+
+export type CallSfuConnectionState = 'connecting' | 'connected' | 'reconnecting' | 'error';
+
+export function resolveCallStatusPresentation(params: {
+  sessionStatus: 'ringing' | 'active' | 'ended';
+  cfStatus: CallSfuConnectionState;
+}): {
+  tone: 'live' | 'ringing' | 'reconnecting' | 'error' | 'connecting';
+  label: string;
+  dotColor: string;
+  textColor: string;
+} {
+  if (params.sessionStatus === 'active' && params.cfStatus === 'connected') {
+    return {
+      tone: 'live',
+      label: 'Live',
+      dotColor: 'bg-emerald-400',
+      textColor: 'text-emerald-300',
+    };
+  }
+  if (params.sessionStatus === 'ringing') {
+    return {
+      tone: 'ringing',
+      label: 'Ringing...',
+      dotColor: 'bg-amber-400',
+      textColor: 'text-amber-300',
+    };
+  }
+  if (params.cfStatus === 'reconnecting') {
+    return {
+      tone: 'reconnecting',
+      label: 'Reconnecting...',
+      dotColor: 'bg-amber-400',
+      textColor: 'text-amber-300',
+    };
+  }
+  if (params.cfStatus === 'error') {
+    return {
+      tone: 'error',
+      label: 'Connection Error',
+      dotColor: 'bg-rose-500',
+      textColor: 'text-rose-300',
+    };
+  }
+  return {
+    tone: 'connecting',
+    label: 'Connecting...',
+    dotColor: 'bg-blue-400',
+    textColor: 'text-blue-300',
+  };
+}
+
+export function resolveCallStageLayout(remoteCount: number): 'solo' | 'one-on-one' | 'grid' {
+  if (remoteCount <= 0) return 'solo';
+  if (remoteCount === 1) return 'one-on-one';
+  return 'grid';
+}
+

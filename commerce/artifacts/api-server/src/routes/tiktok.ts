@@ -5,20 +5,39 @@ import { db, appSettingsTable, channelCredentialsTable } from "@workspace/db";
 import { addEvent } from "./channels";
 import { eq, sql } from "drizzle-orm";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { encryptCredential, isEncryptedCredential } from "../services/credentialVault";
+import { verifyTikTokWebhookSignature } from "../services/externalWebhookSecurity";
 
 const router = Router();
 
-// Public webhook endpoint for TikTok order sync & seller events
+// Public webhook endpoint for TikTok order sync & seller events (HMAC-verified, fail-closed)
 router.post("/channels/tiktok/webhook", async (req: TenantRequest, res) => {
   try {
+    const rawBody = (req as unknown as { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
+    const sigHeader =
+      (req.get("x-tiktok-signature") || req.get("authorization") || "").trim() || undefined;
+    const timestampHeader = (req.get("x-tiktok-timestamp") || "").trim() || undefined;
+    const verification = verifyTikTokWebhookSignature(
+      rawBody,
+      sigHeader,
+      timestampHeader,
+      process.env.TIKTOK_WEBHOOK_SECRET || process.env.TIKTOK_CLIENT_SECRET
+    );
+    if (!verification.valid) {
+      return res.status(401).json({
+        error: verification.reason || "Unauthorized TikTok webhook signature.",
+        code: "INVALID_WEBHOOK_SIGNATURE",
+      });
+    }
+
     const payload = req.body;
     const shopId = payload?.shop_id;
-    let storeId: string | undefined = req.storeId;
+    let storeId: string | undefined;
 
     if (shopId) {
       const [match] = await db.select({ storeId: channelCredentialsTable.storeId })
         .from(channelCredentialsTable)
-        .where(sql`${channelCredentialsTable.data}->>'tiktok_shop_id' = ${shopId}`)
+        .where(sql`${channelCredentialsTable.data}->>'tiktok_shop_id' = ${String(shopId)}`)
         .limit(1);
       if (match) storeId = match.storeId;
     }
@@ -30,13 +49,13 @@ router.post("/channels/tiktok/webhook", async (req: TenantRequest, res) => {
     await addEvent(
       "tiktok",
       "Webhook received",
-      `Received TikTok Shop webhook event: ${payload?.type || "order_notification"}`,
+      `Received TikTok Shop webhook event: ${String(payload?.type || "order_notification").slice(0, 80)}`,
       "sync",
       storeId
     );
     return res.json({ code: 0, message: "success" });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: "Failed to process TikTok webhook." });
   }
 });
 
@@ -88,8 +107,11 @@ router.post("/channels/tiktok/config", async (req: TenantRequest, res) => {
       ["tiktok_creator_commission", String(creatorCommissionRate ?? "15")],
     ];
 
-    if (appSecret && appSecret !== "●●●●●●●●") {
-      entries.push(["tiktok_app_secret", appSecret]);
+    if (appSecret && typeof appSecret === "string" && appSecret !== "●●●●●●●●") {
+      const encryptedSecret = isEncryptedCredential(appSecret)
+        ? appSecret
+        : encryptCredential(appSecret);
+      entries.push(["tiktok_app_secret", encryptedSecret]);
     }
 
     for (const [key, value] of entries) {

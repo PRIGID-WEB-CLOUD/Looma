@@ -112,7 +112,7 @@ function createMockAssets(): Fetcher {
   } as unknown as Fetcher;
 }
 
-async function setupAuthFixture(uid: string, emailVerified: boolean = true) {
+async function setupAuthFixture(uid: string, emailVerified: boolean = true, customEmail?: string) {
   const pair = await crypto.subtle.generateKey(
     {
       name: 'RSASSA-PKCS1-v1_5',
@@ -145,7 +145,7 @@ async function setupAuthFixture(uid: string, emailVerified: boolean = true) {
         iss: `https://securetoken.google.com/${projectId}`,
         sub: uid,
         user_id: uid,
-        email: `${uid}@looma.app`,
+        email: customEmail || `${uid}@looma.app`,
         email_verified: emailVerified,
         auth_time: nowSec - 30,
         iat: nowSec - 30,
@@ -896,16 +896,30 @@ test('Worker status endpoints reject MY_* placeholders and accept quoted env val
     hasTurnConfigured: true,
   });
 
-  const r2FallbackStatusRes = await app.fetch(
+  const r2PlaceholderStatusRes = await app.fetch(
     new Request('https://looma.prigidcollection.workers.dev/api/storage/status'),
     {
       R2_BUCKET: createMockR2Bucket(),
       R2_PUBLIC_URL: ' "MY_PUBLIC_URL" ',
-      CLOUDFLARE_R2_PUBLIC_DOMAIN: ' " https://pub-test-domain.r2.dev/ " ',
     }
   );
-  assert.equal(r2FallbackStatusRes.status, 200);
-  assert.deepEqual(await r2FallbackStatusRes.json(), {
+  assert.equal(r2PlaceholderStatusRes.status, 200);
+  assert.deepEqual(await r2PlaceholderStatusRes.json(), {
+    provider: 'cloudflare-r2',
+    configured: true,
+    mode: 'r2-binding',
+    publicUrlConfigured: false,
+  });
+
+  const r2PublicStatusRes = await app.fetch(
+    new Request('https://looma.prigidcollection.workers.dev/api/storage/status'),
+    {
+      R2_BUCKET: createMockR2Bucket(),
+      R2_PUBLIC_URL: ' " https://pub-test-domain.r2.dev/ " ',
+    }
+  );
+  assert.equal(r2PublicStatusRes.status, 200);
+  assert.deepEqual(await r2PublicStatusRes.json(), {
     provider: 'cloudflare-r2',
     configured: true,
     mode: 'r2-binding',
@@ -1086,19 +1100,16 @@ test('Worker commerce and marketplace proxy routes report status, block admin pa
     configured: boolean;
     upstreamConfigured: boolean;
     ssoConfigured: boolean;
-    defaultStoreId: string | null;
   };
   assert.equal(unconfiguredData.configured, false);
   assert.equal(unconfiguredData.upstreamConfigured, false);
   assert.equal(unconfiguredData.ssoConfigured, false);
-  assert.equal(unconfiguredData.defaultStoreId, null);
 
   // Status when configured
   const configuredStatusRes = await app.fetch(
     new Request('https://looma.internal/api/commerce/status'),
     {
       COMMERCE_API_URL: 'https://commerce.example.com',
-      COMMERCE_DEFAULT_STORE_ID: 'store_default',
       COMMERCE_INTERNAL_SSO_SECRET: 'sso_secret_123',
     }
   );
@@ -1107,12 +1118,10 @@ test('Worker commerce and marketplace proxy routes report status, block admin pa
     configured: boolean;
     upstreamConfigured: boolean;
     ssoConfigured: boolean;
-    defaultStoreId: string | null;
   };
   assert.equal(configuredData.configured, true);
   assert.equal(configuredData.upstreamConfigured, true);
   assert.equal(configuredData.ssoConfigured, true);
-  assert.equal(configuredData.defaultStoreId, 'store_default');
 
   // Unconfigured /api/marketplace/* gracefully reports 503 for Firestore fallback
   const unconfiguredProductsRes = await app.fetch(
@@ -1288,10 +1297,7 @@ test('Worker SSO authorize/revoke/status and Commerce proxy enforce membership, 
       FIREBASE_API_KEY: 'firebase-test-key',
       FIREBASE_DATABASE_ID: 'ai-studio-test',
       COMMERCE_API_URL: 'https://looma-commerce-api.onrender.com/',
-      COMMERCE_ADMIN_DASHBOARD_URL: 'https://looma-commerce-api.onrender.com/seller/',
       COMMERCE_INTERNAL_SSO_SECRET: 'super_secret_sso_value_never_exposed',
-      COMMERCE_PUBLISHABLE_KEY: 'pk_live_looma_test',
-      COMMERCE_DEFAULT_STORE_ID: 'store-default-public',
     };
 
     // 1. /api/commerce/status never leaks secret
@@ -1523,8 +1529,8 @@ test('Worker routes Commerce API proxy and internal SSO calls through COMMERCE_S
       ASSETS: createMockAssets(),
       FIREBASE_PROJECT_ID: auth.projectId,
       FIREBASE_API_KEY: 'test_api_key',
+      PUBLIC_APP_URL: 'https://looma.prigidcollection.workers.dev',
       COMMERCE_API_URL: 'https://looma-commerce-api.prigidcollection.workers.dev',
-      COMMERCE_ADMIN_DASHBOARD_URL: 'https://looma.prigidcollection.workers.dev/seller',
       COMMERCE_INTERNAL_SSO_SECRET: 'internal_secret_cf_test',
       COMMERCE_SERVICE: mockCommerceService,
     };
@@ -1569,6 +1575,552 @@ test('Worker routes Commerce API proxy and internal SSO calls through COMMERCE_S
   }
 });
 
+test('Worker coalesces concurrent duplicate order submissions and replays cached response per user + X-Idempotency-Key', async () => {
+  const originalFetch = globalThis.fetch;
+  clearJwkCacheForTests();
 
+  const aliceAuth = await setupAuthFixture('alice_buyer', true);
+  const bobAuth = await setupAuthFixture('bob_buyer', true);
+  let upstreamOfflineCalls = 0;
 
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
 
+    if (url.includes('googleapis.com/service_accounts/v1/jwk/securetoken')) {
+      return new Response(JSON.stringify({ keys: [aliceAuth.publicJwk, bobAuth.publicJwk] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=300' },
+      });
+    }
+    if (url.includes('identitytoolkit.googleapis.com/v1/accounts:lookup')) {
+      const parsedBody = JSON.parse(String(init?.body || '{}')) as { idToken?: string };
+      const uid = parsedBody.idToken === bobAuth.token ? 'bob_buyer' : 'alice_buyer';
+      return new Response(
+        JSON.stringify({
+          users: [{ localId: uid, email: `${uid}@looma.app`, emailVerified: true, disabled: false }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  const mockCommerceService: Fetcher = {
+    async fetch(input: RequestInfo | URL, init?: RequestInit) {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (req.url.endsWith('/api/marketplace/orders/offline')) {
+        upstreamOfflineCalls += 1;
+        const callIndex = upstreamOfflineCalls;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return new Response(JSON.stringify({ order: { id: `ord_upstream_${callIndex}`, status: 'PENDING' } }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected' }), { status: 404 });
+    },
+  } as unknown as Fetcher;
+
+  try {
+    const app = createWorkerApp();
+    const env: WorkerEnv = {
+      ASSETS: createMockAssets(),
+      FIREBASE_PROJECT_ID: aliceAuth.projectId,
+      FIREBASE_API_KEY: 'test_api_key',
+      COMMERCE_API_URL: 'https://looma-commerce-api.prigidcollection.workers.dev',
+      COMMERCE_SERVICE: mockCommerceService,
+    };
+
+    const makeReq = (token: string, idempotencyKey: string) =>
+      app.fetch(
+        new Request('https://looma.example.com/api/marketplace/orders/offline', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+            'X-Idempotency-Key': idempotencyKey,
+          },
+          body: JSON.stringify({ storeId: 'store_1', items: [{ productId: 'p1', quantity: 1 }] }),
+        }),
+        env
+      );
+
+    // Concurrent duplicate submits by Alice with same X-Idempotency-Key coalesce to 1 upstream call
+    const [res1, res2] = await Promise.all([
+      makeReq(aliceAuth.token, 'ord_same_key_123'),
+      makeReq(aliceAuth.token, 'ord_same_key_123'),
+    ]);
+    assert.equal(res1.status, 201);
+    const replays = [res1.headers.get('X-Idempotent-Replay'), res2.headers.get('X-Idempotent-Replay')];
+    assert.equal(replays.includes('true'), true);
+
+    // Sequential retry by Alice replays cached response without calling upstream
+    const res3 = await makeReq(aliceAuth.token, 'ord_same_key_123');
+    assert.equal(res3.status, 201);
+    assert.equal(res3.headers.get('X-Idempotent-Replay'), 'true');
+    assert.equal(upstreamOfflineCalls, 1);
+    const body3 = (await res3.json()) as { order: { id: string } };
+    assert.equal(body3.order.id, 'ord_upstream_1');
+
+    // Different user using same key is scoped separately (security isolation)
+    const bobRes = await makeReq(bobAuth.token, 'ord_same_key_123');
+    assert.equal(bobRes.status, 201);
+    assert.equal(bobRes.headers.get('X-Idempotent-Replay'), null);
+    assert.equal(upstreamOfflineCalls, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearJwkCacheForTests();
+  }
+});
+
+test('Worker validates X-Active-Profile-Id ownership/membership and isolates profile context, storage listing, SSO, and orders', async () => {
+  const originalFetch = globalThis.fetch;
+  clearJwkCacheForTests();
+
+  const ownerAuth = await setupAuthFixture('owner_uid_ctx', true);
+  const outsiderAuth = await setupAuthFixture('outsider_uid_ctx', true);
+
+  const mockBucketObjects: Array<{
+    key: string;
+    size: number;
+    etag: string;
+    uploaded: Date;
+    httpMetadata: { contentType: string };
+    customMetadata: Record<string, string>;
+  }> = [];
+
+  const r2Bucket = {
+    async head(key: string) {
+      return mockBucketObjects.find((o) => o.key === key) || null;
+    },
+    async put(
+      key: string,
+      value: Uint8Array,
+      opts?: { httpMetadata?: { contentType?: string }; customMetadata?: Record<string, string> }
+    ) {
+      mockBucketObjects.push({
+        key,
+        size: value.byteLength,
+        etag: `etag-${key}`,
+        uploaded: new Date('2026-12-01T00:00:00Z'),
+        httpMetadata: { contentType: opts?.httpMetadata?.contentType || 'image/png' },
+        customMetadata: opts?.customMetadata || {},
+      });
+    },
+    async get() {
+      return null;
+    },
+    async delete() {},
+    async list(opts?: { prefix?: string; limit?: number }) {
+      const prefix = opts?.prefix || '';
+      return {
+        objects: mockBucketObjects.filter((o) => o.key.startsWith(prefix)),
+      };
+    },
+  } as unknown as R2Bucket;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+    if (url.includes('googleapis.com/service_accounts/v1/jwk/securetoken')) {
+      return new Response(JSON.stringify({ keys: [ownerAuth.publicJwk, outsiderAuth.publicJwk] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=300' },
+      });
+    }
+    if (url.includes('identitytoolkit.googleapis.com/v1/accounts:lookup')) {
+      const parsedBody = JSON.parse(String(init?.body || '{}')) as { idToken?: string };
+      const uid = parsedBody.idToken === outsiderAuth.token ? 'outsider_uid_ctx' : 'owner_uid_ctx';
+      return new Response(
+        JSON.stringify({
+          users: [{ localId: uid, email: `${uid}@looma.app`, emailVerified: true, disabled: false }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('firestore.googleapis.com/v1/projects/')) {
+      if (url.endsWith('/documents/businessProfiles/bp_studio_owned')) {
+        return new Response(
+          JSON.stringify({
+            fields: {
+              status: { stringValue: 'ACTIVE' },
+              slug: { stringValue: 'studio-owned' },
+              displayName: { stringValue: 'Studio Owned' },
+              currency: { stringValue: 'USD' },
+              ownerUid: { stringValue: 'owner_uid_ctx' },
+              commerceStoreId: { stringValue: 'store_owned_1' },
+              commerceStoreSlug: { stringValue: 'studio-owned' },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/documents/businessMemberships/bp_studio_owned_owner_uid_ctx')) {
+        return new Response(
+          JSON.stringify({
+            fields: { status: { stringValue: 'ACTIVE' }, role: { stringValue: 'OWNER' } },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: { status: 'NOT_FOUND' } }), { status: 404 });
+    }
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  const mockCommerceService: Fetcher = {
+    async fetch(input: RequestInfo | URL, init?: RequestInit) {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (req.url.endsWith('/api/internal/sso/issue-code')) {
+        return new Response(
+          JSON.stringify({ code: 'ctx_code_1', storeId: 'store_owned_1', storeSlug: 'studio-owned' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ orders: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    },
+  } as unknown as Fetcher;
+
+  try {
+    const app = createWorkerApp();
+    const env: WorkerEnv = {
+      ASSETS: createMockAssets(),
+      R2_BUCKET: r2Bucket,
+      FIREBASE_PROJECT_ID: ownerAuth.projectId,
+      FIREBASE_API_KEY: 'test_api_key',
+      PUBLIC_APP_URL: 'https://looma.prigidcollection.workers.dev',
+      COMMERCE_API_URL: 'https://looma-commerce-api.prigidcollection.workers.dev',
+      COMMERCE_INTERNAL_SSO_SECRET: 'internal_secret_test',
+      COMMERCE_SERVICE: mockCommerceService,
+    };
+
+    // 1. /api/profile/context requires explicit X-Active-Profile-Id header
+    const missingHdrRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/profile/context', {
+        headers: { Authorization: `Bearer ${ownerAuth.token}` },
+      }),
+      env
+    );
+    assert.equal(missingHdrRes.status, 400);
+
+    // 2. Spoofing another user's personal profile ID returns 403
+    const spoofedPersonalRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/profile/context', {
+        headers: {
+          Authorization: `Bearer ${ownerAuth.token}`,
+          'X-Active-Profile-Id': 'outsider_uid_ctx',
+          'X-Active-Profile-Type': 'personal',
+        },
+      }),
+      env
+    );
+    assert.equal(spoofedPersonalRes.status, 403);
+
+    // 3. Outsider claiming active business profile returns 403
+    const outsiderBizRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/profile/context', {
+        headers: {
+          Authorization: `Bearer ${outsiderAuth.token}`,
+          'X-Active-Profile-Id': 'bp_studio_owned',
+          'X-Active-Profile-Type': 'business',
+        },
+      }),
+      env
+    );
+    assert.equal(outsiderBizRes.status, 403);
+
+    // 4. Owner gets clean isolated personal or business context matching sent header
+    const personalCtxRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/profile/context', {
+        headers: {
+          Authorization: `Bearer ${ownerAuth.token}`,
+          'X-Active-Profile-Id': 'owner_uid_ctx',
+          'X-Active-Profile-Type': 'personal',
+        },
+      }),
+      env
+    );
+    assert.equal(personalCtxRes.status, 200);
+    const personalCtx = (await personalCtxRes.json()) as { profileType: string; profileId: string; businessProfile?: unknown };
+    assert.equal(personalCtx.profileType, 'personal');
+    assert.equal(personalCtx.profileId, 'owner_uid_ctx');
+    assert.equal(personalCtx.businessProfile, undefined);
+
+    const bizCtxRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/profile/context', {
+        headers: {
+          Authorization: `Bearer ${ownerAuth.token}`,
+          'X-Active-Profile-Id': 'bp_studio_owned',
+          'X-Active-Profile-Type': 'business',
+        },
+      }),
+      env
+    );
+    assert.equal(bizCtxRes.status, 200);
+    const bizCtx = (await bizCtxRes.json()) as { profileType: string; profileId: string; role: string };
+    assert.equal(bizCtx.profileType, 'business');
+    assert.equal(bizCtx.profileId, 'bp_studio_owned');
+    assert.equal(bizCtx.role, 'OWNER');
+
+    // 5. Business SSO endpoint rejects personal active profile mismatch (403), allows matching business profile
+    const personalCallingSso = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/commerce/sso/authorize', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerAuth.token}`,
+          'Content-Type': 'application/json',
+          'X-Active-Profile-Id': 'owner_uid_ctx',
+          'X-Active-Profile-Type': 'personal',
+        },
+        body: JSON.stringify({ businessProfileId: 'bp_studio_owned' }),
+      }),
+      env
+    );
+    assert.equal(personalCallingSso.status, 403);
+
+    // 6. Marketplace orders/mine blocked in business mode, orders/selling blocked in personal mode
+    const mineInBiz = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/marketplace/orders/mine', {
+        headers: {
+          Authorization: `Bearer ${ownerAuth.token}`,
+          'X-Active-Profile-Id': 'bp_studio_owned',
+          'X-Active-Profile-Type': 'business',
+        },
+      }),
+      env
+    );
+    assert.equal(mineInBiz.status, 403);
+
+    const sellingInPersonal = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/marketplace/orders/selling', {
+        headers: {
+          Authorization: `Bearer ${ownerAuth.token}`,
+          'X-Active-Profile-Id': 'owner_uid_ctx',
+          'X-Active-Profile-Type': 'personal',
+        },
+      }),
+      env
+    );
+    assert.equal(sellingInPersonal.status, 403);
+
+    // 7. Storage upload & list scope strictly by active profile ID
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/storage/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerAuth.token}`,
+          'X-Filename': 'personal.png',
+          'X-Content-Type': 'image/png',
+          'X-Active-Profile-Id': 'owner_uid_ctx',
+          'X-Active-Profile-Type': 'personal',
+        },
+        body: pngBytes,
+      }),
+      env
+    );
+    await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/storage/upload', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ownerAuth.token}`,
+          'X-Filename': 'biz.png',
+          'X-Content-Type': 'image/png',
+          'X-Active-Profile-Id': 'bp_studio_owned',
+          'X-Active-Profile-Type': 'business',
+        },
+        body: pngBytes,
+      }),
+      env
+    );
+
+    const personalList = (await (
+      await app.fetch(
+        new Request('https://looma.prigidcollection.workers.dev/api/storage/list', {
+          headers: {
+            Authorization: `Bearer ${ownerAuth.token}`,
+            'X-Active-Profile-Id': 'owner_uid_ctx',
+            'X-Active-Profile-Type': 'personal',
+          },
+        }),
+        env
+      )
+    ).json()) as { items: Array<{ key: string }> };
+    const bizList = (await (
+      await app.fetch(
+        new Request('https://looma.prigidcollection.workers.dev/api/storage/list', {
+          headers: {
+            Authorization: `Bearer ${ownerAuth.token}`,
+            'X-Active-Profile-Id': 'bp_studio_owned',
+            'X-Active-Profile-Type': 'business',
+          },
+        }),
+        env
+      )
+    ).json()) as { items: Array<{ key: string }> };
+
+    assert.equal(personalList.items.length, 1);
+    assert.equal(bizList.items.length, 1);
+    assert.notEqual(personalList.items[0].key, bizList.items[0].key);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearJwkCacheForTests();
+  }
+});
+
+test('Worker admin commerce SSO status and rotation endpoints enforce admin auth and zero secret leakage', async () => {
+  const originalFetch = globalThis.fetch;
+  const origStoragePath = process.env.SSO_SECRET_STORAGE_PATH;
+  const origPrimary = process.env.COMMERCE_INTERNAL_SSO_SECRET;
+  const origPrev = process.env.COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET;
+  const fsMod = await import('node:fs');
+  const osMod = await import('node:os');
+  const pathMod = await import('node:path');
+  const tmpDir = fsMod.mkdtempSync(pathMod.join(osMod.tmpdir(), 'worker-sso-test-'));
+  process.env.SSO_SECRET_STORAGE_PATH = pathMod.join(tmpDir, 'sso-secret.json');
+  clearJwkCacheForTests();
+
+  const adminAuth = await setupAuthFixture('admin_uid', true, 'prigidholdings@gmail.com');
+  const userAuth = await setupAuthFixture('user_uid', true, 'regular@looma.app');
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+
+    if (url.includes('googleapis.com/service_accounts/v1/jwk/securetoken')) {
+      return new Response(JSON.stringify({ keys: [adminAuth.publicJwk, userAuth.publicJwk] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=300' },
+      });
+    }
+
+    if (url.includes('identitytoolkit.googleapis.com/v1/accounts:lookup')) {
+      const parsedBody = JSON.parse(String(init?.body || '{}')) as { idToken?: string };
+      const isAdm = parsedBody.idToken === adminAuth.token;
+      return new Response(
+        JSON.stringify({
+          users: [
+            {
+              localId: isAdm ? 'admin_uid' : 'user_uid',
+              email: isAdm ? 'prigidholdings@gmail.com' : 'regular@looma.app',
+              emailVerified: true,
+              disabled: false,
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return originalFetch(input, init);
+  }) as typeof fetch;
+
+  try {
+    const app = createWorkerApp();
+    const env: WorkerEnv = {
+      ASSETS: createMockAssets(),
+      FIREBASE_PROJECT_ID: adminAuth.projectId,
+      FIREBASE_API_KEY: 'test-api-key',
+      COMMERCE_API_URL: 'https://looma-commerce-api.prigidcollection.workers.dev',
+      COMMERCE_INTERNAL_SSO_SECRET: 'test_sso_secret_value_123',
+    };
+
+    // 1. Non-admin is rejected with 403
+    const forbiddenRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/admin/commerce/sso/status', {
+        headers: { Authorization: `Bearer ${userAuth.token}` },
+      }),
+      env
+    );
+    assert.equal(forbiddenRes.status, 403);
+
+    // 2. Admin receives status with zero secret leakage
+    const statusRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/admin/commerce/sso/status', {
+        headers: { Authorization: `Bearer ${adminAuth.token}` },
+      }),
+      env
+    );
+    assert.equal(statusRes.status, 200);
+    const statusText = await statusRes.text();
+    assert.equal(statusText.includes('test_sso_secret_value_123'), false, 'Secret must never be exposed');
+    const statusJson = JSON.parse(statusText) as { ok: boolean; configured: boolean; ssoStatus: string };
+    assert.equal(statusJson.ok, true);
+    assert.equal(statusJson.configured, true);
+    assert.equal(statusJson.ssoStatus, 'configured');
+
+    // 3. Admin can trigger rotation
+    const rotateRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/admin/commerce/sso/rotate', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminAuth.token}` },
+      }),
+      env
+    );
+    assert.equal(rotateRes.status, 200);
+    const rotateJson = (await rotateRes.json()) as { ok: boolean; rotated: boolean };
+    assert.equal(rotateJson.ok, true);
+    assert.equal(rotateJson.rotated, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (origStoragePath !== undefined) process.env.SSO_SECRET_STORAGE_PATH = origStoragePath;
+    else delete process.env.SSO_SECRET_STORAGE_PATH;
+    if (origPrimary !== undefined) process.env.COMMERCE_INTERNAL_SSO_SECRET = origPrimary;
+    else delete process.env.COMMERCE_INTERNAL_SSO_SECRET;
+    if (origPrev !== undefined) process.env.COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET = origPrev;
+    else delete process.env.COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET;
+    fsMod.rmSync(tmpDir, { recursive: true, force: true });
+    clearJwkCacheForTests();
+  }
+});
+
+test('Worker allows public GET /api/commerce/payments/checkout-config when X-Active-Profile-Id is sent without Authorization and strips unverified profile headers', async () => {
+  const app = createWorkerApp();
+  const capturedUpstreamHeaders: Array<Record<string, string>> = [];
+  const originalFetch = globalThis.fetch;
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const hdrs = new Headers(init?.headers);
+    const out: Record<string, string> = {};
+    hdrs.forEach((v, k) => {
+      out[k.toLowerCase()] = v;
+    });
+    capturedUpstreamHeaders.push(out);
+    return new Response(
+      JSON.stringify({
+        activeProvider: 'loomapay',
+        activeProviders: [{ provider: 'loomapay', name: 'Looma Pay' }],
+        currency: 'USD',
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const res = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/commerce/payments/checkout-config', {
+        method: 'GET',
+        headers: {
+          'X-Store-Id': 'store-2e1aa9db76a7',
+          'X-Active-Profile-Id': 'bp_1795109602056_hvj6qhi5',
+          'X-Active-Profile-Type': 'business',
+        },
+      }),
+      {
+        COMMERCE_API_URL: 'https://commerce.example.test',
+      }
+    );
+    assert.equal(res.status, 200);
+    const body = (await res.json()) as { activeProvider: string };
+    assert.equal(body.activeProvider, 'loomapay');
+    assert.equal(capturedUpstreamHeaders.length, 1);
+    assert.equal(capturedUpstreamHeaders[0]['x-store-id'], 'store-2e1aa9db76a7');
+    assert.equal(capturedUpstreamHeaders[0]['x-active-profile-id'], undefined);
+    assert.equal(capturedUpstreamHeaders[0]['x-active-profile-type'], undefined);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

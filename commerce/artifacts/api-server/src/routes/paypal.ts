@@ -5,6 +5,7 @@ import { db, appSettingsTable } from "@workspace/db";
 import { addEvent } from "./channels";
 import { eq } from "drizzle-orm";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { encryptCredential, isEncryptedCredential } from "../services/credentialVault";
 
 const router = Router();
 
@@ -66,8 +67,11 @@ router.post("/payments/paypal/config", async (req: TenantRequest, res) => {
       ["paypal_auto_capture", String(autoCapture ?? true)],
     ];
 
-    if (clientSecret && clientSecret !== "●●●●●●●●") {
-      entries.push(["paypal_client_secret", clientSecret]);
+    if (clientSecret && typeof clientSecret === "string" && clientSecret !== "●●●●●●●●") {
+      const encryptedSecret = isEncryptedCredential(clientSecret)
+        ? clientSecret
+        : encryptCredential(clientSecret);
+      entries.push(["paypal_client_secret", encryptedSecret]);
     }
 
     for (const [key, value] of entries) {

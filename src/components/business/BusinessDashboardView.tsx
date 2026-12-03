@@ -350,7 +350,7 @@ export function BusinessDashboardView({
             { id: 'inbox' as const, label: 'Business Inbox', icon: MessageSquare },
             { id: 'posts' as const, label: 'Brand Posts', icon: Megaphone },
             { id: 'team' as const, label: 'Team & Roles', icon: Users },
-            { id: 'settings' as const, label: 'Settings & Verify', icon: Settings },
+            { id: 'settings' as const, label: 'Page Settings', icon: Settings },
           ].map((item) => {
             const Icon = item.icon;
             return (

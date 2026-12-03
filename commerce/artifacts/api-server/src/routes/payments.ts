@@ -1,16 +1,15 @@
 import { Router, type Response } from "express";
 import { z } from "zod";
-import { and, desc, eq, gt, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray } from "drizzle-orm";
 import { randomBytes, randomUUID } from "node:crypto";
 import {
   db,
   storesTable,
+  appSettingsTable,
   paymentProviderConnectionsTable,
   paymentTransactionsTable,
-  paymentRefundsTable,
   paymentAuditLogsTable,
-  ordersTable,
-  orderItemsTable,
+  financialLedgerEntriesTable,
   productsTable,
   productVariantsTable,
   couponsTable,
@@ -18,19 +17,47 @@ import {
 } from "@workspace/db";
 import { requireAdmin, getSessionUser } from "../middleware/requireAdmin";
 import { verifyFirebaseIdToken } from "../services/firebaseAuth";
-import { paymentService, type PaymentProviderType } from "../services/payments";
+import { paymentService } from "../services/payments";
+import {
+  computeServerShippingCents,
+  escapeHtml,
+  safeInlineJson,
+  sanitizeOAuthReturnUrl,
+} from "../services/payments/paymentSecurity";
 import { encryptCredential } from "../services/credentialVault";
-import { sendEmail, buildOrderConfirmationEmail, getStoreUrl, loadBrandingCache } from "../services/mailer";
-import { sendWhatsAppNotification, buildWhatsAppOrderConfirmationMessage } from "../services/whatsappService";
-import { enqueueOutboxEvent, processPendingOutbox } from "../services/firestoreSyncWorker";
-import { enqueueProductOutboxSnapshot } from "../services/inventoryService";
 import { eventBus } from "../lib/eventBus";
 import { type TenantRequest } from "../middleware/tenantContext";
-import { countryCodeToCallingCode, resolveOrderCustomerPhone } from "../lib/notifications";
+import { createRateLimiter, extractClientIp } from "../middleware/rateLimit";
+import { getOutboxStatus, retryDeadLetterOutbox } from "../services/firestoreSyncWorker";
+import { dispatchOrderConfirmationNotifications } from "../services/orderNotifications";
 
 const router = Router();
 
-const providerParamSchema = z.enum(["stripe", "paystack", "flutterwave"]);
+const initializeRateLimiter = createRateLimiter({
+  bucket: "payments_initialize",
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 15,
+  message: "Too many checkout attempts. Please wait a few minutes and try again.",
+  keyGenerator: (req) => `${(req as TenantRequest).storeId || "default"}:${extractClientIp(req)}`,
+});
+
+const verifyRateLimiter = createRateLimiter({
+  bucket: "payments_verify",
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 30,
+  message: "Too many payment verification attempts. Please wait a moment and try again.",
+  keyGenerator: (req) => `${(req as TenantRequest).storeId || "default"}:${extractClientIp(req)}`,
+});
+
+const refundRateLimiter = createRateLimiter({
+  bucket: "payments_refund",
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 20,
+  message: "Too many refund requests in a short window. Please wait before trying again.",
+  keyGenerator: (req) => `${(req as TenantRequest).storeId || "default"}:${(req as TenantRequest).adminUser?.id || extractClientIp(req)}`,
+});
+
+const providerParamSchema = z.enum(["stripe", "paystack", "flutterwave", "loomapay"]);
 
 const manualConnectSchema = z.object({
   accountId: z.string().trim().optional(),
@@ -59,8 +86,9 @@ const checkoutAddressSchema = z.object({
 });
 
 const initializePaymentSchema = z.object({
-  customerName: z.string().trim().min(1).max(120).default("Guest"),
+  customerName: z.string().trim().min(1).max(120),
   customerEmail: z.string().trim().toLowerCase().email(),
+  customerPhone: z.string().trim().max(40).optional(),
   provider: providerParamSchema.optional(),
   currency: z.string().trim().max(10).optional(),
   exchangeRate: z.number().positive().optional(),
@@ -77,6 +105,20 @@ const refundSchema = z.object({
   reference: z.string().trim().min(1),
   amount: z.number().int().positive().optional(),
   reason: z.string().trim().max(255).optional(),
+});
+
+const codPolicySchema = z.object({
+  enabled: z.boolean(),
+  walletEnabled: z.boolean().default(true),
+  maxOrderCents: z.number().int().min(0).max(100_000_000),
+  maxPendingPerBuyer: z.number().int().min(1).max(20),
+  allowedCountries: z.array(z.string().trim().toUpperCase().regex(/^[A-Z]{2}$/)).max(100).default([]),
+  expiryHours: z.number().int().min(1).max(336).default(48),
+});
+
+const reconcileLedgerSchema = z.object({
+  settlementStatus: z.enum(["PENDING", "SETTLED", "FAILED", "DISPUTED"]).optional(),
+  reconciliationStatus: z.enum(["UNRECONCILED", "RECONCILED", "DISCREPANCY"]).optional(),
 });
 
 function getClientIp(req: TenantRequest): string {
@@ -111,10 +153,13 @@ router.post("/providers/:provider/connect", requireAdmin, async (req: TenantRequ
 
   try {
     const storeId = req.storeId!;
-    const host = req.get("host") || "localhost:3000";
+    const rawHost = (req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim();
+    const isInternalLocal = !rawHost || rawHost.startsWith("localhost:") || rawHost.startsWith("127.0.0.1:");
+    const fallbackOrigin = (process.env.ADMIN_URL || process.env.PUBLIC_APP_URL || process.env.LOOMA_APP_URL || "http://localhost:3000").replace(/\/+$/, "");
     const protocol = req.protocol === "https" || req.get("x-forwarded-proto") === "https" ? "https" : "http";
-    const redirectUri = req.body.redirectUri || `${protocol}://${host}/api/payments/oauth/callback`;
-    const returnUrl = req.body.returnUrl || "/settings?section=payments";
+    const resolvedOrigin = isInternalLocal ? fallbackOrigin : `${protocol}://${rawHost}`;
+    const redirectUri = req.body.redirectUri || `${resolvedOrigin}/api/payments/oauth/callback`;
+    const returnUrl = req.body.returnUrl || "/seller/providers?tab=payments";
 
     const result = await paymentService.initiateOAuthConnect({
       storeId,
@@ -167,6 +212,7 @@ router.post("/providers/:provider/manual-connect", requireAdmin, async (req: Ten
     const encryptedPublishableKey = data.publishableKey ? encryptCredential(data.publishableKey) : null;
     const encryptedWebhookSecret = data.webhookSecret ? encryptCredential(data.webhookSecret) : null;
 
+    let connectionId = existing?.id;
     if (existing) {
       await db.update(paymentProviderConnectionsTable).set({
         status: "CONNECTED",
@@ -183,8 +229,9 @@ router.post("/providers/:provider/manual-connect", requireAdmin, async (req: Ten
         updatedAt: new Date(),
       }).where(and(eq(paymentProviderConnectionsTable.id, existing.id), eq(paymentProviderConnectionsTable.storeId, storeId)));
     } else {
+      connectionId = randomUUID();
       await db.insert(paymentProviderConnectionsTable).values({
-        id: randomUUID(),
+        id: connectionId,
         storeId,
         provider: providerParsed.data,
         status: "CONNECTED",
@@ -201,6 +248,16 @@ router.post("/providers/:provider/manual-connect", requireAdmin, async (req: Ten
       });
     }
 
+    // Automatically activate this provider connection so checkout works immediately
+    await paymentService.setActiveProvider({
+      storeId,
+      providerName: providerParsed.data,
+      connectionId,
+      userId: req.adminUser?.id,
+      ipAddress: getClientIp(req),
+      userAgent: req.get("user-agent"),
+    });
+
     await paymentService.logAudit({
       storeId,
       userId: req.adminUser?.id,
@@ -211,7 +268,7 @@ router.post("/providers/:provider/manual-connect", requireAdmin, async (req: Ten
       userAgent: req.get("user-agent"),
     });
 
-    return res.json({ success: true, message: `Successfully connected ${providerParsed.data}.` });
+    return res.json({ success: true, message: `Successfully connected and activated ${providerParsed.data}.` });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || "Failed to save payment connection." });
   }
@@ -289,9 +346,119 @@ router.get("/transactions", requireAdmin, async (req: TenantRequest, res: Respon
   }
 });
 
+router.get("/ledger", requireAdmin, async (req: TenantRequest, res: Response) => {
+  try {
+    const storeId = req.storeId!;
+    const entries = await db.select().from(financialLedgerEntriesTable)
+      .where(eq(financialLedgerEntriesTable.storeId, storeId))
+      .orderBy(desc(financialLedgerEntriesTable.createdAt))
+      .limit(100);
+    return res.json(entries);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || "Failed to load financial ledger." });
+  }
+});
+
+router.post("/ledger/:id/reconcile", requireAdmin, async (req: TenantRequest, res: Response) => {
+  const entryId = String(req.params.id || "").trim();
+  if (!entryId) return res.status(400).json({ error: "Ledger entry ID is required." });
+
+  const parsed = reconcileLedgerSchema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid reconciliation payload.", details: parsed.error.flatten() });
+  }
+
+  try {
+    const updated = await paymentService.reconcileLedgerEntry({
+      storeId: req.storeId!,
+      entryId,
+      settlementStatus: parsed.data.settlementStatus,
+      reconciliationStatus: parsed.data.reconciliationStatus,
+      userId: req.adminUser?.id,
+      ipAddress: getClientIp(req),
+      userAgent: req.get("user-agent"),
+    });
+    return res.json({ success: true, entry: updated });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({ error: err.message || "Failed to reconcile ledger entry." });
+  }
+});
+
+// ── Admin (Owner-Only): COD & Offline Payment Policy ────────────────────────
+
+router.get("/cod-policy", requireAdmin, async (req: TenantRequest, res: Response) => {
+  try {
+    const policy = await paymentService.getStoreCodPolicy(req.storeId!);
+    return res.json(policy);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || "Failed to load COD policy." });
+  }
+});
+
+router.put("/cod-policy", requireAdmin, async (req: TenantRequest, res: Response) => {
+  const parsed = codPolicySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid COD policy configuration.", details: parsed.error.flatten() });
+  }
+
+  try {
+    const updated = await paymentService.updateStoreCodPolicy({
+      storeId: req.storeId!,
+      enabled: Boolean(parsed.data.enabled),
+      walletEnabled: parsed.data.walletEnabled ?? true,
+      maxOrderCents: Number(parsed.data.maxOrderCents ?? 50000),
+      maxPendingPerBuyer: Number(parsed.data.maxPendingPerBuyer ?? 2),
+      allowedCountries: parsed.data.allowedCountries ?? [],
+      expiryHours: Number(parsed.data.expiryHours ?? 48),
+      userId: req.adminUser?.id,
+      ipAddress: getClientIp(req),
+      userAgent: req.get("user-agent"),
+    });
+    return res.json({ success: true, policy: updated });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({ error: err.message || "Failed to update COD policy." });
+  }
+});
+
+// ── Admin (Owner-Only): Sync Outbox Health & Dead-Letter Recovery ───────────
+
+router.get("/outbox/status", requireAdmin, async (req: TenantRequest, res: Response) => {
+  try {
+    const status = await getOutboxStatus(req.storeId!);
+    return res.json(status);
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || "Failed to load sync outbox status." });
+  }
+});
+
+router.post("/outbox/retry", requireAdmin, async (req: TenantRequest, res: Response) => {
+  try {
+    const headerToken = (req.header("x-looma-firestore-token") || "").trim();
+    const bodyToken =
+      typeof req.body?.firestoreAccessToken === "string"
+        ? req.body.firestoreAccessToken.trim()
+        : "";
+    const result = await retryDeadLetterOutbox(req.storeId!, {
+      accessToken: headerToken || bodyToken || undefined,
+    });
+    await paymentService.logAudit({
+      storeId: req.storeId!,
+      userId: req.adminUser?.id,
+      action: "OUTBOX_DEAD_LETTER_RETRIED",
+      provider: "sync",
+      details: result,
+      ipAddress: getClientIp(req),
+      userAgent: req.get("user-agent"),
+    });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message || "Failed to retry sync outbox." });
+  }
+});
+
 // ── Admin: Process Refund ───────────────────────────────────────────────────
 
-router.post("/refund", requireAdmin, async (req: TenantRequest, res: Response) => {
+router.post("/refund", requireAdmin, refundRateLimiter, async (req: TenantRequest, res: Response) => {
   const parsed = refundSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: "Invalid refund payload.", details: parsed.error.flatten() });
 
@@ -310,11 +477,14 @@ router.post("/refund", requireAdmin, async (req: TenantRequest, res: Response) =
       amount: refundAmount,
       currency: tx.currency,
       reason: parsed.data.reason,
+      userId: req.adminUser?.id,
+      ipAddress: getClientIp(req),
+      userAgent: req.get("user-agent"),
     });
 
     return res.json({ success: true, refund: result });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || "Failed to process refund." });
+    return res.status(err?.statusCode || 500).json({ error: err.message || "Failed to process refund." });
   }
 });
 
@@ -325,65 +495,85 @@ router.all(["/oauth/callback", "/oauth/callback/", "/oauth/callback/:provider"],
   const state = (req.query.state as string) || (req.body?.state as string) || "";
   const error = (req.query.error as string) || (req.query.error_description as string) || (req.body?.error as string);
 
-  const host = req.get("host") || "localhost:3000";
+  const rawHost = (req.get("x-forwarded-host") || req.get("host") || "").split(",")[0].trim();
+  const isInternalLocal = !rawHost || rawHost.startsWith("localhost:") || rawHost.startsWith("127.0.0.1:");
+  const fallbackOrigin = (process.env.ADMIN_URL || process.env.PUBLIC_APP_URL || process.env.LOOMA_APP_URL || "http://localhost:3000").replace(/\/+$/, "");
   const protocol = req.protocol === "https" || req.get("x-forwarded-proto") === "https" ? "https" : "http";
-  const adminOrigin = process.env.ADMIN_URL || `${protocol}://${host}`;
+  const requestOrigin = isInternalLocal ? fallbackOrigin : `${protocol}://${rawHost}`;
+  const adminOrigin =
+    process.env.ADMIN_URL ||
+    (requestOrigin.includes("looma-commerce-api.")
+      ? (process.env.PUBLIC_APP_URL || process.env.LOOMA_APP_URL || requestOrigin).replace(/\/+$/, "")
+      : requestOrigin);
 
-  const buildRedirect = (basePath: string, queryParams: Record<string, string>) => {
-    let cleanPath = basePath || "/seller/providers?tab=payments";
-    if (!cleanPath.startsWith("http") && !cleanPath.startsWith("/seller")) {
-      cleanPath = `/seller${cleanPath.startsWith("/") ? "" : "/"}${cleanPath}`;
-    }
-    const targetUrl = cleanPath.startsWith("http") ? new URL(cleanPath) : new URL(cleanPath, adminOrigin);
+  const buildSafeRedirect = (basePath: string | undefined, queryParams: Record<string, string>) => {
+    const { origin, url } = sanitizeOAuthReturnUrl(basePath, adminOrigin, "/seller/providers?tab=payments");
+    const targetUrl = new URL(url);
     Object.entries(queryParams).forEach(([k, v]) => targetUrl.searchParams.set(k, v));
-    return targetUrl.toString();
+    return { origin, url: targetUrl.toString() };
+  };
+
+  const renderCallbackHtml = (params: {
+    title: string;
+    message: string;
+    isError: boolean;
+    postMessagePayload: Record<string, unknown>;
+    targetOrigin: string;
+    redirectUrl: string;
+  }) => {
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "no-store");
+    return res.send(`<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>${escapeHtml(params.title)}</title></head>
+  <body style="font-family: sans-serif; padding: 20px; text-align: center;">
+    <p style="color: ${params.isError ? "red" : "green"}; font-weight: bold;">${escapeHtml(params.message)}</p>
+    <p>Redirecting back to dashboard...</p>
+    <script>
+      (function () {
+        var payload = ${safeInlineJson(params.postMessagePayload)};
+        var targetOrigin = ${safeInlineJson(params.targetOrigin)};
+        var redirectUrl = ${safeInlineJson(params.redirectUrl)};
+        if (window.opener) {
+          window.opener.postMessage(payload, targetOrigin);
+          window.close();
+        } else {
+          window.location.href = redirectUrl;
+        }
+      })();
+    </script>
+  </body>
+</html>`);
   };
 
   if (error) {
-    const redirectUrl = buildRedirect("/seller/providers", { tab: "payments", error: String(error) });
-    return res.send(`
-      <html>
-        <head><title>Authentication Error</title></head>
-        <body style="font-family: sans-serif; padding: 20px; text-align: center;">
-          <p style="color: red; font-weight: bold;">Authentication Error: ${error}</p>
-          <p>Redirecting back to dashboard...</p>
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: ${JSON.stringify(error)} }, '*');
-              window.close();
-            } else {
-              window.location.href = ${JSON.stringify(redirectUrl)};
-            }
-          </script>
-        </body>
-      </html>
-    `);
+    const { origin, url } = buildSafeRedirect("/seller/providers", { tab: "payments", error: String(error) });
+    return renderCallbackHtml({
+      title: "Authentication Error",
+      message: `Authentication Error: ${String(error)}`,
+      isError: true,
+      postMessagePayload: { type: "OAUTH_AUTH_ERROR", error: String(error) },
+      targetOrigin: origin,
+      redirectUrl: url,
+    });
   }
 
   if (!code || !state) {
     const missingErr = "Missing authorization code or state token.";
-    const redirectUrl = buildRedirect("/seller/providers", { tab: "payments", error: missingErr });
-    return res.send(`
-      <html>
-        <head><title>Authentication Error</title></head>
-        <body style="font-family: sans-serif; padding: 20px; text-align: center;">
-          <p style="color: red; font-weight: bold;">Error: ${missingErr}</p>
-          <p>Redirecting back to dashboard...</p>
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: ${JSON.stringify(missingErr)} }, '*');
-              window.close();
-            } else {
-              window.location.href = ${JSON.stringify(redirectUrl)};
-            }
-          </script>
-        </body>
-      </html>
-    `);
+    const { origin, url } = buildSafeRedirect("/seller/providers", { tab: "payments", error: missingErr });
+    return renderCallbackHtml({
+      title: "Authentication Error",
+      message: `Error: ${missingErr}`,
+      isError: true,
+      postMessagePayload: { type: "OAUTH_AUTH_ERROR", error: missingErr },
+      targetOrigin: origin,
+      redirectUrl: url,
+    });
   }
 
   try {
-    const redirectUri = `${protocol}://${host}/api/payments/oauth/callback`;
+    const redirectUri = `${requestOrigin}/api/payments/oauth/callback`;
 
     const result = await paymentService.handleOAuthCallback({
       code,
@@ -393,47 +583,27 @@ router.all(["/oauth/callback", "/oauth/callback/", "/oauth/callback/:provider"],
       userAgent: req.get("user-agent"),
     });
 
-    const destination = result.returnUrl || "/seller/providers?tab=payments";
-    const redirectUrl = buildRedirect(destination, { status: "connected", provider: result.provider });
-
-    return res.send(`
-      <html>
-        <head><title>Authentication Successful</title></head>
-        <body style="font-family: sans-serif; padding: 20px; text-align: center;">
-          <p style="color: green; font-weight: bold;">Authentication successful. Connecting your account...</p>
-          <p>Please wait...</p>
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', provider: ${JSON.stringify(result.provider)} }, '*');
-              window.close();
-            } else {
-              window.location.href = ${JSON.stringify(redirectUrl)};
-            }
-          </script>
-        </body>
-      </html>
-    `);
+    const { origin, url } = buildSafeRedirect(result.returnUrl, { status: "connected", provider: result.provider });
+    return renderCallbackHtml({
+      title: "Authentication Successful",
+      message: "Authentication successful. Connecting your account...",
+      isError: false,
+      postMessagePayload: { type: "OAUTH_AUTH_SUCCESS", provider: result.provider },
+      targetOrigin: origin,
+      redirectUrl: url,
+    });
   } catch (err: any) {
     console.error("[OAuth Callback Error]", err);
-    const callbackErr = err.message || "Authorization failed.";
-    const redirectUrl = buildRedirect("/seller/providers", { tab: "payments", error: callbackErr });
-    return res.send(`
-      <html>
-        <head><title>Authentication Error</title></head>
-        <body style="font-family: sans-serif; padding: 20px; text-align: center;">
-          <p style="color: red; font-weight: bold;">Error: ${callbackErr}</p>
-          <p>Redirecting back to dashboard...</p>
-          <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: 'OAUTH_AUTH_ERROR', error: ${JSON.stringify(callbackErr)} }, '*');
-              window.close();
-            } else {
-              window.location.href = ${JSON.stringify(redirectUrl)};
-            }
-          </script>
-        </body>
-      </html>
-    `);
+    const callbackErr = err?.message || "Authorization failed.";
+    const { origin, url } = buildSafeRedirect("/seller/providers", { tab: "payments", error: callbackErr });
+    return renderCallbackHtml({
+      title: "Authentication Error",
+      message: `Error: ${callbackErr}`,
+      isError: true,
+      postMessagePayload: { type: "OAUTH_AUTH_ERROR", error: callbackErr },
+      targetOrigin: origin,
+      redirectUrl: url,
+    });
   }
 });
 
@@ -451,7 +621,7 @@ router.get(["/checkout-config", "/config"], async (req: TenantRequest, res: Resp
 
 // ── Public: Initialize Customer Checkout ────────────────────────────────────
 
-router.post("/initialize", async (req: TenantRequest, res: Response) => {
+router.post("/initialize", initializeRateLimiter, async (req: TenantRequest, res: Response) => {
   const parsed = initializePaymentSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "A valid email, shipping address, and callback URL are required.", details: parsed.error.flatten() });
@@ -573,22 +743,60 @@ router.post("/initialize", async (req: TenantRequest, res: Response) => {
   }
 
   let discount = 0;
-  if (parsed.data.couponCode) {
+  let normalizedCouponCode: string | undefined;
+  if (parsed.data.couponCode?.trim()) {
+    const code = parsed.data.couponCode.trim().toUpperCase();
     const [c] = await db.select().from(couponsTable)
-      .where(and(eq(couponsTable.code, parsed.data.couponCode.toUpperCase()), eq(couponsTable.storeId, storeId))).limit(1);
-    if (c && c.active && (!c.expiresAt || c.expiresAt > new Date()) && (c.maxUses == null || c.usedCount < c.maxUses) && subtotal >= Number(c.minOrderAmount)) {
-      discount = c.discountType === "PERCENTAGE"
-        ? Math.min(subtotal, Math.floor((subtotal * Number(c.discountValue)) / 100))
-        : Math.min(subtotal, Number(c.discountValue));
+      .where(and(eq(couponsTable.code, code), eq(couponsTable.storeId, storeId))).limit(1);
+    if (!c || !c.active || (c.expiresAt && c.expiresAt <= new Date())) {
+      return res.status(400).json({ error: "Coupon code not found or expired." });
     }
+    if (c.maxUses != null && c.usedCount >= c.maxUses) {
+      return res.status(400).json({ error: "Coupon usage limit reached." });
+    }
+    if (subtotal < Number(c.minOrderAmount)) {
+      return res.status(400).json({ error: `Minimum order amount for ${c.code} is ${c.minOrderAmount}.` });
+    }
+    discount = c.discountType === "PERCENTAGE"
+      ? Math.min(subtotal, Math.floor((subtotal * Number(c.discountValue)) / 100))
+      : Math.min(subtotal, Number(c.discountValue));
+    normalizedCouponCode = c.code;
   }
 
   const baseCurrency = (storeRecord.currency || "USD").toUpperCase();
-  const shippingFee = Math.max(0, Number(parsed.data.shippingCents || 0)) / 100;
+
+  // Compute shipping server-side from store settings; ignore client-supplied shippingCents
+  const shippingSettings = await db.select().from(appSettingsTable)
+    .where(and(
+      eq(appSettingsTable.storeId, storeId),
+      inArray(appSettingsTable.key, ["shipping_fee_cents", "free_shipping_threshold_cents"])
+    ));
+  const shippingMap = Object.fromEntries(shippingSettings.map((s) => [s.key, s.value]));
+  const shippingCents = computeServerShippingCents(Math.round(subtotal * 100), {
+    shippingFeeCents: shippingMap["shipping_fee_cents"],
+    freeShippingThresholdCents: shippingMap["free_shipping_threshold_cents"],
+  });
+  const shippingFee = shippingCents / 100;
+
   const amount = Math.max(0, Math.round((subtotal + shippingFee - discount) * 100));
   const reference = `LUXE_${Date.now()}_${randomBytes(6).toString("hex").toUpperCase()}`;
   const primarySessionId = candidateSessionIds[0] || (rawCookie ? `anon:${rawCookie}` : "session-guest");
   const reservationExpiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+  const shippingSnapshot = addressSnapshot(parsed.data.shippingAddress);
+  const billingSnapshot = parsed.data.billingAddress
+    ? addressSnapshot(parsed.data.billingAddress)
+    : undefined;
+  const resolvedCustomerPhone =
+    (parsed.data.customerPhone ||
+      (typeof shippingSnapshot.phone === "string" ? shippingSnapshot.phone : "")).trim() ||
+    undefined;
+  const customerIdentity = {
+    model: buyerFirebaseUid ? ("looma_account" as const) : ("guest_checkout" as const),
+    loomaUserId: buyerFirebaseUid,
+    customerId: sessionUser?.id ?? null,
+    businessProfileId: storeRecord.businessProfileId || null,
+  };
 
   const metadata = {
     sessionId: primarySessionId,
@@ -599,13 +807,16 @@ router.post("/initialize", async (req: TenantRequest, res: Response) => {
     customerId: sessionUser?.id,
     customerName: parsed.data.customerName,
     customerEmail: parsed.data.customerEmail,
+    ...(resolvedCustomerPhone ? { customerPhone: resolvedCustomerPhone } : {}),
+    checkoutSource: "looma_commerce" as const,
+    customerIdentity,
     items,
     baseCurrency,
     shippingFee,
-    couponCode: parsed.data.couponCode,
+    couponCode: normalizedCouponCode,
     note: parsed.data.note || "",
-    shippingAddress: addressSnapshot(parsed.data.shippingAddress),
-    billingAddress: parsed.data.billingAddress ? addressSnapshot(parsed.data.billingAddress) : undefined,
+    shippingAddress: shippingSnapshot,
+    billingAddress: billingSnapshot,
   };
 
   try {
@@ -618,9 +829,15 @@ router.post("/initialize", async (req: TenantRequest, res: Response) => {
       currency: (parsed.data.currency || baseCurrency).toUpperCase(),
       customerEmail: parsed.data.customerEmail,
       customerName: parsed.data.customerName,
+      customerPhone: resolvedCustomerPhone,
+      note: parsed.data.note || undefined,
+      shippingFeeMinor: shippingCents,
+      discountMinor: Math.round(discount * 100),
+      checkoutSource: "looma_commerce",
+      customerIdentity,
       items,
-      shippingAddress: metadata.shippingAddress,
-      billingAddress: metadata.billingAddress,
+      shippingAddress: shippingSnapshot,
+      billingAddress: billingSnapshot,
       callbackUrl: parsed.data.callbackUrl,
       cancelUrl: parsed.data.cancelUrl,
       metadata,
@@ -628,24 +845,28 @@ router.post("/initialize", async (req: TenantRequest, res: Response) => {
 
     return res.status(201).json({
       status: true,
+      iconUrl: initResult.iconUrl,
+      logoUrl: initResult.logoUrl,
       data: {
         authorization_url: initResult.authorizationUrl,
         reference,
         provider: initResult.provider,
         providerTransactionId: initResult.providerTransactionId,
         publishableKey: initResult.publishableKey,
+        iconUrl: initResult.iconUrl,
+        logoUrl: initResult.logoUrl,
         amount,
       },
     });
   } catch (err: any) {
     console.error("[PAYMENTS_INITIALIZE_ERROR]", err);
-    return res.status(err.statusCode || 500).json({ error: err.message || "Failed to initialize payment gateway.", details: err.stack });
+    return res.status(err.statusCode || 500).json({ error: err.message || "Failed to initialize payment gateway." });
   }
 });
 
 // ── Public: Verify Payment & Finalize Order Atomically ──────────────────────
 
-router.get("/verify/:reference", async (req: TenantRequest, res: Response) => {
+router.get("/verify/:reference", verifyRateLimiter, async (req: TenantRequest, res: Response) => {
   const reference = z.string().trim().min(1).max(200).safeParse(req.params.reference);
   if (!reference.success) return res.status(400).json({ error: "Invalid payment reference." });
 
@@ -661,241 +882,101 @@ router.get("/verify/:reference", async (req: TenantRequest, res: Response) => {
       return res.status(402).json({ status: false, error: "Payment verification was unsuccessful.", verification });
     }
 
-    // Atomic order finalization with idempotency
-    const order = await db.transaction(async (tx) => {
-      const [transaction] = await tx.select().from(paymentTransactionsTable)
-        .where(and(eq(paymentTransactionsTable.reference, reference.data), eq(paymentTransactionsTable.storeId, storeId))).limit(1);
-      if (!transaction) throw Object.assign(new Error("Transaction record missing."), { statusCode: 404 });
+    // Atomic order + inventory + immutable financial ledger finalization
+    const { order, alreadyFinalized } = await paymentService.finalizePaidTransaction(storeId, reference.data);
 
-      if (transaction.orderId) {
-        const [existingOrder] = await tx.select().from(ordersTable).where(and(eq(ordersTable.id, transaction.orderId), eq(ordersTable.storeId, storeId))).limit(1);
-        if (existingOrder) return existingOrder;
-      }
-
-      const [storeRecord] = await tx.select().from(storesTable).where(eq(storesTable.id, storeId)).limit(1);
-      const meta = (transaction.metadata || {}) as any;
-      const metaItems = Array.isArray(meta.items) ? meta.items : [];
-
-      const authoritativeItems: any[] = [];
-      let subtotal = 0;
-      for (const item of metaItems) {
-        const [product] = await tx.select().from(productsTable)
-          .where(and(eq(productsTable.id, item.productId), eq(productsTable.status, "ACTIVE"), eq(productsTable.storeId, storeId))).limit(1);
-        if (!product) throw Object.assign(new Error(`Product ${item.productId} is no longer available.`), { statusCode: 409 });
-
-        if (item.variantId) {
-          const variantStockCond = or(eq(productsTable.trackQuantity, false), gte(productVariantsTable.stock, item.quantity));
-          const [reservedVariant] = await tx.update(productVariantsTable)
-            .set({ stock: product.trackQuantity ? sql`${productVariantsTable.stock} - ${item.quantity}` : sql`${productVariantsTable.stock}` })
-            .where(and(
-              eq(productVariantsTable.id, item.variantId),
-              eq(productVariantsTable.productId, product.id),
-              eq(productVariantsTable.storeId, storeId),
-              product.trackQuantity ? gte(productVariantsTable.stock, item.quantity) : sql`true`
-            ))
-            .returning();
-          if (!reservedVariant && product.trackQuantity) {
-            throw Object.assign(new Error(`${product.name} selected variant has insufficient stock.`), { statusCode: 409 });
-          }
-          void variantStockCond;
-        }
-
-        const stockCondition = or(eq(productsTable.trackQuantity, false), gte(productsTable.stock, item.quantity));
-        const [reserved] = await tx.update(productsTable)
-          .set({ stock: product.trackQuantity ? sql`GREATEST(0, ${productsTable.stock} - ${item.quantity})` : sql`${productsTable.stock}` })
-          .where(and(eq(productsTable.id, product.id), eq(productsTable.storeId, storeId), stockCondition)).returning();
-
-        if (!reserved) throw Object.assign(new Error(`${product.name} has insufficient stock.`), { statusCode: 409 });
-        subtotal += item.price * item.quantity;
-        authoritativeItems.push({
-          productId: product.id,
-          variantId: item.variantId || undefined,
-          sku: item.sku || "",
-          name: product.name,
-          qty: item.quantity,
-          price: item.price,
-        });
-      }
-
-      let discount = 0;
-      if (meta.couponCode) {
-        const [coupon] = await tx.select().from(couponsTable)
-          .where(and(eq(couponsTable.code, meta.couponCode.toUpperCase()), eq(couponsTable.storeId, storeId))).limit(1);
-        if (coupon && coupon.active && (!coupon.expiresAt || coupon.expiresAt > new Date()) && (coupon.maxUses == null || coupon.usedCount < coupon.maxUses) && subtotal >= Number(coupon.minOrderAmount)) {
-          discount = coupon.discountType === "PERCENTAGE"
-            ? Math.min(subtotal, Math.floor((subtotal * Number(coupon.discountValue)) / 100))
-            : Math.min(subtotal, Number(coupon.discountValue));
-
-          await tx.update(couponsTable).set({ usedCount: sql`${couponsTable.usedCount} + 1`, updatedAt: new Date() })
-            .where(and(eq(couponsTable.id, coupon.id), eq(couponsTable.storeId, storeId)));
-        }
-      }
-
-      const businessProfileId = meta.businessProfileId || storeRecord?.businessProfileId || null;
-      const buyerFirebaseUid = typeof meta.buyerFirebaseUid === "string" ? meta.buyerFirebaseUid : null;
-      const reservationExpiresAt = meta.reservationExpiresAt ? new Date(meta.reservationExpiresAt) : null;
-      const shippingFee = Math.max(0, Number(meta.shippingFee || 0));
-
-      const [created] = await tx.insert(ordersTable).values({
-        id: randomUUID(),
+    if (!alreadyFinalized) {
+      eventBus.publish({
+        type: "new_order",
         storeId,
-        businessProfileId,
-        buyerFirebaseUid,
-        reservationExpiresAt,
-        customerName: meta.customerName || "Customer",
-        customerId: meta.customerId,
-        customerEmail: meta.customerEmail || transaction.email,
-        total: Math.max(0, subtotal + shippingFee - discount),
-        shippingCents: Math.round(shippingFee * 100),
-        paymentMethod: "card",
-        note: typeof meta.note === "string" ? meta.note : "",
-        status: "PROCESSING",
-        paymentStatus: "PAID",
-        paymentProvider: transaction.provider,
-        paymentReference: transaction.reference,
-        paidAt: new Date(),
-        items: authoritativeItems,
-        shippingAddress: meta.shippingAddress,
-        billingAddress: meta.billingAddress,
-      }).returning();
-
-      await tx.insert(orderItemsTable).values(authoritativeItems.map((item) => ({
-        id: randomUUID(),
-        storeId,
-        orderId: created.id,
-        productId: item.productId,
-        variantId: item.variantId || null,
-        sku: item.sku || "",
-        productName: item.name,
-        unitPrice: item.price,
-        quantity: item.qty,
-        total: item.price * item.qty,
-      })));
-
-      await tx.update(paymentTransactionsTable).set({
-        status: "paid",
-        orderId: created.id,
-        verifiedAt: new Date(),
-        updatedAt: new Date(),
-      }).where(and(eq(paymentTransactionsTable.id, transaction.id), eq(paymentTransactionsTable.storeId, storeId)));
-
-      if (transaction.sessionId) {
-        await tx.delete(storeCartItemsTable).where(and(eq(storeCartItemsTable.sessionId, transaction.sessionId), eq(storeCartItemsTable.storeId, storeId)));
-      }
-
-      for (const item of authoritativeItems) {
-        await enqueueProductOutboxSnapshot(item.productId, storeId, "PRODUCT_STOCK_UPDATED", tx as any);
-      }
-
-      await enqueueOutboxEvent({
-        aggregateType: "ORDER",
-        aggregateId: created.id,
-        storeId,
-        eventType: "ORDER_CREATED",
         payload: {
-          id: created.id,
-          businessProfileId,
-          buyerFirebaseUid,
-          customerName: created.customerName,
-          total: created.total,
-          status: created.status,
-          paymentStatus: created.paymentStatus,
+          id: order.id,
+          storeId,
+          customerName: order.customerName,
+          customerEmail: order.customerEmail,
+          total: order.total,
+          status: order.status,
+          createdAt: new Date(order.createdAt).toISOString(),
         },
-      }, tx as any);
+      });
 
-      return created;
-    });
-
-    processPendingOutbox({ storeId }).catch(() => {});
-
-    eventBus.publish({
-      type: "new_order",
-      storeId,
-      payload: {
+      void dispatchOrderConfirmationNotifications({
         id: order.id,
         storeId,
         customerName: order.customerName,
         customerEmail: order.customerEmail,
         total: order.total,
         status: order.status,
-        createdAt: new Date(order.createdAt).toISOString(),
-      },
-    });
-
-    // Auto-fulfillment & notifications
-    Promise.all([getStoreUrl(storeId), loadBrandingCache(storeId)]).then(([storeUrl, brand]) => {
-      const storeName = brand?.store_name;
-      const items = Array.isArray(order.items) ? order.items.map((i: any) => ({ name: i.name, qty: i.qty ?? i.quantity ?? 1, price: i.price ?? 0 })) : [];
-      const emailData = buildOrderConfirmationEmail({
-        orderId: order.id,
-        customerName: order.customerName,
-        items,
-        total: order.total,
-        storeUrl,
-        storeId,
-        storeName,
+        paymentMethod: order.paymentMethod || "card",
+        paymentReference: order.paymentReference || reference.data,
+        currency: verification.currency || "USD",
+        items: order.items,
+        shippingAddress: order.shippingAddress,
       });
-      sendEmail({ to: order.customerEmail, ...emailData, storeId }).then((emailRes) => {
-        if (!emailRes.ok) console.warn(`[Payment Email] Failed for order ${order.id}: ${emailRes.error}`);
-      }).catch(() => {});
+    }
 
-      const customerPhone = resolveOrderCustomerPhone(order as any, {
-        defaultCallingCode: countryCodeToCallingCode(brand?.store_country_code),
-      });
-      if (customerPhone) {
-        const itemSummary = items.map((i: any) => `${i.name} (x${i.qty})`).join(", ");
-        const waText = buildWhatsAppOrderConfirmationMessage({
-          orderId: order.id,
-          recipientName: order.customerName,
-          total: order.total,
-          itemSummary,
-          orderUrl: `${storeUrl}/account/orders`,
-          storeName,
-        });
-        sendWhatsAppNotification(customerPhone.e164, waText, storeId).catch(() => {});
-      }
-    }).catch(() => {});
-
-    return res.json({ status: true, order, verification });
+    return res.json({ status: true, order, verification, alreadyFinalized });
   } catch (err: any) {
     console.error("[Payment Verification Error]", err);
     return res.status(err.statusCode || 500).json({ error: err.message || "Failed to verify transaction." });
   }
 });
 
-// ── Webhooks: Stripe, Paystack, Flutterwave ──────────────────────────────────
+// ── Webhooks: Store-Scoped Stripe, Paystack, Flutterwave ────────────────────
 
-router.post("/webhooks/stripe", async (req, res) => {
+router.post(["/webhooks/stripe", "/webhooks/stripe/:storeId"], async (req, res) => {
   const signature = req.get("stripe-signature");
   const rawBody = (req as any).rawBody ?? JSON.stringify(req.body);
+  const explicitStoreId = typeof req.params.storeId === "string" ? req.params.storeId.trim() : undefined;
   try {
-    const event = await paymentService.handleIncomingWebhook("stripe", rawBody, signature, req.headers);
-    return res.json({ received: true, eventId: event.eventId, status: event.status });
+    const event = await paymentService.handleIncomingWebhook("stripe", rawBody, signature, req.headers, explicitStoreId);
+    return res.json({ received: true, eventId: event.eventId, status: event.status, duplicate: Boolean(event.duplicate) });
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || "Stripe webhook handling failed." });
+    return res.status(err?.statusCode || 400).json({ error: err.message || "Stripe webhook handling failed." });
   }
 });
 
-router.post("/webhooks/paystack", async (req, res) => {
+router.post(["/webhooks/paystack", "/webhooks/paystack/:storeId"], async (req, res) => {
   const signature = req.get("x-paystack-signature");
   const rawBody = (req as any).rawBody ?? JSON.stringify(req.body);
+  const explicitStoreId = typeof req.params.storeId === "string" ? req.params.storeId.trim() : undefined;
   try {
-    const event = await paymentService.handleIncomingWebhook("paystack", rawBody, signature, req.headers);
-    return res.json({ received: true, eventId: event.eventId, status: event.status });
+    const event = await paymentService.handleIncomingWebhook("paystack", rawBody, signature, req.headers, explicitStoreId);
+    return res.json({ received: true, eventId: event.eventId, status: event.status, duplicate: Boolean(event.duplicate) });
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || "Paystack webhook handling failed." });
+    return res.status(err?.statusCode || 400).json({ error: err.message || "Paystack webhook handling failed." });
   }
 });
 
-router.post("/webhooks/flutterwave", async (req, res) => {
+router.post(["/webhooks/flutterwave", "/webhooks/flutterwave/:storeId"], async (req, res) => {
   const signature = (req.get("verif-hash") || req.get("verif_hash")) as string | undefined;
   const rawBody = (req as any).rawBody ?? JSON.stringify(req.body);
+  const explicitStoreId = typeof req.params.storeId === "string" ? req.params.storeId.trim() : undefined;
   try {
-    const event = await paymentService.handleIncomingWebhook("flutterwave", rawBody, signature, req.headers);
-    return res.json({ received: true, eventId: event.eventId, status: event.status });
+    const event = await paymentService.handleIncomingWebhook("flutterwave", rawBody, signature, req.headers, explicitStoreId);
+    return res.json({ received: true, eventId: event.eventId, status: event.status, duplicate: Boolean(event.duplicate) });
   } catch (err: any) {
-    return res.status(400).json({ error: err.message || "Flutterwave webhook handling failed." });
+    return res.status(err?.statusCode || 400).json({ error: err.message || "Flutterwave webhook handling failed." });
   }
 });
+
+router.post(
+  ["/webhooks/loomapay", "/webhooks/loomapay/:storeId", "/webhook/loomapay", "/webhook/loomapay/:storeId"],
+  async (req, res) => {
+    const signature = (
+      req.get("x-looma-signature") ||
+      req.get("x-looma-signature-256") ||
+      req.get("x-webhook-signature")
+    ) as string | undefined;
+    const rawBody = (req as any).rawBody ?? JSON.stringify(req.body);
+    const explicitStoreId = typeof req.params.storeId === "string" ? req.params.storeId.trim() : undefined;
+    try {
+      const event = await paymentService.handleIncomingWebhook("loomapay", rawBody, signature, req.headers, explicitStoreId);
+      return res.json({ received: true, eventId: event.eventId, status: event.status, duplicate: Boolean(event.duplicate) });
+    } catch (err: any) {
+      return res.status(err?.statusCode || 400).json({ error: err.message || "Looma Pay webhook handling failed." });
+    }
+  }
+);
 
 export default router;

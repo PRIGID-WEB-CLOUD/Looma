@@ -9,7 +9,7 @@
     "build:landing": "vite build",
     "preview": "vite preview",
     "lint": "tsc --noEmit",
-    "deploy": "npm run build && npx wrangler deploy"
+    "deploy": "npm --prefix .. run deploy:landing"
   },
   "dependencies": {
     "lucide-react": "^0.546.0",

@@ -478,12 +478,27 @@ test('findAccountByHandle normalizes @ prefix and case when matching registered 
   assert.equal(findAccountByHandle(accounts, 'unknown_user'), null);
 });
 
-test('normalizeAssetUrl rewrites legacy /src/assets/images/ paths to /images/', () => {
+test('normalizeAssetUrl rewrites legacy /src/assets/images/ paths and resolves /api/storage/file/ on preview hosts', () => {
   assert.equal(
     normalizeAssetUrl('/src/assets/images/avatar_maya_1794518947315.jpg'),
     '/images/avatar_maya_1794518947315.jpg'
   );
   assert.equal(normalizeAssetUrl('https://cdn.example.com/photo.jpg'), 'https://cdn.example.com/photo.jpg');
+  assert.equal(
+    normalizeAssetUrl('/api/storage/file/uploads/u1/posts/photo.jpg', 'looma.prigidcollection.workers.dev'),
+    '/api/storage/file/uploads/u1/posts/photo.jpg'
+  );
+  assert.equal(
+    normalizeAssetUrl('/api/storage/file/uploads/u1/posts/photo.jpg', 'localhost'),
+    'https://looma.prigidcollection.workers.dev/api/storage/file/uploads/u1/posts/photo.jpg'
+  );
+  assert.equal(
+    normalizeAssetUrl(
+      '/api/storage/file/uploads/u1/posts/photo.jpg',
+      'ais-dev-example.europe-west2.run.app'
+    ),
+    'https://looma.prigidcollection.workers.dev/api/storage/file/uploads/u1/posts/photo.jpg'
+  );
 });
 
 test('extractFirstUrl and parseRichUrl detect YouTube, Vimeo, video, audio, image, and web links', () => {

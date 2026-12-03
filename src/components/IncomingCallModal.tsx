@@ -90,18 +90,25 @@ export function IncomingCallModal({
       aria-modal="true"
       aria-label={`Incoming ${invite.isAudioOnly ? 'audio' : 'video'} call from ${invite.callerName}`}
       data-testid="incoming-call-modal"
-      className="fixed bottom-4 right-4 left-4 sm:left-auto sm:w-96 z-50 rounded-3xl bg-slate-900 border border-white/15 text-white p-5 shadow-2xl backdrop-blur-xl space-y-4"
+      className="fixed bottom-4 right-4 left-4 sm:left-auto sm:w-96 z-50 rounded-2xl bg-[#0D121E]/95 border border-white/[0.12] text-white p-5 shadow-2xl backdrop-blur-2xl space-y-5 looma-stage-enter"
     >
-      <div className="flex items-center gap-3.5">
+      <div className="flex items-center gap-4">
         <div className="relative shrink-0">
-          <Avatar
-            src={invite.callerAvatar}
-            name={invite.callerName}
-            size="lg"
-            online={true}
-          />
+          <div
+            className={`p-1 rounded-full border ${
+              invite.isAudioOnly
+                ? 'border-emerald-400/45 bg-emerald-500/10'
+                : 'border-blue-400/45 bg-blue-500/10'
+            }`}
+          >
+            <Avatar
+              src={invite.callerAvatar}
+              name={invite.callerName}
+              size="lg"
+            />
+          </div>
           <span
-            className={`absolute -bottom-1 -right-1 w-6 h-6 rounded-full text-white flex items-center justify-center border-2 border-slate-900 ${
+            className={`absolute -bottom-0.5 -right-0.5 w-6 h-6 rounded-full text-white flex items-center justify-center border-2 border-[#0D121E] ${
               invite.isAudioOnly ? 'bg-emerald-600' : 'bg-blue-600'
             }`}
           >
@@ -113,20 +120,16 @@ export function IncomingCallModal({
           </span>
         </div>
 
-        <div className="min-w-0 flex-1">
-          <p
-            className={`text-[11px] font-semibold uppercase tracking-wider ${
-              invite.isAudioOnly ? 'text-emerald-400' : 'text-blue-400'
-            }`}
-          >
-            Incoming {invite.isAudioOnly ? 'Voice' : 'Video'} Call
+        <div className="min-w-0 flex-1 space-y-0.5">
+          <p className="text-xs font-medium text-slate-400">
+            {invite.isAudioOnly ? 'Incoming voice call' : 'Incoming video call'}
           </p>
-          <h2 className="font-display text-base font-bold text-white inline-flex items-center gap-1.5 max-w-full min-w-0">
+          <h2 className="font-display text-base font-semibold text-white inline-flex items-center gap-1.5 max-w-full min-w-0">
             <span className="truncate">{invite.callerName}</span>
             {callerVerified && <VerifiedBadge size={14} />}
           </h2>
           <p className="text-xs text-slate-400 truncate">
-            Room: {invite.title}
+            {invite.title}
           </p>
         </div>
       </div>
@@ -136,7 +139,7 @@ export function IncomingCallModal({
           type="button"
           disabled={busy !== null}
           onClick={handleDecline}
-          className="min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
+          className="min-h-[46px] px-4 rounded-xl bg-white/[0.08] hover:bg-rose-600 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
         >
           <PhoneOff className="w-4 h-4" aria-hidden="true" />
           <span>{busy === 'decline' ? 'Declining...' : 'Decline'}</span>
@@ -146,7 +149,7 @@ export function IncomingCallModal({
           type="button"
           disabled={busy !== null}
           onClick={handleAccept}
-          className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors"
+          className="min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60 transition-colors"
         >
           {invite.isAudioOnly ? (
             <PhoneIncoming className="w-4 h-4" aria-hidden="true" />

@@ -21,6 +21,26 @@ import type {
   PlatformMode,
 } from '../types/business';
 import {
+  clearAllLocalAutostartBusinessNotifications,
+  deleteLocalAutostartBusinessNotification,
+  deleteSelectedLocalAutostartBusinessNotifications,
+  getAutostartSeedBusinesses,
+  getAutostartSeedMemberships,
+  markAllLocalAutostartBusinessNotificationsRead,
+  markLocalAutostartBusinessNotificationRead,
+  subscribeLocalAutostartBusinessChats,
+  subscribeLocalAutostartBusinessNotifications,
+} from '../services/localAutostartBusiness';
+import { subscribeUnifiedBusinessChatsForUser } from '../services/businessChat';
+import {
+  buildUnifiedConversationList,
+  countUnreadUnifiedConversations,
+  type UnifiedConversationEntry,
+} from '../utils/unifiedMessaging';
+import {
+  clearAllBusinessNotifications as clearAllBusinessNotificationsService,
+  deleteBusinessNotification as deleteBusinessNotificationService,
+  deleteSelectedBusinessNotifications as deleteSelectedBusinessNotificationsService,
   markAllBusinessNotificationsRead as markAllBusinessNotificationsReadService,
   markBusinessNotificationRead as markBusinessNotificationReadService,
   subscribeBusinessNotifications,
@@ -28,6 +48,7 @@ import {
   subscribePendingInvitesForEmail,
   subscribeUserBusinessMemberships,
 } from '../services/businessProfiles';
+import { setActiveProfileHeaderContext } from '../services/activeProfileHeaders';
 
 import { buildScopedCacheKey } from '../utils/cacheIsolation';
 
@@ -48,7 +69,9 @@ export interface ActiveIdentityContextValue {
   canManageActiveBusiness: boolean;
   canAdminActiveBusiness: boolean;
   businessNotifications: BusinessNotification[];
+  activeBusinessConversations: UnifiedConversationEntry[];
   unreadBusinessNotifications: number;
+  unreadBusinessChats: number;
   businessSection: BusinessWorkspaceSection;
   setBusinessSection: (section: BusinessWorkspaceSection) => void;
   isTransitioning: boolean;
@@ -56,6 +79,9 @@ export interface ActiveIdentityContextValue {
   getScopedCacheKey: (namespace: string, key: string) => string;
   markBusinessNotificationRead: (notificationId: string) => Promise<void>;
   markAllBusinessNotificationsRead: () => Promise<void>;
+  deleteBusinessNotification: (notificationId: string) => Promise<void>;
+  deleteSelectedBusinessNotifications: (notificationIds: string[]) => Promise<void>;
+  clearAllBusinessNotifications: () => Promise<void>;
   switchToNormal: () => void;
   switchToPersonal: () => void;
   switchToBusiness: (businessProfileId: string, initialSection?: BusinessWorkspaceSection) => void;
@@ -79,6 +105,8 @@ export function ActiveIdentityProvider({
   const [businesses, setBusinesses] = useState<BusinessProfile[]>([]);
   const [pendingInvites, setPendingInvites] = useState<BusinessInvite[]>([]);
   const [businessNotifications, setBusinessNotifications] = useState<BusinessNotification[]>([]);
+  const [activeBusinessConversations, setActiveBusinessConversations] = useState<UnifiedConversationEntry[]>([]);
+  const [unreadBusinessChats, setUnreadBusinessChats] = useState<number>(0);
   const [isTransitioning, setIsTransitioning] = useState<boolean>(false);
   const [switchEpoch, setSwitchEpoch] = useState<number>(0);
   const [businessSection, setBusinessSection] = useState<BusinessWorkspaceSection>('dashboard');
@@ -104,6 +132,14 @@ export function ActiveIdentityProvider({
   }, []);
 
   useEffect(() => {
+    if (isLocalAutostart && !firebaseUser) {
+      setMemberships(getAutostartSeedMemberships(profile));
+      setBusinesses(
+        getAutostartSeedBusinesses(profile).filter((b) => b.ownerUid === profile.uid)
+      );
+      setPendingInvites([]);
+      return;
+    }
     if (!firebaseUser || isLocalAutostart || !firebaseUser.emailVerified) {
       setMemberships([]);
       setBusinesses([]);
@@ -120,7 +156,7 @@ export function ActiveIdentityProvider({
       unsubMemberships();
       unsubInvites();
     };
-  }, [firebaseUser, isLocalAutostart]);
+  }, [firebaseUser, isLocalAutostart, profile]);
 
   const membershipBpIds = useMemo(
     () => memberships.map((m) => m.businessProfileId),
@@ -128,12 +164,15 @@ export function ActiveIdentityProvider({
   );
 
   useEffect(() => {
+    if (isLocalAutostart && !firebaseUser) {
+      return;
+    }
     if (membershipBpIds.length === 0) {
       setBusinesses([]);
       return;
     }
     return subscribeBusinessProfilesByIds(membershipBpIds, setBusinesses);
-  }, [membershipBpIds]);
+  }, [membershipBpIds, isLocalAutostart, firebaseUser]);
 
   const activeBusinessMembership = useMemo(() => {
     if (!selectedBusinessId) return null;
@@ -177,12 +216,66 @@ export function ActiveIdentityProvider({
   }, [activeBusinessProfile, profile.uid]);
 
   useEffect(() => {
-    if (!activeBusinessProfile || !firebaseUser || isLocalAutostart) {
+    setActiveProfileHeaderContext({
+      platformMode,
+      personalUid: profile.uid,
+      activeBusinessProfileId: activeBusinessProfile?.id || null,
+    });
+  }, [platformMode, profile.uid, activeBusinessProfile?.id]);
+
+  useEffect(() => {
+    if (!activeBusinessProfile) {
+      setBusinessNotifications([]);
+      return;
+    }
+    if (isLocalAutostart && !firebaseUser) {
+      return subscribeLocalAutostartBusinessNotifications(
+        activeBusinessProfile.id,
+        setBusinessNotifications
+      );
+    }
+    if (!firebaseUser) {
       setBusinessNotifications([]);
       return;
     }
     return subscribeBusinessNotifications(activeBusinessProfile.id, setBusinessNotifications);
   }, [activeBusinessProfile, firebaseUser, isLocalAutostart]);
+
+  useEffect(() => {
+    if (!activeBusinessProfile) {
+      setActiveBusinessConversations([]);
+      setUnreadBusinessChats(0);
+      return;
+    }
+
+    const computeUnread = (threads: Parameters<typeof buildUnifiedConversationList>[0]['businessThreads']) => {
+      const scoped = buildUnifiedConversationList({
+        currentUid: profile.uid,
+        personalThreads: [],
+        businessThreads: threads,
+        memberships,
+        knownBusinesses: businesses,
+        knownUsers: [],
+        onlineUserIds: [],
+        activeIdentityFilter: {
+          mode: 'business',
+          businessProfileId: activeBusinessProfile.id,
+        },
+      });
+      setActiveBusinessConversations(scoped);
+      setUnreadBusinessChats(countUnreadUnifiedConversations(scoped));
+    };
+
+    if (isLocalAutostart && !firebaseUser) {
+      return subscribeLocalAutostartBusinessChats(profile, computeUnread);
+    }
+    if (!firebaseUser) {
+      setActiveBusinessConversations([]);
+      setUnreadBusinessChats(0);
+      return;
+    }
+    return subscribeUnifiedBusinessChatsForUser(firebaseUser.uid, computeUnread);
+  }, [activeBusinessProfile, businesses, firebaseUser, isLocalAutostart, memberships, profile]);
 
   const triggerTransition = useCallback(() => {
     setSwitchEpoch((prev) => prev + 1);
@@ -201,8 +294,15 @@ export function ActiveIdentityProvider({
   }, []);
 
   const switchToPersonal = useCallback(() => {
+    setActiveProfileHeaderContext({
+      platformMode: 'normal',
+      personalUid: profile.uid,
+      activeBusinessProfileId: null,
+    });
     triggerTransition();
     setBusinessNotifications([]);
+    setActiveBusinessConversations([]);
+    setUnreadBusinessChats(0);
     setBusinessSection('dashboard');
     setSelectedBusinessId(null);
     if (typeof window !== 'undefined') {
@@ -212,14 +312,21 @@ export function ActiveIdentityProvider({
         // Ignore storage error
       }
     }
-  }, [triggerTransition]);
+  }, [profile.uid, triggerTransition]);
 
   const switchToNormal = switchToPersonal;
 
   const switchToBusiness = useCallback(
     (businessProfileId: string, initialSection: BusinessWorkspaceSection = 'dashboard') => {
+      setActiveProfileHeaderContext({
+        platformMode: 'business',
+        personalUid: profile.uid,
+        activeBusinessProfileId: businessProfileId,
+      });
       triggerTransition();
       setBusinessNotifications([]);
+      setActiveBusinessConversations([]);
+      setUnreadBusinessChats(0);
       setBusinessSection(initialSection);
       setSelectedBusinessId(businessProfileId);
       if (typeof window !== 'undefined') {
@@ -230,7 +337,7 @@ export function ActiveIdentityProvider({
         }
       }
     },
-    [triggerTransition]
+    [profile.uid, triggerTransition]
   );
 
   const switchProfile = useCallback(
@@ -253,17 +360,64 @@ export function ActiveIdentityProvider({
   const markBusinessNotificationRead = useCallback(
     async (notificationId: string) => {
       if (!activeBusinessProfile) return;
+      if (isLocalAutostart && !firebaseUser) {
+        markLocalAutostartBusinessNotificationRead(activeBusinessProfile.id, notificationId);
+        return;
+      }
       await markBusinessNotificationReadService(activeBusinessProfile.id, notificationId);
     },
-    [activeBusinessProfile]
+    [activeBusinessProfile, firebaseUser, isLocalAutostart]
   );
 
   const markAllBusinessNotificationsRead = useCallback(async () => {
     if (!activeBusinessProfile) return;
     const unreadIds = businessNotifications.filter((n) => !n.read).map((n) => n.id);
     if (unreadIds.length === 0) return;
+    if (isLocalAutostart && !firebaseUser) {
+      markAllLocalAutostartBusinessNotificationsRead(activeBusinessProfile.id);
+      return;
+    }
     await markAllBusinessNotificationsReadService(activeBusinessProfile.id, unreadIds);
-  }, [activeBusinessProfile, businessNotifications]);
+  }, [activeBusinessProfile, businessNotifications, firebaseUser, isLocalAutostart]);
+
+  const deleteBusinessNotification = useCallback(
+    async (notificationId: string) => {
+      if (!activeBusinessProfile || !notificationId) return;
+      if (isLocalAutostart && !firebaseUser) {
+        deleteLocalAutostartBusinessNotification(activeBusinessProfile.id, notificationId);
+        return;
+      }
+      await deleteBusinessNotificationService(activeBusinessProfile.id, notificationId);
+    },
+    [activeBusinessProfile, firebaseUser, isLocalAutostart]
+  );
+
+  const deleteSelectedBusinessNotifications = useCallback(
+    async (notificationIds: string[]) => {
+      if (!activeBusinessProfile || notificationIds.length === 0) return;
+      if (isLocalAutostart && !firebaseUser) {
+        deleteSelectedLocalAutostartBusinessNotifications(
+          activeBusinessProfile.id,
+          notificationIds
+        );
+        return;
+      }
+      await deleteSelectedBusinessNotificationsService(
+        activeBusinessProfile.id,
+        notificationIds
+      );
+    },
+    [activeBusinessProfile, firebaseUser, isLocalAutostart]
+  );
+
+  const clearAllBusinessNotifications = useCallback(async () => {
+    if (!activeBusinessProfile) return;
+    if (isLocalAutostart && !firebaseUser) {
+      clearAllLocalAutostartBusinessNotifications(activeBusinessProfile.id);
+      return;
+    }
+    await clearAllBusinessNotificationsService(activeBusinessProfile.id);
+  }, [activeBusinessProfile, firebaseUser, isLocalAutostart]);
 
   const activeIdentity: ActiveIdentity = useMemo(() => {
     if (activeBusinessProfile && activeBusinessMembership) {
@@ -312,7 +466,9 @@ export function ActiveIdentityProvider({
       canManageActiveBusiness,
       canAdminActiveBusiness,
       businessNotifications,
+      activeBusinessConversations,
       unreadBusinessNotifications,
+      unreadBusinessChats,
       businessSection,
       setBusinessSection,
       isTransitioning,
@@ -320,12 +476,16 @@ export function ActiveIdentityProvider({
       getScopedCacheKey,
       markBusinessNotificationRead,
       markAllBusinessNotificationsRead,
+      deleteBusinessNotification,
+      deleteSelectedBusinessNotifications,
+      clearAllBusinessNotifications,
       switchToNormal,
       switchToPersonal,
       switchToBusiness,
       switchProfile,
     }),
     [
+      activeBusinessConversations,
       activeBusinessMembership,
       activeBusinessProfile,
       activeIdentity,
@@ -336,6 +496,9 @@ export function ActiveIdentityProvider({
       businesses,
       canAdminActiveBusiness,
       canManageActiveBusiness,
+      clearAllBusinessNotifications,
+      deleteBusinessNotification,
+      deleteSelectedBusinessNotifications,
       getScopedCacheKey,
       isTransitioning,
       markAllBusinessNotificationsRead,
@@ -348,6 +511,7 @@ export function ActiveIdentityProvider({
       switchToBusiness,
       switchToNormal,
       switchToPersonal,
+      unreadBusinessChats,
       unreadBusinessNotifications,
     ]
   );

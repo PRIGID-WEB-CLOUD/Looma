@@ -73,8 +73,11 @@ export async function saveUploadedObject(params: {
     throw new Error("R2_BUCKET binding is required for media uploads in Cloudflare Workers.");
   }
 
-  const baseDir = getUploadsDir();
-  const fullPath = path.join(baseDir, cleanRel);
+  const baseDir = path.resolve(getUploadsDir());
+  const fullPath = path.resolve(baseDir, cleanRel);
+  if (fullPath !== baseDir && !fullPath.startsWith(baseDir + path.sep)) {
+    throw new Error("Invalid upload path.");
+  }
   fs.mkdirSync(path.dirname(fullPath), { recursive: true });
   await fs.promises.writeFile(fullPath, params.data);
   return {
@@ -117,9 +120,10 @@ export async function readUploadedObject(
     return null;
   }
 
-  const baseDir = getUploadsDir();
+  const baseDir = path.resolve(getUploadsDir());
   for (const candidate of candidates) {
-    const filePath = path.join(baseDir, candidate);
+    const filePath = path.resolve(baseDir, candidate);
+    if (!filePath.startsWith(baseDir + path.sep)) continue;
     if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
       const body = await fs.promises.readFile(filePath);
       return {
@@ -146,7 +150,8 @@ function inferContentType(filename: string): string {
     case ".avif":
       return "image/avif";
     case ".svg":
-      return "image/svg+xml";
+      // Never serve uploaded SVG inline (prevents Stored XSS on legacy uploads)
+      return "application/octet-stream";
     case ".mp4":
       return "video/mp4";
     case ".mov":

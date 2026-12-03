@@ -1,4 +1,8 @@
 import { getExchangeRate } from "../exchangeRate";
+import {
+  deriveDeterministicWebhookEventId,
+  verifyFlutterwaveWebhookHash,
+} from "./paymentSecurity";
 import type {
   IPaymentProvider,
   PaymentProviderType,
@@ -14,6 +18,7 @@ import type {
   RefundParams,
   RefundResult,
   WebhookEventResult,
+  WebhookVerificationOptions,
 } from "./types";
 
 export class FlutterwavePaymentProvider implements IPaymentProvider {
@@ -41,22 +46,38 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
     return process.env.FLUTTERWAVE_CLIENT_ID;
   }
 
-  private getPlatformSecretKey(): string | undefined {
-    return process.env.FLUTTERWAVE_SECRET_KEY || process.env.FLW_SECRET_KEY;
-  }
-
-  private getWebhookSecret(): string | undefined {
-    return process.env.FLUTTERWAVE_WEBHOOK_SECRET || process.env.FLUTTERWAVE_SECRET_HASH || process.env.FLW_SECRET_HASH;
+  /**
+   * Used exclusively for Flutterwave OAuth client flows if configured.
+   * NEVER used as a fallback for store checkout, verification, refund, or webhooks.
+   */
+  private getOAuthClientSecret(): string | undefined {
+    return process.env.FLUTTERWAVE_CLIENT_SECRET;
   }
 
   isPlatformConfigured(): boolean {
-    return Boolean(this.getClientId() || this.getPlatformSecretKey());
+    const clientId = this.getClientId();
+    return Boolean(
+      clientId &&
+      !clientId.startsWith("pk_") &&
+      !clientId.startsWith("FLWPUBK") &&
+      this.getOAuthClientSecret()
+    );
+  }
+
+  private requireVendorAccessToken(connection: DecryptedConnection): string {
+    if (!connection.accessToken) {
+      throw Object.assign(
+        new Error("Flutterwave credentials are not connected for this store. Please add your Flutterwave Secret Key in Store Payment Settings."),
+        { statusCode: 503 }
+      );
+    }
+    return connection.accessToken;
   }
 
   async getAuthorizationUrl(storeId: string, state: string, redirectUri: string): Promise<string> {
     const clientId = this.getClientId();
     if (!clientId || clientId.startsWith("pk_") || clientId.startsWith("FLWPUBK")) {
-      throw new Error("Flutterwave OAuth requires a valid Client App ID (FLUTTERWAVE_CLIENT_ID). Please configure your platform environment variables.");
+      throw new Error("Flutterwave OAuth requires a valid Client App ID (FLUTTERWAVE_CLIENT_ID).");
     }
     const params = new URLSearchParams({
       response_type: "code",
@@ -68,10 +89,10 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
   }
 
   async handleOAuthCallback(storeId: string, code: string, state: string, redirectUri: string): Promise<OAuthCallbackResult> {
-    const clientSecret = this.getPlatformSecretKey();
+    const clientSecret = this.getOAuthClientSecret();
     const clientId = this.getClientId();
     if (!clientSecret || !clientId) {
-      throw new Error("Flutterwave platform credentials (FLUTTERWAVE_CLIENT_ID, FLUTTERWAVE_SECRET_KEY) are not configured.");
+      throw new Error("Flutterwave OAuth platform credentials (FLUTTERWAVE_CLIENT_ID, FLUTTERWAVE_CLIENT_SECRET) are not configured.");
     }
 
     const response = await fetch("https://api.flutterwave.com/v3/oauth/token", {
@@ -112,7 +133,7 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
 
   async refreshCredentials(storeId: string, connection: DecryptedConnection): Promise<OAuthTokens | null> {
     if (!connection.refreshToken) return null;
-    const clientSecret = this.getPlatformSecretKey();
+    const clientSecret = this.getOAuthClientSecret();
     const clientId = this.getClientId();
     if (!clientSecret || !clientId) return null;
 
@@ -140,8 +161,7 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
   }
 
   async getAccountDetails(storeId: string, connection: DecryptedConnection): Promise<ProviderAccountInfo> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) throw new Error("Flutterwave credentials not available.");
+    this.requireVendorAccessToken(connection);
 
     return {
       accountId: connection.accountId || "flw_account",
@@ -154,10 +174,7 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
   }
 
   async initializePayment(storeId: string, connection: DecryptedConnection, params: InitializePaymentParams): Promise<InitializePaymentResult> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) {
-      throw new Error("Flutterwave credentials not configured for this store.");
-    }
+    const authKey = this.requireVendorAccessToken(connection);
 
     const baseCurrency = (params.baseCurrency || "USD").toUpperCase();
     const targetCurrency = (params.currency || baseCurrency).toUpperCase();
@@ -166,7 +183,6 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
       ? Math.round(params.amount)
       : Math.max(100, Math.round(params.amount * rate));
 
-    // Flutterwave accepts standard amount (e.g. 10.50 instead of 1050 cents)
     const decimalAmount = (convertedMinor / 100).toFixed(2);
 
     const payload: Record<string, unknown> = {
@@ -179,7 +195,7 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
         name: params.customerName || "Customer",
       },
       customizations: {
-        title: `${(params.metadata?.storeName as string) || "Boutique"} Checkout`,
+        title: `${(params.metadata?.storeName as string) || "Store"} Checkout`,
         description: `Order ${params.reference}`,
       },
       meta: {
@@ -210,15 +226,16 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
       reference: params.reference,
       provider: "flutterwave",
       providerTransactionId: params.reference,
+      chargedAmount: convertedMinor,
+      chargedCurrency: targetCurrency,
+      providerAccountId: connection.accountId || null,
       raw: body.data,
     };
   }
 
   async verifyPayment(storeId: string, connection: DecryptedConnection, params: VerifyPaymentParams): Promise<VerifyPaymentResult> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) throw new Error("Flutterwave credentials not available.");
+    const authKey = this.requireVendorAccessToken(connection);
 
-    // Verification by tx_ref
     const response = await fetch(`https://api.flutterwave.com/v3/transactions/verify_by_reference?tx_ref=${encodeURIComponent(params.reference)}`, {
       headers: { Authorization: `Bearer ${authKey}` },
       signal: AbortSignal.timeout(15_000),
@@ -236,9 +253,11 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
       success: isPaid,
       reference: data.tx_ref || params.reference,
       providerTransactionId: String(data.id || data.tx_ref),
-      amount: Math.round(Number(data.amount || 0) * 100), // convert back to minor units
+      amount: Math.round(Number(data.amount || 0) * 100),
       currency: (data.currency || "USD").toUpperCase(),
       status: isPaid ? "paid" : data.status || "failed",
+      storeId: data.meta?.storeId || null,
+      providerAccountId: connection.accountId || null,
       customerEmail: data.customer?.email,
       paymentMethod: data.payment_type || "card",
       raw: data,
@@ -246,8 +265,7 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
   }
 
   async processRefund(storeId: string, connection: DecryptedConnection, params: RefundParams): Promise<RefundResult> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) throw new Error("Flutterwave credentials not available.");
+    const authKey = this.requireVendorAccessToken(connection);
 
     const transactionId = params.providerTransactionId;
     if (!transactionId) {
@@ -256,7 +274,7 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
 
     const decimalAmount = (params.amount / 100).toFixed(2);
 
-    const response = await fetch(`https://api.flutterwave.com/v3/transactions/${transactionId}/refund`, {
+    const response = await fetch(`https://api.flutterwave.com/v3/transactions/${encodeURIComponent(transactionId)}/refund`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${authKey}`,
@@ -288,19 +306,19 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
     rawBody: string,
     signature: string | undefined,
     headers: Record<string, string | string[] | undefined>,
-    secretOverride?: string
+    secretOrOptions?: string | WebhookVerificationOptions
   ): Promise<WebhookEventResult> {
-    const secretHash = secretOverride || this.getWebhookSecret();
-    const receivedHash = (headers["verif-hash"] || headers["verif_hash"] || signature) as string | undefined;
+    const secretHash =
+      typeof secretOrOptions === "string"
+        ? secretOrOptions
+        : secretOrOptions?.secretOverride;
 
-    if (!receivedHash) {
-      throw new Error("Missing Flutterwave verif-hash header.");
-    }
-    if (!secretHash) {
-      throw new Error("Flutterwave webhook secret hash is not configured.");
-    }
-    if (receivedHash !== secretHash) {
-      throw new Error("Invalid Flutterwave webhook signature hash.");
+    const rawHeader = headers["verif-hash"] || headers["verif_hash"] || signature;
+    const receivedHash = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
+
+    const verification = verifyFlutterwaveWebhookHash(receivedHash, secretHash);
+    if (!verification.valid) {
+      throw Object.assign(new Error(verification.error || "Invalid Flutterwave webhook signature hash."), { statusCode: 401 });
     }
 
     const event = JSON.parse(rawBody) as {
@@ -312,21 +330,25 @@ export class FlutterwavePaymentProvider implements IPaymentProvider {
     const d = event.data ?? {};
     const reference = d.tx_ref;
     const eventType = event.event || event["event.type"] || "charge.completed";
-    let status: "paid" | "failed" | "refunded" | "processing" = "processing";
+    let status: "paid" | "failed" | "refunded" | "processing" | "disputed" = "processing";
 
-    if (d.status === "successful") {
+    if (eventType.toLowerCase().includes("dispute") || eventType.toLowerCase().includes("chargeback")) {
+      status = "disputed";
+    } else if (d.status === "successful") {
       status = "paid";
     } else if (d.status === "failed") {
       status = "failed";
+    } else if (eventType.includes("refund")) {
+      status = "refunded";
     }
 
     return {
       handled: true,
       provider: "flutterwave",
-      eventId: String(d.id || `flw_evt_${Date.now()}`),
+      eventId: deriveDeterministicWebhookEventId("flutterwave", eventType, d.id, rawBody),
       eventType,
       reference,
-      providerTransactionId: String(d.id || reference),
+      providerTransactionId: String(d.id || reference || ""),
       status,
       amount: Math.round(Number(d.amount || 0) * 100),
       currency: (d.currency || "USD").toUpperCase(),

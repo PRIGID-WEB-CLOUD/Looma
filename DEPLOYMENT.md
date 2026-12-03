@@ -68,9 +68,6 @@ Never place server secrets into `VITE_*` variables, `wrangler.jsonc` plaintext `
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | S3 API keys only needed for local Node dev or `/api/storage/presign` (production Worker uses `R2_BUCKET` binding) | Optional in Workers |
 | `COMMERCE_INTERNAL_SSO_SECRET` | Shared HMAC/bearer secret for `/api/internal/*` between `looma` Worker and `looma-commerce-api` Worker (`wrangler secret put COMMERCE_INTERNAL_SSO_SECRET` only — never put in `wrangler.jsonc`) | Yes (for Store Provisioning & Seller SSO) |
 | `COMMERCE_API_URL` | Commerce API Worker URL (`https://looma-commerce-api.prigidcollection.workers.dev`) — routed internally via `COMMERCE_SERVICE` Service Binding in `wrangler.jsonc` | Yes (for Commerce Proxy & SSO) |
-| `COMMERCE_ADMIN_DASHBOARD_URL` | Seller Portal base URL (`https://looma.prigidcollection.workers.dev/seller` deployed inside Looma main) | Yes (for Seller SSO redirect) |
-| `COMMERCE_PUBLISHABLE_KEY` | Optional default storefront publishable key header (`X-Publishable-Key`) | Optional |
-| `COMMERCE_DEFAULT_STORE_ID` | Optional fallback single-store ID (`X-Store-Id`) for unauthenticated storefront proxy calls | Optional |
 
 > **Security Note on Secrets**: Never commit `COMMERCE_INTERNAL_SSO_SECRET` to source control or `wrangler.jsonc`. If rotated, update it in both Workers: `npx wrangler secret put COMMERCE_INTERNAL_SSO_SECRET` (for `looma`) and `npx wrangler secret put COMMERCE_INTERNAL_SSO_SECRET --config wrangler.commerce-api.jsonc` (for `looma-commerce-api`).
 

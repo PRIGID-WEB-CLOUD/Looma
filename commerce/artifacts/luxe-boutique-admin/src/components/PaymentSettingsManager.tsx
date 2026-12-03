@@ -24,8 +24,9 @@ import { SiStripe } from "react-icons/si";
 
 interface ProviderItem {
   id: string;
-  provider: "stripe" | "paystack" | "flutterwave";
+  provider: "loomapay" | "stripe" | "paystack" | "flutterwave";
   name: string;
+  iconUrl?: string | null;
   logoUrl?: string | null;
   status: "NOT_CONNECTED" | "CONNECTING" | "CONNECTED" | "FAILED" | "EXPIRED" | "REAUTHORIZATION_REQUIRED" | "DISCONNECTED";
   isConnected: boolean;
@@ -51,11 +52,31 @@ interface ProviderItem {
 
 interface AuditLog {
   id: string;
+  userId?: string | null;
   action: string;
   provider: string;
   details: Record<string, any>;
   ipAddress: string | null;
   createdAt: string;
+}
+
+interface StoreCodPolicy {
+  enabled: boolean;
+  walletEnabled: boolean;
+  maxOrderCents: number;
+  maxPendingPerBuyer: number;
+  allowedCountries: string[];
+  expiryHours: number;
+  requireConfirmation: boolean;
+}
+
+interface OutboxStatus {
+  pending: number;
+  processing?: number;
+  deadLetter?: number;
+  deadLettered?: number;
+  completedLast24h?: number;
+  recentErrors?: Array<{ id: string; aggregateType?: string; eventType: string; lastError: string | null; retryCount?: number; attempts?: number; updatedAt?: string }>;
 }
 
 interface Transaction {
@@ -71,94 +92,29 @@ interface Transaction {
   verifiedAt: string | null;
 }
 
-const FALLBACK_PAYMENT_PROVIDERS: ProviderItem[] = [
-  {
-    id: "prov_stripe",
-    provider: "stripe",
-    name: "Stripe",
-    logoUrl: "https://upload.wikimedia.org/wikipedia/commons/b/ba/Stripe_Logo%2C_revised_2016.svg",
-    status: "NOT_CONNECTED",
-    isConnected: false,
-    isPlatformConfigured: true,
-    isActive: true,
-    capabilities: {
-      supportsOAuth: true,
-      supportsDirectKey: true,
-      supportsRefunds: true,
-      supportsWebhooks: true,
-      supportedCurrencies: ["USD", "EUR", "GBP", "CAD"],
-    },
-    accountId: null,
-    accountName: null,
-    accountEmail: null,
-    accountCurrency: "USD",
-    livemode: false,
-    hasPublishableKey: false,
-    tokenExpiresAt: null,
-    connectedAt: null,
-    lastSyncedAt: null,
-  },
-  {
-    id: "prov_paystack",
-    provider: "paystack",
-    name: "Paystack",
-    logoUrl: "https://upload.wikimedia.org/wikipedia/commons/0/0b/Paystack_Logo.png",
-    status: "NOT_CONNECTED",
-    isConnected: false,
-    isPlatformConfigured: true,
-    isActive: false,
-    capabilities: {
-      supportsOAuth: true,
-      supportsDirectKey: true,
-      supportsRefunds: true,
-      supportsWebhooks: true,
-      supportedCurrencies: ["NGN", "GHS", "ZAR", "KES", "USD"],
-    },
-    accountId: null,
-    accountName: null,
-    accountEmail: null,
-    accountCurrency: "NGN",
-    livemode: false,
-    hasPublishableKey: false,
-    tokenExpiresAt: null,
-    connectedAt: null,
-    lastSyncedAt: null,
-  },
-  {
-    id: "prov_flutterwave",
-    provider: "flutterwave",
-    name: "Flutterwave",
-    logoUrl: "https://upload.wikimedia.org/wikipedia/commons/e/e1/Flutterwave_Logo.png",
-    status: "NOT_CONNECTED",
-    isConnected: false,
-    isPlatformConfigured: true,
-    isActive: false,
-    capabilities: {
-      supportsOAuth: true,
-      supportsDirectKey: true,
-      supportsRefunds: true,
-      supportsWebhooks: true,
-      supportedCurrencies: ["USD", "NGN", "GHS", "KES", "ZAR"],
-    },
-    accountId: null,
-    accountName: null,
-    accountEmail: null,
-    accountCurrency: "USD",
-    livemode: false,
-    hasPublishableKey: false,
-    tokenExpiresAt: null,
-    connectedAt: null,
-    lastSyncedAt: null,
-  },
-];
+
 
 export default function PaymentSettingsManager() {
   const queryClient = useQueryClient();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [connectingProvider, setConnectingProvider] = useState<string | null>(null);
   const [refundTx, setRefundTx] = useState<Transaction | null>(null);
+  const [refundMode, setRefundMode] = useState<"full" | "partial">("full");
+  const [partialRefundInput, setPartialRefundInput] = useState("");
   const [refundReason, setRefundReason] = useState("");
   const [bannerNotice, setBannerNotice] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [codEnabled, setCodEnabled] = useState(true);
+  const [walletEnabled, setWalletEnabled] = useState(true);
+  const [codMaxAmount, setCodMaxAmount] = useState("500");
+  const [codMaxPending, setCodMaxPending] = useState("2");
+  const [codExpiryHours, setCodExpiryHours] = useState("48");
+  const [codAllowedCountries, setCodAllowedCountries] = useState("");
+  const [manualModalProvider, setManualModalProvider] = useState<ProviderItem | null>(null);
+  const [manualSecretKey, setManualSecretKey] = useState("");
+  const [manualPublishableKey, setManualPublishableKey] = useState("");
+  const [manualWebhookSecret, setManualWebhookSecret] = useState("");
+  const [manualAccountId, setManualAccountId] = useState("");
+  const [manualAccountName, setManualAccountName] = useState("");
 
   // Check URL params for OAuth status returns
   useEffect(() => {
@@ -202,7 +158,12 @@ export default function PaymentSettingsManager() {
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       const origin = event.origin;
-      if (!origin.endsWith(".run.app") && !origin.includes("localhost")) {
+      if (
+        origin !== window.location.origin &&
+        !origin.endsWith(".run.app") &&
+        !origin.endsWith(".workers.dev") &&
+        !origin.includes("localhost")
+      ) {
         return;
       }
 
@@ -246,6 +207,34 @@ export default function PaymentSettingsManager() {
     },
   });
 
+  const { data: codPolicyData, refetch: refetchCodPolicy } = useQuery<StoreCodPolicy | null>({
+    queryKey: ["payment-cod-policy"],
+    queryFn: async () => {
+      const res = await fetch("/api/payments/cod-policy");
+      if (!res.ok) return null;
+      return res.json();
+    },
+  });
+
+  useEffect(() => {
+    if (!codPolicyData) return;
+    setCodEnabled(Boolean(codPolicyData.enabled));
+    setWalletEnabled(Boolean(codPolicyData.walletEnabled));
+    setCodMaxAmount(String((Number(codPolicyData.maxOrderCents || 0) / 100).toFixed(2).replace(/\.00$/, "")));
+    setCodMaxPending(String(codPolicyData.maxPendingPerBuyer || 2));
+    setCodExpiryHours(String(codPolicyData.expiryHours || 48));
+    setCodAllowedCountries((codPolicyData.allowedCountries || []).join(", "));
+  }, [codPolicyData]);
+
+  const { data: outboxStatus, refetch: refetchOutbox } = useQuery<OutboxStatus | null>({
+    queryKey: ["payment-outbox-status"],
+    queryFn: async () => {
+      const res = await fetch("/api/payments/outbox/status");
+      if (!res.ok) return null;
+      return res.json();
+    },
+  });
+
   // ── Mutations ──
   const setActiveMutation = useMutation({
     mutationFn: async ({ provider, connectionId }: { provider: string; connectionId?: string }) => {
@@ -263,6 +252,54 @@ export default function PaymentSettingsManager() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["payment-providers"] });
       setBannerNotice({ type: "success", text: "Payment provider checkout configuration updated successfully." });
+    },
+    onError: (err: any) => {
+      setBannerNotice({ type: "error", text: err.message });
+    },
+  });
+
+  const manualConnectMutation = useMutation({
+    mutationFn: async (params: {
+      provider: string;
+      accessToken: string;
+      publishableKey?: string;
+      webhookSecret?: string;
+      accountId?: string;
+      accountName?: string;
+    }) => {
+      const trimmedSecret = params.accessToken.trim();
+      const livemode = !trimmedSecret.includes("_test_");
+      const res = await fetch(`/api/payments/providers/${params.provider}/manual-connect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          accessToken: trimmedSecret,
+          publishableKey: params.publishableKey?.trim() || undefined,
+          webhookSecret: params.webhookSecret?.trim() || undefined,
+          accountId: params.accountId?.trim() || undefined,
+          accountName: params.accountName?.trim() || undefined,
+          livemode,
+        }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(payload.error || "Failed to connect payment provider API keys.");
+      }
+      return payload;
+    },
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({ queryKey: ["payment-providers"] });
+      queryClient.invalidateQueries({ queryKey: ["payment-audit-logs"] });
+      setManualModalProvider(null);
+      setManualSecretKey("");
+      setManualPublishableKey("");
+      setManualWebhookSecret("");
+      setManualAccountId("");
+      setManualAccountName("");
+      setBannerNotice({
+        type: "success",
+        text: `Connected and activated ${variables.provider.toUpperCase()} with encrypted API credentials!`,
+      });
     },
     onError: (err: any) => {
       setBannerNotice({ type: "error", text: err.message });
@@ -292,12 +329,84 @@ export default function PaymentSettingsManager() {
     },
   });
 
+  const saveCodPolicyMutation = useMutation({
+    mutationFn: async () => {
+      const parsedAmount = Number(codMaxAmount);
+      const maxOrderCents = Number.isFinite(parsedAmount) && parsedAmount >= 0 ? Math.round(parsedAmount * 100) : 50000;
+      const parsedPending = Math.max(1, Math.min(20, Math.round(Number(codMaxPending) || 2)));
+      const parsedExpiry = Math.max(1, Math.min(336, Math.round(Number(codExpiryHours) || 48)));
+      const allowedCountries = codAllowedCountries
+        .split(",")
+        .map((c) => c.trim().toUpperCase())
+        .filter((c) => /^[A-Z]{2}$/.test(c));
+
+      const res = await fetch("/api/payments/cod-policy", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: codEnabled,
+          walletEnabled,
+          maxOrderCents,
+          maxPendingPerBuyer: parsedPending,
+          allowedCountries,
+          expiryHours: parsedExpiry,
+        }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || "Failed to update COD policy.");
+      return payload;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["payment-cod-policy"] });
+      queryClient.invalidateQueries({ queryKey: ["payment-audit-logs"] });
+      setBannerNotice({ type: "success", text: "Offline payment & COD abuse protection settings saved." });
+    },
+    onError: (err: any) => {
+      setBannerNotice({ type: "error", text: err.message });
+    },
+  });
+
+  const retryOutboxMutation = useMutation({
+    mutationFn: async () => {
+      const res = await fetch("/api/payments/outbox/retry", { method: "POST" });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(payload.error || "Failed to retry pending sync events.");
+      return payload;
+    },
+    onSuccess: (data: any) => {
+      queryClient.invalidateQueries({ queryKey: ["payment-outbox-status"] });
+      queryClient.invalidateQueries({ queryKey: ["payment-audit-logs"] });
+      const requeued = data?.requeued ?? 0;
+      const processed = data?.processed ?? 0;
+      const deferred = data?.deferred ?? 0;
+      let text = `Retried ${requeued} storefront sync event(s). Processed: ${processed}.`;
+      if (deferred > 0) {
+        text = `Retried ${requeued} storefront sync event(s). ${deferred} event(s) deferred safely in PostgreSQL (store catalog and checkout remain fully functional).`;
+      }
+      setBannerNotice({
+        type: deferred > 0 ? "info" : "success",
+        text,
+      });
+    },
+    onError: (err: any) => {
+      setBannerNotice({ type: "error", text: err.message });
+    },
+  });
+
   const refundMutation = useMutation({
-    mutationFn: async ({ reference, reason }: { reference: string; reason: string }) => {
+    mutationFn: async ({
+      reference,
+      reason,
+      amount,
+    }: {
+      reference: string;
+      reason: string;
+      amount?: number;
+    }) => {
       const res = await fetch("/api/payments/refund", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ reference, reason }),
+        body: JSON.stringify({ reference, reason, ...(amount ? { amount } : {}) }),
       });
       if (!res.ok) {
         const err = await res.json();
@@ -309,6 +418,8 @@ export default function PaymentSettingsManager() {
       queryClient.invalidateQueries({ queryKey: ["payment-transactions"] });
       queryClient.invalidateQueries({ queryKey: ["payment-audit-logs"] });
       setRefundTx(null);
+      setRefundMode("full");
+      setPartialRefundInput("");
       setRefundReason("");
       setBannerNotice({ type: "success", text: "Refund processed successfully with the payment gateway." });
     },
@@ -366,8 +477,23 @@ export default function PaymentSettingsManager() {
     setTimeout(() => setCopiedKey(null), 2000);
   };
 
-  const getProviderIcon = (provider: string, logoUrl?: string | null) => {
+  const getProviderIcon = (provider: string, logoUrl?: string | null, iconUrl?: string | null) => {
+    const resolvedSrc = (logoUrl || iconUrl || "").trim();
     switch (provider.toLowerCase()) {
+      case "loomapay":
+        return (
+          <div className="w-10 h-10 rounded-xl bg-slate-950 border border-indigo-500/30 flex items-center justify-center text-white shadow-sm overflow-hidden p-1.5">
+            {resolvedSrc ? (
+              <img
+                src={resolvedSrc}
+                alt="Looma Pay"
+                className="w-full h-full object-contain"
+              />
+            ) : (
+              <span className="font-serif font-bold text-sm tracking-tight text-indigo-400">LP</span>
+            )}
+          </div>
+        );
       case "stripe":
         return (
           <div className="w-10 h-10 rounded-xl bg-[#635BFF] flex items-center justify-center text-white shadow-sm overflow-hidden">
@@ -418,9 +544,13 @@ export default function PaymentSettingsManager() {
     return `${origin}/api/payments/webhooks/${provider}`;
   };
 
-  const rawProviders = providersData?.providers || [];
-  const providers = rawProviders.length > 0 ? rawProviders : FALLBACK_PAYMENT_PROVIDERS;
-  const activeProvider = providersData?.activeProvider || "stripe";
+  const providers: ProviderItem[] = providersData?.providers || [];
+  const activeConnectedProvider = providers.find((p) => p.isConnected && p.isActive);
+  const activeProviderLabel = activeConnectedProvider
+    ? activeConnectedProvider.name
+    : providersData?.activeProvider
+    ? String(providersData.activeProvider).toUpperCase()
+    : "None Activated";
 
   if (providersLoading && !providersData) {
     return (
@@ -439,12 +569,16 @@ export default function PaymentSettingsManager() {
           className={`p-4 rounded-xl flex items-center justify-between border ${
             bannerNotice.type === "success"
               ? "bg-emerald-50/80 border-emerald-200 text-emerald-900"
+              : bannerNotice.type === "info"
+              ? "bg-blue-50/80 border-blue-200 text-blue-900"
               : "bg-red-50/80 border-red-200 text-red-900"
           }`}
         >
           <div className="flex items-center gap-3">
             {bannerNotice.type === "success" ? (
               <MdCheckCircle className="text-emerald-600 text-xl shrink-0" />
+            ) : bannerNotice.type === "info" ? (
+              <MdCheckCircle className="text-blue-600 text-xl shrink-0" />
             ) : (
               <MdWarning className="text-red-600 text-xl shrink-0" />
             )}
@@ -477,6 +611,8 @@ export default function PaymentSettingsManager() {
                 refetchProviders();
                 refetchLogs();
                 refetchTransactions();
+                refetchCodPolicy();
+                refetchOutbox();
               }}
               className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-xs font-[Manrope] font-bold text-slate-700 hover:bg-slate-50 flex items-center gap-2 shadow-sm"
             >
@@ -493,7 +629,7 @@ export default function PaymentSettingsManager() {
             </div>
             <div>
               <p className="text-[10px] uppercase font-bold tracking-wider text-slate-400 font-[Manrope]">Active Gateway</p>
-              <p className="font-serif text-lg font-bold text-slate-900 capitalize">{activeProvider}</p>
+              <p className={`font-serif text-lg font-bold capitalize ${activeConnectedProvider ? "text-emerald-700" : "text-slate-500"}`}>{activeProviderLabel}</p>
             </div>
           </div>
           <div className="bg-white border border-slate-200 rounded-xl p-4 flex items-center gap-4">
@@ -541,7 +677,7 @@ export default function PaymentSettingsManager() {
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {providers.map((p) => {
-            const isCurrentActive = p.isActive;
+            const isCurrentActive = Boolean(p.isConnected && p.isActive);
             const isConnecting = connectingProvider === p.provider;
 
             return (
@@ -560,11 +696,12 @@ export default function PaymentSettingsManager() {
                   <div className="flex items-start justify-between gap-3 mb-4">
                     <div className="flex items-center gap-3">
                       <div className="w-12 h-12 rounded-xl bg-slate-50 border border-slate-100 flex items-center justify-center shrink-0 p-1">
-                        {getProviderIcon(p.provider, p.logoUrl)}
+                        {getProviderIcon(p.provider, p.logoUrl, p.iconUrl)}
                       </div>
                       <div>
                         <h4 className="font-serif text-lg font-bold text-slate-900">{p.name}</h4>
                         <p className="text-[11px] font-[Manrope] text-slate-500">
+                          {p.provider === "loomapay" && "Looma Pay Hosted Checkout, 3DS Cards & Instant Settlement"}
                           {p.provider === "stripe" && "Global Cards, Apple Pay, Google Pay"}
                           {p.provider === "paystack" && "African Cards, Bank Transfer, USSD"}
                           {p.provider === "flutterwave" && "Cards, Mobile Money, M-Pesa"}
@@ -632,70 +769,90 @@ export default function PaymentSettingsManager() {
                   {p.isConnected ? (
                     <div className="space-y-2">
                       {isCurrentActive ? (
-                        <button
-                          onClick={() => setActiveMutation.mutate({ provider: p.provider, connectionId: p.id })}
-                          disabled={setActiveMutation.isPending}
-                          className="w-full py-2.5 bg-emerald-600 text-white rounded-lg text-xs font-[Manrope] font-bold tracking-wide uppercase hover:bg-red-600 transition-all flex items-center justify-center gap-2 group"
-                        >
-                          <span className="group-hover:hidden flex items-center gap-1.5"><MdCheck /> Active Checkout Provider</span>
-                          <span className="hidden group-hover:flex items-center gap-1.5">Deactivate Checkout Provider</span>
-                        </button>
+                        <>
+                          <div className="w-full py-2.5 bg-emerald-50 text-emerald-800 border border-emerald-300 rounded-lg text-xs font-[Manrope] font-bold tracking-wide uppercase flex items-center justify-center gap-2">
+                            <MdCheck className="text-base text-emerald-600" /> Active Checkout Provider
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setActiveMutation.mutate({ provider: p.provider, connectionId: p.id })}
+                            disabled={setActiveMutation.isPending}
+                            className="w-full py-1 text-slate-400 hover:text-red-600 text-[11px] font-[Manrope] font-semibold transition-colors flex items-center justify-center gap-1"
+                          >
+                            Deactivate as primary checkout provider
+                          </button>
+                        </>
                       ) : (
-                        <button
-                          onClick={() => setActiveMutation.mutate({ provider: p.provider, connectionId: p.id })}
-                          disabled={setActiveMutation.isPending}
-                          className="w-full py-2.5 bg-slate-900 text-white rounded-lg text-xs font-[Manrope] font-bold tracking-wide uppercase hover:bg-emerald-600 transition-all flex items-center justify-center gap-2"
-                        >
-                          <MdCheck /> Set as Active Checkout Provider
-                        </button>
+                        <>
+                          <button
+                            onClick={() => setActiveMutation.mutate({ provider: p.provider, connectionId: p.id })}
+                            disabled={setActiveMutation.isPending}
+                            className="w-full py-2.5 bg-[#006c49] hover:bg-[#005237] text-white rounded-lg text-xs font-[Manrope] font-bold tracking-wide uppercase transition-all flex items-center justify-center gap-2 shadow-sm"
+                          >
+                            <MdCheck className="text-base" /> Set as Active Checkout Provider
+                          </button>
+                          <p className="text-[11px] text-center text-slate-500 font-[Manrope]">
+                            Account is connected &amp; verified. Click above to route live customer checkouts through this gateway.
+                          </p>
+                        </>
                       )}
 
-                      <div className="space-y-2">
+                      <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                        {p.capabilities?.supportsOAuth && (
+                          <button
+                            type="button"
+                            onClick={() => handleOAuthConnect(p)}
+                            disabled={isConnecting}
+                            className="flex-1 py-1.5 px-2 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 text-[11px] font-[Manrope] font-semibold transition-colors flex items-center justify-center gap-1"
+                            title="Re-link or switch connected account via OAuth2"
+                          >
+                            {isConnecting ? (
+                              <MdAutorenew className="text-xs animate-spin" />
+                            ) : (
+                              <MdOpenInNew className="text-xs" />
+                            )}
+                            Re-authorize
+                          </button>
+                        )}
+                        {p.capabilities?.supportsDirectKey && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setManualModalProvider(p);
+                              setManualAccountId(p.accountId && !p.accountId.startsWith("acct_manual_") ? p.accountId : "");
+                              setManualAccountName(p.accountName || `${p.name} Business`);
+                            }}
+                            className="flex-1 py-1.5 px-2 border border-slate-200 text-slate-700 rounded-lg text-[11px] font-[Manrope] font-semibold hover:bg-slate-50 flex items-center justify-center gap-1"
+                          >
+                            <MdLock className="text-xs" /> Edit Keys
+                          </button>
+                        )}
                         <button
-                          onClick={() => handleOAuthConnect(p)}
-                          disabled={isConnecting}
-                          className={`w-full py-2.5 px-3 rounded-xl text-xs font-[Manrope] font-bold tracking-wider uppercase transition-all flex items-center justify-center gap-2 shadow-sm ${
-                            p.provider === "stripe"
-                              ? "bg-[#635BFF] hover:bg-[#5249e0] text-white"
-                              : p.provider === "paystack"
-                              ? "bg-[#0BA4DB] hover:bg-[#0992c4] text-white"
-                              : p.provider === "flutterwave"
-                              ? "bg-[#FB9129] hover:bg-[#e4801e] text-white"
-                              : "bg-blue-600 hover:bg-blue-700 text-white"
-                          }`}
-                        >
-                          {isConnecting ? (
-                            <>
-                              <MdAutorenew className="text-sm animate-spin" /> Authorizing…
-                            </>
-                          ) : (
-                            <>
-                              <MdOpenInNew className="text-sm" /> Re-authorize via OAuth2
-                            </>
-                          )}
-                        </button>
-                        <button
+                          type="button"
                           onClick={() => {
                             if (confirm(`Are you sure you want to disconnect ${p.provider.toUpperCase()} (${p.accountName || p.accountId || 'Account'})? Customer checkouts will no longer route through this account.`)) {
                               disconnectMutation.mutate({ provider: p.provider, connectionId: p.id });
                             }
                           }}
                           disabled={disconnectMutation.isPending}
-                          className="w-full py-2 border border-red-200 text-red-600 rounded-lg text-xs font-[Manrope] font-bold hover:bg-red-50 flex items-center justify-center gap-1"
+                          className="py-1.5 px-2.5 border border-red-200 text-red-600 rounded-lg text-[11px] font-[Manrope] font-semibold hover:bg-red-50 flex items-center justify-center gap-1"
+                          title="Disconnect gateway"
                         >
-                          <MdDeleteForever className="text-sm" /> Disconnect
+                          <MdDeleteForever className="text-xs" /> Disconnect
                         </button>
                       </div>
                     </div>
                   ) : (
                     <div className="space-y-2">
-                      {p.capabilities?.supportsOAuth ? (
+                      {p.capabilities?.supportsOAuth && (
                         <>
                           <button
                             onClick={() => handleOAuthConnect(p)}
                             disabled={isConnecting}
                             className={`w-full py-3 px-4 rounded-xl text-xs font-[Manrope] font-bold tracking-wider uppercase transition-all flex items-center justify-center gap-2 shadow-sm ${
-                              p.provider === "stripe"
+                              p.provider === "loomapay"
+                                ? "bg-slate-950 hover:bg-indigo-950 text-white"
+                                : p.provider === "stripe"
                                 ? "bg-[#635BFF] hover:bg-[#5249e0] text-white"
                                 : p.provider === "paystack"
                                 ? "bg-[#0BA4DB] hover:bg-[#0992c4] text-white"
@@ -708,22 +865,37 @@ export default function PaymentSettingsManager() {
                               </>
                             ) : (
                               <>
-                                <MdOpenInNew className="text-base" /> Connect with {p.provider}
+                                {(p.iconUrl || p.logoUrl) && p.provider === "loomapay" ? (
+                                  <img
+                                    src={p.iconUrl || p.logoUrl || ""}
+                                    alt={p.name}
+                                    className="w-4 h-4 object-contain"
+                                  />
+                                ) : (
+                                  <MdOpenInNew className="text-base" />
+                                )}
+                                Connect with {p.name} (OAuth2)
                               </>
                             )}
                           </button>
-                          <p className="text-[10px] text-center text-slate-400 font-[Manrope]">
-                            1-Click OAuth2 App Install • Managed via Platform Env Vars
-                          </p>
                         </>
-                      ) : (
-                        <div className="p-4 bg-slate-50 rounded-xl border border-slate-200">
-                          <p className="text-xs font-[Manrope] text-slate-600 text-center">
-                            Credentials for {p.provider} are managed via platform-level environment variables. 
-                            Manual configuration is disabled in this environment.
-                          </p>
-                        </div>
                       )}
+                      {p.capabilities?.supportsDirectKey && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManualModalProvider(p);
+                            setManualAccountId("");
+                            setManualAccountName(`${p.name} Business`);
+                          }}
+                          className="w-full py-2.5 px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-[Manrope] font-bold tracking-wide transition-all flex items-center justify-center gap-1.5"
+                        >
+                          <MdLock className="text-sm text-slate-600" /> Connect with API Keys
+                        </button>
+                      )}
+                      <p className="text-[10px] text-center text-slate-400 font-[Manrope]">
+                        1-Click OAuth2 or Direct AES-256-GCM Encrypted API Keys
+                      </p>
                     </div>
                   )}
 
@@ -757,6 +929,306 @@ export default function PaymentSettingsManager() {
         </div>
       </div>
 
+      {/* ── Outbox Sync Recovery Alert (Only shown if failed/pending syncs exist) ── */}
+      {/* ── Outbox Sync Recovery Alert (Only shown if failed/pending syncs exist) ── */}
+      {outboxStatus && ((outboxStatus.deadLetter ?? 0) > 0 || (outboxStatus.deadLettered ?? 0) > 0 || outboxStatus.pending > 0) && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <MdWarning className="text-amber-600 text-xl shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h4 className="text-sm font-bold text-amber-950 font-[Manrope]">
+                Storefront Catalog &amp; Order Sync Queue
+              </h4>
+              <p className="text-xs text-amber-800 font-[Manrope]">
+                {((outboxStatus.deadLetter ?? 0) > 0 || (outboxStatus.deadLettered ?? 0) > 0)
+                  ? `${(outboxStatus.deadLetter ?? 0) || (outboxStatus.deadLettered ?? 0)} sync event(s) deferred in outbox queue. All product, category, and order data are safe in PostgreSQL.`
+                  : `${outboxStatus.pending} sync event(s) queued for marketplace replication.`}
+              </p>
+              <p className="text-[11px] text-amber-700/80 font-[Manrope]">
+                Note: Your store and checkout operate directly from the primary PostgreSQL database. Click &ldquo;Retry Sync Outbox&rdquo; to mirror queued events to Firestore.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => retryOutboxMutation.mutate()}
+            disabled={retryOutboxMutation.isPending}
+            className="px-4 py-2 bg-amber-900 text-white rounded-lg text-xs font-[Manrope] font-bold hover:bg-amber-950 disabled:opacity-50 shrink-0"
+          >
+            {retryOutboxMutation.isPending ? "Retrying Sync…" : "Retry Sync Outbox"}
+          </button>
+        </div>
+      )}
+
+      {/* ── Offline Payments & COD Abuse Protection ── */}
+      <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5 shadow-sm">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-4">
+          <div>
+            <h3 className="font-serif text-xl font-bold text-slate-900">
+              Offline Payments &amp; COD Protection
+            </h3>
+            <p className="text-xs font-[Manrope] text-slate-500 mt-0.5">
+              Control Cash on Delivery eligibility, cap order values, limit unpaid pending orders per buyer, and auto-expire unconfirmed orders.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => saveCodPolicyMutation.mutate()}
+            disabled={saveCodPolicyMutation.isPending}
+            className="px-4 py-2 bg-slate-900 text-white rounded-lg text-xs font-[Manrope] font-bold hover:bg-slate-800 disabled:opacity-50 shrink-0"
+          >
+            {saveCodPolicyMutation.isPending ? "Saving Policy…" : "Save Policy"}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <label className="flex items-center justify-between p-4 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
+            <div>
+              <span className="text-xs font-bold text-slate-900 font-[Manrope] block">
+                Accept Cash on Delivery (COD)
+              </span>
+              <span className="text-[11px] text-slate-500 font-[Manrope]">
+                Requires buyer confirmation checkbox and verified phone number.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={codEnabled}
+              onChange={(e) => setCodEnabled(e.target.checked)}
+              className="w-4 h-4 accent-slate-900"
+            />
+          </label>
+
+          <label className="flex items-center justify-between p-4 rounded-xl border border-slate-200 bg-slate-50/70 cursor-pointer">
+            <div>
+              <span className="text-xs font-bold text-slate-900 font-[Manrope] block">
+                Accept Direct Invoice Orders
+              </span>
+              <span className="text-[11px] text-slate-500 font-[Manrope]">
+                Allow buyers to place offline invoice orders settled via chat/bank transfer.
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={walletEnabled}
+              onChange={(e) => setWalletEnabled(e.target.checked)}
+              className="w-4 h-4 accent-slate-900"
+            />
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 font-[Manrope]">
+              Max COD Order ({providersData?.storeCurrency || "USD"})
+            </label>
+            <input
+              type="number"
+              min={0}
+              step="1"
+              value={codMaxAmount}
+              onChange={(e) => setCodMaxAmount(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 text-xs font-[Manrope] font-semibold text-slate-900"
+            />
+            <p className="text-[10px] text-slate-400 font-[Manrope]">Set 0 for no maximum limit.</p>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 font-[Manrope]">
+              Max Pending / Buyer
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={20}
+              value={codMaxPending}
+              onChange={(e) => setCodMaxPending(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 text-xs font-[Manrope] font-semibold text-slate-900"
+            />
+            <p className="text-[10px] text-slate-400 font-[Manrope]">Blocks repeat unpaid COD spam.</p>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 font-[Manrope]">
+              Auto-Expire Hours
+            </label>
+            <input
+              type="number"
+              min={1}
+              max={336}
+              value={codExpiryHours}
+              onChange={(e) => setCodExpiryHours(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 text-xs font-[Manrope] font-semibold text-slate-900"
+            />
+            <p className="text-[10px] text-slate-400 font-[Manrope]">Cancels stale COD &amp; restores stock.</p>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[11px] font-bold uppercase tracking-wider text-slate-500 font-[Manrope]">
+              Allowed Countries (ISO)
+            </label>
+            <input
+              type="text"
+              placeholder="e.g. GH, NG, US (blank = all)"
+              value={codAllowedCountries}
+              onChange={(e) => setCodAllowedCountries(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-200 bg-slate-50 text-xs font-[Manrope] font-semibold text-slate-900 uppercase"
+            />
+            <p className="text-[10px] text-slate-400 font-[Manrope]">Comma-separated 2-letter codes.</p>
+          </div>
+        </div>
+      </div>
+
+      {/* ── Manual API Key Connect Modal ── */}
+      {manualModalProvider && (
+        <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="font-serif text-lg font-bold text-slate-900">
+                  Connect {manualModalProvider.name} with API Keys
+                </h3>
+                <p className="text-[11px] font-[Manrope] text-slate-500">
+                  {manualModalProvider.provider === "loomapay"
+                    ? "Generate keys in Looma Pay → Business → API Keys & Webhooks"
+                    : `Paste your ${manualModalProvider.name} merchant API keys (encrypted with AES-256-GCM)`}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManualModalProvider(null)}
+                className="text-slate-400 hover:text-slate-700"
+              >
+                <MdClose className="text-lg" />
+              </button>
+            </div>
+
+            {manualModalProvider.provider === "loomapay" && (
+              <div className="bg-indigo-50/70 border border-indigo-100 rounded-xl p-3 flex items-center justify-between text-xs font-[Manrope]">
+                <span className="text-indigo-950 font-medium">
+                  Open Looma Pay Business Console to copy your keys
+                </span>
+                <a
+                  href="https://looma-pay.prigidcollection.workers.dev/business"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-indigo-600 font-bold hover:underline flex items-center gap-1 shrink-0"
+                >
+                  Looma Pay Console <MdOpenInNew className="text-xs" />
+                </a>
+              </div>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <label className="text-xs font-[Manrope] font-bold text-slate-700 block mb-1">
+                  Secret Key *
+                </label>
+                <input
+                  type="password"
+                  value={manualSecretKey}
+                  onChange={(e) => setManualSecretKey(e.target.value)}
+                  placeholder={
+                    manualModalProvider.provider === "loomapay"
+                      ? "lp_sec_test_... or lp_sec_live_..."
+                      : "sk_live_... or sk_test_..."
+                  }
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs font-mono text-slate-900 outline-none focus:border-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-[Manrope] font-bold text-slate-700 block mb-1">
+                  Publishable Key (Optional)
+                </label>
+                <input
+                  type="text"
+                  value={manualPublishableKey}
+                  onChange={(e) => setManualPublishableKey(e.target.value)}
+                  placeholder={
+                    manualModalProvider.provider === "loomapay"
+                      ? "lp_pub_test_... or lp_pub_live_..."
+                      : "pk_live_... or pk_test_..."
+                  }
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs font-mono text-slate-900 outline-none focus:border-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-[Manrope] font-bold text-slate-700 block mb-1">
+                  Webhook Secret (Optional)
+                </label>
+                <input
+                  type="password"
+                  value={manualWebhookSecret}
+                  onChange={(e) => setManualWebhookSecret(e.target.value)}
+                  placeholder="whsec_..."
+                  className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs font-mono text-slate-900 outline-none focus:border-slate-900"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-[Manrope] font-bold text-slate-700 block mb-1">
+                    Account / Merchant ID (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    value={manualAccountId}
+                    onChange={(e) => setManualAccountId(e.target.value)}
+                    placeholder={
+                      manualModalProvider.provider === "loomapay"
+                        ? "lp_acct_..."
+                        : "acct_..."
+                    }
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs font-mono text-slate-900 outline-none focus:border-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-[Manrope] font-bold text-slate-700 block mb-1">
+                    Account Label
+                  </label>
+                  <input
+                    type="text"
+                    value={manualAccountName}
+                    onChange={(e) => setManualAccountName(e.target.value)}
+                    placeholder={`${manualModalProvider.name} Business`}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs font-[Manrope] text-slate-900 outline-none focus:border-slate-900"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-3 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setManualModalProvider(null)}
+                className="px-4 py-2 border border-slate-200 rounded-lg text-xs font-[Manrope] font-bold text-slate-600 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!manualSecretKey.trim() || manualConnectMutation.isPending}
+                onClick={() =>
+                  manualConnectMutation.mutate({
+                    provider: manualModalProvider.provider,
+                    accessToken: manualSecretKey,
+                    publishableKey: manualPublishableKey,
+                    webhookSecret: manualWebhookSecret,
+                    accountId: manualAccountId,
+                    accountName: manualAccountName,
+                  })
+                }
+                className="px-5 py-2 bg-slate-900 text-white rounded-lg text-xs font-[Manrope] font-bold hover:bg-emerald-700 disabled:opacity-50 transition-all"
+              >
+                {manualConnectMutation.isPending ? "Saving & Activating…" : "Save & Activate Gateway"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ── Refund Modal ── */}
       {refundTx && (
         <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in">
@@ -783,8 +1255,53 @@ export default function PaymentSettingsManager() {
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-500">Total Charged:</span>
-                <span className="font-bold text-slate-900">${(refundTx.amount / 100).toFixed(2)} {refundTx.currency}</span>
+                <span className="font-bold text-slate-900">{(refundTx.amount / 100).toFixed(2)} {refundTx.currency}</span>
               </div>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-xs font-[Manrope] font-bold text-slate-700">Refund Scope</label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRefundMode("full")}
+                  className={`py-2 px-3 rounded-lg text-xs font-[Manrope] font-bold border transition-colors ${
+                    refundMode === "full"
+                      ? "bg-slate-900 text-white border-slate-900"
+                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                  }`}
+                >
+                  Full Refund
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRefundMode("partial")}
+                  className={`py-2 px-3 rounded-lg text-xs font-[Manrope] font-bold border transition-colors ${
+                    refundMode === "partial"
+                      ? "bg-slate-900 text-white border-slate-900"
+                      : "bg-white text-slate-600 border-slate-200 hover:bg-slate-50"
+                  }`}
+                >
+                  Partial Refund
+                </button>
+              </div>
+              {refundMode === "partial" && (
+                <div className="pt-1">
+                  <label className="text-[11px] font-[Manrope] text-slate-500 block mb-1">
+                    Refund Amount ({refundTx.currency}) — max {(refundTx.amount / 100).toFixed(2)}
+                  </label>
+                  <input
+                    type="number"
+                    min="0.01"
+                    max={(refundTx.amount / 100).toFixed(2)}
+                    step="0.01"
+                    value={partialRefundInput}
+                    onChange={(e) => setPartialRefundInput(e.target.value)}
+                    placeholder={(refundTx.amount / 200).toFixed(2)}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs font-[Manrope] font-bold text-slate-900 outline-none focus:border-slate-900"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="space-y-1.5">
@@ -806,11 +1323,30 @@ export default function PaymentSettingsManager() {
                 Cancel
               </button>
               <button
-                onClick={() => refundMutation.mutate({ reference: refundTx.reference, reason: refundReason })}
+                onClick={() => {
+                  const partialMinor =
+                    refundMode === "partial" ? Math.round(Number(partialRefundInput) * 100) : undefined;
+                  if (refundMode === "partial" && (!partialMinor || partialMinor <= 0 || partialMinor > refundTx.amount)) {
+                    setBannerNotice({
+                      type: "error",
+                      text: `Enter a valid partial refund amount between 0.01 and ${(refundTx.amount / 100).toFixed(2)} ${refundTx.currency}.`,
+                    });
+                    return;
+                  }
+                  refundMutation.mutate({
+                    reference: refundTx.reference,
+                    reason: refundReason,
+                    amount: partialMinor,
+                  });
+                }}
                 disabled={refundMutation.isPending}
                 className="px-5 py-2 bg-red-600 text-white rounded-lg text-xs font-[Manrope] font-bold hover:bg-red-700 disabled:opacity-50 transition-all flex items-center gap-2"
               >
-                {refundMutation.isPending ? "Refunding…" : "Confirm Full Refund"}
+                {refundMutation.isPending
+                  ? "Refunding…"
+                  : refundMode === "partial"
+                  ? "Confirm Partial Refund"
+                  : "Confirm Full Refund"}
               </button>
             </div>
           </div>
@@ -860,21 +1396,27 @@ export default function PaymentSettingsManager() {
                           className={`px-2.5 py-1 rounded-full text-[10px] font-bold uppercase ${
                             tx.status === "paid"
                               ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                              : tx.status === "refunded"
+                              : tx.status === "refunded" || tx.status === "partially_refunded"
                               ? "bg-amber-50 text-amber-700 border border-amber-200"
+                              : tx.status === "disputed" || tx.status === "refund_required"
+                              ? "bg-red-50 text-red-700 border border-red-200"
                               : "bg-slate-100 text-slate-600 border border-slate-200"
                           }`}
                         >
-                          {tx.status}
+                          {tx.status.replace(/_/g, " ")}
                         </span>
                       </td>
                       <td className="px-6 py-4 text-slate-500 text-[11px]">
                         {new Date(tx.createdAt).toLocaleDateString()} {new Date(tx.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
                       </td>
                       <td className="px-6 py-4 text-right">
-                        {tx.status === "paid" && (
+                        {(tx.status === "paid" || tx.status === "partially_refunded" || tx.status === "refund_required") && (
                           <button
-                            onClick={() => setRefundTx(tx)}
+                            onClick={() => {
+                              setRefundTx(tx);
+                              setRefundMode("full");
+                              setPartialRefundInput("");
+                            }}
                             className="text-xs font-bold text-slate-700 hover:text-red-600 transition-colors"
                           >
                             Refund
@@ -909,6 +1451,7 @@ export default function PaymentSettingsManager() {
                   <tr>
                     <th className="px-6 py-3">Timestamp</th>
                     <th className="px-6 py-3">Action</th>
+                    <th className="px-6 py-3">Actor</th>
                     <th className="px-6 py-3">Provider</th>
                     <th className="px-6 py-3">IP Address</th>
                     <th className="px-6 py-3">Details</th>
@@ -921,6 +1464,9 @@ export default function PaymentSettingsManager() {
                         {new Date(log.createdAt).toLocaleString()}
                       </td>
                       <td className="px-6 py-3 font-mono font-bold text-slate-800">{log.action}</td>
+                      <td className="px-6 py-3 text-[11px] text-slate-600 font-mono">
+                        {log.details?.actorEmail || log.userId || "system"}
+                      </td>
                       <td className="px-6 py-3 capitalize font-semibold text-slate-700">{log.provider}</td>
                       <td className="px-6 py-3 font-mono text-[11px] text-slate-500">{log.ipAddress || "—"}</td>
                       <td className="px-6 py-3 text-slate-600 font-mono text-[11px] truncate max-w-xs">

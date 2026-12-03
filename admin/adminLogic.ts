@@ -35,7 +35,7 @@ export interface AdminModerationState {
   restrictedUids: string[];
 }
 
-export type AdminRoleLevel = 'super_admin' | 'moderator' | 'analyst';
+export type AdminRoleLevel = 'staff' | 'super_admin' | 'moderator' | 'analyst';
 
 export type AdminPermissionKey =
   | 'users.manage'
@@ -49,6 +49,17 @@ export type AdminPermissionKey =
   | 'system.ops';
 
 export const ADMIN_ROLE_PERMISSIONS: Record<AdminRoleLevel, AdminPermissionKey[]> = {
+  staff: [
+    'users.manage',
+    'roles.assign',
+    'content.moderate',
+    'reports.resolve',
+    'appeals.review',
+    'announcements.publish',
+    'guidelines.edit',
+    'flags.toggle',
+    'system.ops',
+  ],
   super_admin: [
     'users.manage',
     'roles.assign',
@@ -69,6 +80,20 @@ export const ADMIN_ROLE_PERMISSIONS: Record<AdminRoleLevel, AdminPermissionKey[]
   ],
   analyst: ['system.ops'],
 };
+
+export function formatAdminRoleLabel(role?: AdminRoleLevel | string | null): string {
+  switch (role) {
+    case 'staff':
+    case 'super_admin':
+      return 'Staff';
+    case 'moderator':
+      return 'Moderator';
+    case 'analyst':
+      return 'Analyst';
+    default:
+      return 'Staff';
+  }
+}
 
 export interface AdminRoleEntry {
   uid: string;
@@ -829,7 +854,7 @@ export function computeCategoryBreakdown(
   const total = posts.length;
   const allCategories = mergeCategoryNames(
     [...categoryNames, ...posts.map((p) => p.category)],
-    POST_CATEGORIES
+    categoryNames
   );
   return allCategories.map((category) => {
     const bucket = posts.filter((p) => p.category === category);

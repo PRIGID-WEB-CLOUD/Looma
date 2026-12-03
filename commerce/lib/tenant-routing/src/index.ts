@@ -122,6 +122,14 @@ export function detectMasterDomain(currentHost?: string | null): string {
       return parts.slice(-3).join(".");
     }
 
+    if (clean.endsWith(".workers.dev")) {
+      const parts = clean.split(".");
+      if (parts.length >= 4) {
+        return parts.slice(-4).join(".");
+      }
+      return clean;
+    }
+
     if (clean.endsWith(".localhost") || clean === "localhost" || clean.startsWith("127.0.0.1")) {
       return "localhost";
     }

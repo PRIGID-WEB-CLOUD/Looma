@@ -43,6 +43,7 @@ import {
   computeExtendedWorkspaceMetrics,
   filterAdminMembers,
   filterAdminPosts,
+  formatAdminRoleLabel,
   type AdminAccessInquiry,
   type AdminAuditEntry,
   type AdminAuthorizationResult,
@@ -496,7 +497,15 @@ export function AdminView({
     ]
   );
 
-  const categoryBreakdown = useMemo(() => computeCategoryBreakdown(posts), [posts]);
+  const staffCategoryNames = useMemo(
+    () => categories.map((c) => c.name).filter(Boolean),
+    [categories]
+  );
+
+  const categoryBreakdown = useMemo(
+    () => computeCategoryBreakdown(posts, staffCategoryNames),
+    [posts, staffCategoryNames]
+  );
 
   const suspendedUids = useMemo(
     () =>
@@ -625,22 +634,22 @@ export function AdminView({
               </div>
               <div>
                 <p className="text-xs font-mono uppercase font-semibold text-amber-700 dark:text-amber-300">
-                  Restricted Administrator Console
+                  Restricted Staff Console
                 </p>
                 <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white mt-0.5">
                   {isUnauthenticated
-                    ? 'Sign in with an administrator account'
-                    : 'Administrator role required'}
+                    ? 'Sign in with a Looma Staff account'
+                    : 'Staff role required'}
                 </h1>
               </div>
             </div>
 
             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
               {isUnauthenticated
-                ? 'Authenticate with an allowlisted or assigned Looma operator Google account to access moderation queues, user governance, feature flags, and audit logs.'
+                ? 'Authenticate with an allowlisted or assigned Looma staff Google account to access moderation queues, user governance, feature flags, and audit logs.'
                 : adminAuth.reason === 'unverified'
-                  ? 'Your account email must be verified before administrator privileges can be checked.'
-                  : `Signed in as ${accountEmail || currentProfile.displayName} (@${currentProfile.handle}). This console is restricted to authorized workspace administrators.`}
+                  ? 'Your account email must be verified before staff privileges can be checked.'
+                  : `Signed in as ${accountEmail || currentProfile.displayName} (@${currentProfile.handle}). This console is restricted to authorized Looma staff.`}
             </p>
 
             {authError && (
@@ -748,7 +757,12 @@ export function AdminView({
   }
 
   const activeSectionMeta = SECTION_NAV.find((item) => item.id === section)!;
-  const accountLabel = `Operator: ${accountEmail || currentProfile.handle}`;
+  const assignedAdminEntry = adminRoles.find((entry) => entry.uid === currentProfile.uid);
+  const activeRoleLabel =
+    adminAuth.reason === 'ok-admin-doc'
+      ? formatAdminRoleLabel(assignedAdminEntry?.role || 'staff')
+      : 'Staff';
+  const accountLabel = `Staff: ${accountEmail || currentProfile.handle}`;
 
   return (
     <div
@@ -852,7 +866,7 @@ export function AdminView({
                 <Menu className="w-4 h-4" aria-hidden="true" />
               </button>
               <span className="font-semibold text-slate-500 dark:text-slate-400 shrink-0">
-                Looma Admin
+                Looma Staff
               </span>
               <span className="text-slate-400 shrink-0" aria-hidden="true">
                 /
@@ -914,7 +928,7 @@ export function AdminView({
                       </div>
                       <div className="mt-2 flex items-center gap-1.5">
                         <span className="px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[10px] font-mono font-bold text-blue-700 dark:text-blue-300 uppercase">
-                          {adminAuth.reason === 'ok-admin-doc' ? 'Assigned Admin' : 'Super Admin'}
+                          {activeRoleLabel}
                         </span>
                       </div>
                     </div>
@@ -929,7 +943,7 @@ export function AdminView({
                       className="w-full px-3 py-2 rounded-xl text-left text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5 transition-colors cursor-pointer"
                     >
                       <UserCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                      <span>Admin Profile</span>
+                      <span>Staff Profile</span>
                     </button>
 
                     <button
@@ -1125,6 +1139,7 @@ export function AdminView({
               currentProfile={currentProfile}
               communityUsers={allMembers}
               posts={posts}
+              categories={staffCategoryNames}
               savedHashtags={savedHashtags}
               dynamicHashtags={dynamicHashtags}
               onCreateHashtag={onCreateHashtag}
@@ -1199,6 +1214,7 @@ export function AdminView({
               posts={filteredPosts}
               storyGroups={storyGroups}
               comments={enrichedComments}
+              categories={staffCategoryNames}
               hiddenSet={hiddenSet}
               postSearch={postSearch}
               postCategory={postCategory}
@@ -1417,7 +1433,7 @@ export function AdminView({
             <div className="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
               <h3 className="font-display text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <ShieldAlert className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                <span>Administrator Profile</span>
+                <span>Staff Profile</span>
               </h3>
               <button
                 type="button"
@@ -1437,11 +1453,11 @@ export function AdminView({
                     <VerifiedBadge size={16} />
                   </h4>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    @{currentProfile.handle} · {accountEmail || 'Authorized Administrator'}
+                    @{currentProfile.handle} · {accountEmail || 'Authorized Looma Staff'}
                   </p>
                   <div className="flex items-center gap-2 pt-0.5">
                     <span className="px-2.5 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-[10px] font-mono font-bold text-blue-700 dark:text-blue-300 uppercase">
-                      {adminAuth.reason === 'ok-admin-doc' ? 'Assigned Admin' : 'Super Admin'}
+                      {activeRoleLabel}
                     </span>
                     <span className="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono font-semibold">
                       Verification Badge Active

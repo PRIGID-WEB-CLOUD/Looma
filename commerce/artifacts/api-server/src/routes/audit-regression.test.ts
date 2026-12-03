@@ -369,22 +369,20 @@ test("Production Deployment Audit Regression Suite", async () => {
     assert.equal(store2ChatHealth.ok, true);
     assert.equal(store2ChatHealth.count, 0);
 
-    // DHL Webhook rejects unmapped requests and maps valid storeSlug strictly
-    const unmappedDhl = await originalFetch(`${baseUrl}/api/shipping/dhl/webhook`, {
+    // DHL Webhook fails closed 401 when unsigned (F-11 security remediation)
+    const unsignedDhl = await originalFetch(`${baseUrl}/api/shipping/dhl/webhook`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ eventCode: "PU" }),
     });
-    assert.equal(unmappedDhl.status, 400);
+    assert.equal(unsignedDhl.status, 401);
 
-    const mappedDhl = await originalFetch(`${baseUrl}/api/shipping/dhl/webhook`, {
+    const unsignedSpoofedDhl = await originalFetch(`${baseUrl}/api/shipping/dhl/webhook`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ storeSlug: "atelier-one", eventCode: "OK" }),
     });
-    assert.equal(mappedDhl.status, 200);
-    const mappedDhlJson = (await mappedDhl.json()) as { storeId: string };
-    assert.equal(mappedDhlJson.storeId, "store-test-1");
+    assert.equal(unsignedSpoofedDhl.status, 401);
 
     // ── 5. Email & WhatsApp Notification Routing + Honest Failures ──────────
     // Configure Store 1 WhatsApp credentials (encrypted) and notification recipients

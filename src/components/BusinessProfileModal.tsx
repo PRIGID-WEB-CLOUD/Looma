@@ -17,6 +17,7 @@ import {
   suggestAlternativeBusinessHandles,
 } from '../utils/businessProfileValidation';
 import { uploadMediaToCloudflareR2 } from '../services/storage';
+import { LoomaMapsProvider, PlacesAddressAutocompleteInput } from './MarketplaceMaps';
 
 interface BusinessProfileModalProps {
   open: boolean;
@@ -450,18 +451,25 @@ export function BusinessProfileModal({
               >
                 Location
               </label>
-              <div className="relative">
-                <MapPin className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
-                <input
+              <LoomaMapsProvider>
+                <PlacesAddressAutocompleteInput
                   id="bp-location"
-                  type="text"
-                  maxLength={80}
+                  mode="city"
                   value={location}
-                  onChange={(e) => setLocation(e.target.value)}
+                  onChange={(val) => setLocation(val.slice(0, 80))}
+                  onPlaceSelected={(parsed) => {
+                    const combined = [parsed.city, parsed.countryName || parsed.countryCode]
+                      .filter(Boolean)
+                      .join(', ')
+                      .slice(0, 80);
+                    if (combined) {
+                      setLocation(combined);
+                    }
+                  }}
                   placeholder="City, Country"
-                  className="w-full min-h-[40px] pl-8 pr-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  className="w-full min-h-[40px] px-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
-              </div>
+              </LoomaMapsProvider>
             </div>
 
             <div>

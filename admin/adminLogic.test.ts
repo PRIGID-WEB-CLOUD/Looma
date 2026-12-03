@@ -18,6 +18,7 @@ import {
   filterAppeals,
   filterAuditLogs,
   filterReports,
+  formatAdminRoleLabel,
   formatStorageBytes,
   removeMemberFromChatIds,
   resolveAdminAuthorization,
@@ -890,6 +891,36 @@ test('five-status verification workflow supports under_review, more_info_require
     }
   }
 });
+
+test('staff admin role grants full operator permissions and formatAdminRoleLabel normalizes staff/legacy labels', () => {
+  assert.equal(formatAdminRoleLabel('staff'), 'Staff');
+  assert.equal(formatAdminRoleLabel('super_admin'), 'Staff');
+  assert.equal(formatAdminRoleLabel('moderator'), 'Moderator');
+  assert.equal(formatAdminRoleLabel('analyst'), 'Analyst');
+  assert.equal(formatAdminRoleLabel(undefined), 'Staff');
+
+  assert.deepEqual(ADMIN_ROLE_PERMISSIONS.staff, ADMIN_ROLE_PERMISSIONS.super_admin);
+  assert.ok(ADMIN_ROLE_PERMISSIONS.staff.includes('roles.assign'));
+  assert.ok(ADMIN_ROLE_PERMISSIONS.staff.includes('system.ops'));
+
+  const grantedStaff = assignAdminRole(
+    [],
+    {
+      uid: 'u_staff_1',
+      email: 'staff@looma.studio',
+      displayName: 'Looma Staff Member',
+      role: 'staff',
+    },
+    'u_admin',
+    12000
+  );
+  assert.equal(grantedStaff.ok, true);
+  if (grantedStaff.ok) {
+    assert.equal(grantedStaff.entry.role, 'staff');
+    assert.deepEqual(grantedStaff.entry.permissions, ADMIN_ROLE_PERMISSIONS.staff);
+  }
+});
+
 
 
 

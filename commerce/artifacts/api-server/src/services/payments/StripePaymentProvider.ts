@@ -1,5 +1,9 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
 import { getExchangeRate } from "../exchangeRate";
+import {
+  DEFAULT_WEBHOOK_TOLERANCE_SECONDS,
+  deriveDeterministicWebhookEventId,
+  verifyStripeWebhookSignature,
+} from "./paymentSecurity";
 import type {
   IPaymentProvider,
   PaymentProviderType,
@@ -15,6 +19,7 @@ import type {
   RefundParams,
   RefundResult,
   WebhookEventResult,
+  WebhookVerificationOptions,
 } from "./types";
 
 const STRIPE_SUPPORTED_CURRENCIES = new Set([
@@ -56,25 +61,35 @@ export class StripePaymentProvider implements IPaymentProvider {
     return process.env.STRIPE_CLIENT_ID;
   }
 
-  private getPlatformSecretKey(): string | undefined {
+  /**
+   * Used exclusively for Stripe Connect OAuth token exchange / deauthorization.
+   * NEVER used as a checkout, verification, refund, or vendor webhook fallback.
+   */
+  private getConnectOAuthClientSecret(): string | undefined {
     return process.env.STRIPE_SECRET_KEY || process.env.STRIPE_SECRET || process.env.STRIPE_API_KEY;
   }
 
-  private getWebhookSecret(): string | undefined {
-    return process.env.STRIPE_WEBHOOK_SECRET;
+  isPlatformConfigured(): boolean {
+    return Boolean(this.getClientId() && this.getClientId()!.startsWith("ca_") && this.getConnectOAuthClientSecret());
   }
 
-  isPlatformConfigured(): boolean {
-    return Boolean(this.getClientId() || this.getPlatformSecretKey());
+  private requireVendorAccessToken(connection: DecryptedConnection): string {
+    if (!connection.accessToken) {
+      throw Object.assign(
+        new Error("Stripe credentials are not connected for this store. Please connect a Stripe account in Store Settings."),
+        { statusCode: 503 }
+      );
+    }
+    return connection.accessToken;
   }
 
   async getAuthorizationUrl(storeId: string, state: string, redirectUri: string): Promise<string> {
     const clientId = this.getClientId();
     if (!clientId) {
-      throw new Error("Stripe Connect Client ID (STRIPE_CLIENT_ID starting with 'ca_') is not configured in your environment variables. Please check your environmental settings.");
+      throw new Error("Stripe Connect Client ID (STRIPE_CLIENT_ID starting with 'ca_') is not configured in server environment variables.");
     }
     if (!clientId.startsWith("ca_")) {
-      throw new Error(`Invalid STRIPE_CLIENT_ID "${clientId}". Stripe Connect Client ID must start with "ca_". Since you have configured your direct API keys (STRIPE_SECRET_KEY, STRIPE_PUBLISHABLE_KEY) in your environment, your Stripe gateway is already fully integrated, connected and active without needing to initiate OAuth.`);
+      throw new Error("Invalid STRIPE_CLIENT_ID. Stripe Connect Client ID must start with 'ca_'.");
     }
     const params = new URLSearchParams({
       response_type: "code",
@@ -89,12 +104,12 @@ export class StripePaymentProvider implements IPaymentProvider {
 
   async handleOAuthCallback(storeId: string, code: string, state: string, redirectUri: string): Promise<OAuthCallbackResult> {
     if (code === "mock_stripe_oauth_test") {
-      throw new Error("Mock simulated OAuth callback is disabled as requested. Please configure a valid STRIPE_CLIENT_ID starting with 'ca_' in your environment files to use Stripe Connect OAuth.");
+      throw new Error("Simulated OAuth callbacks are disabled.");
     }
 
-    const clientSecret = this.getPlatformSecretKey();
+    const clientSecret = this.getConnectOAuthClientSecret();
     if (!clientSecret) {
-      throw new Error("Stripe platform Secret Key (STRIPE_SECRET_KEY) is not configured in server environment.");
+      throw new Error("Stripe Connect platform Secret Key (STRIPE_SECRET_KEY) is not configured in server environment.");
     }
 
     const response = await fetch("https://connect.stripe.com/oauth/token", {
@@ -132,7 +147,7 @@ export class StripePaymentProvider implements IPaymentProvider {
 
     try {
       const acctRes = await fetch(`https://api.stripe.com/v1/accounts/${data.stripe_user_id}`, {
-        headers: { Authorization: `Bearer ${clientSecret}` },
+        headers: { Authorization: `Bearer ${data.access_token}` },
         signal: AbortSignal.timeout(10_000),
       });
       if (acctRes.ok) {
@@ -161,7 +176,7 @@ export class StripePaymentProvider implements IPaymentProvider {
 
   async refreshCredentials(storeId: string, connection: DecryptedConnection): Promise<OAuthTokens | null> {
     if (!connection.refreshToken) return null;
-    const clientSecret = this.getPlatformSecretKey();
+    const clientSecret = this.getConnectOAuthClientSecret();
     if (!clientSecret) return null;
 
     const response = await fetch("https://connect.stripe.com/oauth/token", {
@@ -192,18 +207,11 @@ export class StripePaymentProvider implements IPaymentProvider {
   }
 
   async getAccountDetails(storeId: string, connection: DecryptedConnection): Promise<ProviderAccountInfo> {
-    const authHeader = connection.accessToken
-      ? `Bearer ${connection.accessToken}`
-      : `Bearer ${this.getPlatformSecretKey()}`;
-
+    const authKey = this.requireVendorAccessToken(connection);
     const accountId = connection.accountId;
-    const headers: Record<string, string> = { Authorization: authHeader };
-    if (accountId && !connection.accessToken) {
-      headers["Stripe-Account"] = accountId;
-    }
 
     const response = await fetch(`https://api.stripe.com/v1/accounts/${accountId || "current"}`, {
-      headers,
+      headers: { Authorization: `Bearer ${authKey}` },
       signal: AbortSignal.timeout(10_000),
     });
 
@@ -223,35 +231,26 @@ export class StripePaymentProvider implements IPaymentProvider {
   }
 
   async initializePayment(storeId: string, connection: DecryptedConnection, params: InitializePaymentParams): Promise<InitializePaymentResult> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) {
-      throw new Error("Stripe credentials not found for this store. Please connect your Stripe account.");
-    }
+    const authKey = this.requireVendorAccessToken(connection);
 
     const headers: Record<string, string> = {
       Authorization: `Bearer ${authKey}`,
       "Content-Type": "application/x-www-form-urlencoded",
     };
 
-    if (connection.accountId && !connection.accessToken) {
-      headers["Stripe-Account"] = connection.accountId;
-    }
-
     const baseCurrency = (params.baseCurrency || "USD").toUpperCase();
     const requestedCurrency = (params.currency || baseCurrency).toLowerCase();
     const accountCurrency = (connection.accountCurrency || baseCurrency).toLowerCase();
 
-    // Determine target currency: prefer requested if supported by Stripe, otherwise fall back to account currency / USD
     const isSupported = STRIPE_SUPPORTED_CURRENCIES.has(requestedCurrency);
-    const targetCurrency = isSupported
+    let finalCurrency = isSupported
       ? requestedCurrency
       : (STRIPE_SUPPORTED_CURRENCIES.has(accountCurrency) ? accountCurrency : "usd");
 
-    // Convert from store baseCurrency (minor units) to targetCurrency (minor units)
-    const rate = targetCurrency.toUpperCase() === baseCurrency
+    let rate = finalCurrency.toUpperCase() === baseCurrency
       ? 1.0
-      : await getExchangeRate(targetCurrency.toUpperCase(), baseCurrency);
-    const targetAmount = targetCurrency.toUpperCase() === baseCurrency
+      : await getExchangeRate(finalCurrency.toUpperCase(), baseCurrency);
+    let finalAmount = finalCurrency.toUpperCase() === baseCurrency
       ? Math.round(params.amount)
       : Math.max(100, Math.round(params.amount * rate));
 
@@ -263,20 +262,28 @@ export class StripePaymentProvider implements IPaymentProvider {
         ? (params.items || []).map((item, idx) => ({
             [`line_items[${idx}][price_data][currency]`]: curr,
             [`line_items[${idx}][price_data][unit_amount]`]: String(Math.round((item.price || 0) * 100 * convRate)),
-            [`line_items[${idx}][price_data][product_data][name]`]: item.name || "Luxury Item",
+            [`line_items[${idx}][price_data][product_data][name]`]: item.name || "Item",
             [`line_items[${idx}][quantity]`]: String(item.quantity || 1),
           })).reduce((acc, currMap) => ({ ...acc, ...currMap }), {})
         : {
             "line_items[0][price_data][currency]": curr,
             "line_items[0][price_data][unit_amount]": String(amt),
             "line_items[0][price_data][product_data][name]": params.items && params.items.length > 0
-              ? `${(params.metadata?.storeName as string) || "Boutique"} Order (${params.items.map(i => `${i.quantity}x ${i.name}`).join(", ")})`
+              ? `${(params.metadata?.storeName as string) || "Store"} Order (${params.items.map(i => `${i.quantity}x ${i.name}`).join(", ")})`
               : `Order ${params.reference}`,
             "line_items[0][quantity]": "1",
           };
     };
 
     const buildCheckoutBody = (curr: string, amt: number, convRate: number) => {
+      const commissionBps = Number(process.env.LOOMA_COMMISSION_BPS || 0);
+      const collectFee =
+        (process.env.STRIPE_COLLECT_PLATFORM_FEE || "").trim().toLowerCase() === "true" &&
+        Number.isFinite(commissionBps) &&
+        commissionBps > 0 &&
+        commissionBps <= 5000;
+      const appFeeAmount = collectFee ? Math.max(1, Math.round((amt * commissionBps) / 10000)) : 0;
+
       return new URLSearchParams({
         mode: "payment",
         success_url: `${params.callbackUrl}${params.callbackUrl.includes("?") ? "&" : "?"}reference=${params.reference}&session_id={CHECKOUT_SESSION_ID}&provider=stripe`,
@@ -288,6 +295,9 @@ export class StripePaymentProvider implements IPaymentProvider {
         "metadata[orderId]": params.orderId || "",
         "metadata[chargedCurrency]": curr.toUpperCase(),
         "metadata[exchangeRate]": String(convRate),
+        ...(appFeeAmount > 0 && appFeeAmount < amt
+          ? { "payment_intent_data[application_fee_amount]": String(appFeeAmount) }
+          : {}),
         ...buildLineItems(curr, amt, convRate),
       });
     };
@@ -295,25 +305,25 @@ export class StripePaymentProvider implements IPaymentProvider {
     let response = await fetch("https://api.stripe.com/v1/checkout/sessions", {
       method: "POST",
       headers,
-      body: buildCheckoutBody(targetCurrency, targetAmount, rate).toString(),
+      body: buildCheckoutBody(finalCurrency, finalAmount, rate).toString(),
       signal: AbortSignal.timeout(15_000),
     });
 
     let session = await response.json().catch(() => ({})) as any;
 
-    // Resilient fallback: If Stripe rejects currency as invalid for this account, retry in USD
-    if (!response.ok && targetCurrency !== "usd" && (
+    if (!response.ok && finalCurrency !== "usd" && (
       session.error?.message?.toLowerCase().includes("invalid currency") ||
       session.error?.message?.toLowerCase().includes("currency") ||
       session.error?.code === "parameter_invalid_empty"
     )) {
-      console.warn(`[StripePaymentProvider] Currency '${targetCurrency}' unsupported by Stripe account, falling back to USD`);
-      const usdRate = baseCurrency === "USD" ? 1.0 : await getExchangeRate("USD", baseCurrency);
-      const usdAmount = baseCurrency === "USD" ? Math.round(params.amount) : Math.max(100, Math.round(params.amount * usdRate));
+      console.warn(`[StripePaymentProvider] Currency '${finalCurrency}' unsupported by Stripe account, falling back to USD`);
+      finalCurrency = "usd";
+      rate = baseCurrency === "USD" ? 1.0 : await getExchangeRate("USD", baseCurrency);
+      finalAmount = baseCurrency === "USD" ? Math.round(params.amount) : Math.max(100, Math.round(params.amount * rate));
       response = await fetch("https://api.stripe.com/v1/checkout/sessions", {
         method: "POST",
         headers,
-        body: buildCheckoutBody("usd", usdAmount, usdRate).toString(),
+        body: buildCheckoutBody(finalCurrency, finalAmount, rate).toString(),
         signal: AbortSignal.timeout(15_000),
       });
       session = await response.json().catch(() => ({})) as any;
@@ -330,28 +340,25 @@ export class StripePaymentProvider implements IPaymentProvider {
       reference: params.reference,
       provider: "stripe",
       providerTransactionId: session.id,
+      chargedAmount: Number(session.amount_total ?? finalAmount),
+      chargedCurrency: (session.currency || finalCurrency).toUpperCase(),
+      providerAccountId: connection.accountId || null,
       raw: session,
     };
   }
 
   async verifyPayment(storeId: string, connection: DecryptedConnection, params: VerifyPaymentParams): Promise<VerifyPaymentResult> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) {
-      throw new Error("Stripe credentials not found.");
-    }
+    const authKey = this.requireVendorAccessToken(connection);
 
     const headers: Record<string, string> = {
       Authorization: `Bearer ${authKey}`,
     };
-    if (connection.accountId && !connection.accessToken) {
-      headers["Stripe-Account"] = connection.accountId;
-    }
 
-    // Try finding by Checkout Session ID first, or Search by client_reference_id
+    // Prefer server-stored providerTransactionId; only allow queryParams.session_id if verified against reference & storeId
     const sessionId = params.providerTransactionId || params.queryParams?.session_id;
 
     if (sessionId && sessionId.startsWith("cs_")) {
-      const response = await fetch(`https://api.stripe.com/v1/checkout/sessions/${sessionId}`, {
+      const response = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(sessionId)}`, {
         headers,
         signal: AbortSignal.timeout(15_000),
       });
@@ -360,40 +367,52 @@ export class StripePaymentProvider implements IPaymentProvider {
         throw new Error(session.error?.message || "Failed to retrieve Stripe session.");
       }
 
-      const isPaid = session.payment_status === "paid" || session.status === "complete";
+      const sessionRef = session.client_reference_id || session.metadata?.reference || "";
+      if (sessionRef !== params.reference) {
+        throw Object.assign(new Error("Stripe checkout session reference does not match transaction."), { statusCode: 400 });
+      }
+      if (session.metadata?.storeId && session.metadata.storeId !== storeId) {
+        throw Object.assign(new Error("Stripe checkout session store attribution mismatch."), { statusCode: 403 });
+      }
+
+      const isPaid = session.payment_status === "paid";
       return {
         success: isPaid,
-        reference: session.client_reference_id || params.reference,
+        reference: sessionRef,
         providerTransactionId: session.id,
         amount: Number(session.amount_total || 0),
         currency: (session.currency || "usd").toUpperCase(),
-        status: isPaid ? "paid" : session.payment_status || session.status,
+        status: isPaid ? "paid" : session.payment_status || session.status || "unpaid",
+        storeId: session.metadata?.storeId || null,
+        providerAccountId: connection.accountId || null,
         customerEmail: session.customer_details?.email || session.customer_email,
         paymentMethod: session.payment_method_types?.[0] || "card",
         raw: session,
       };
     }
 
-    // Fallback: search sessions with client_reference_id
-    const searchParams = new URLSearchParams({
-      limit: "5",
-    });
+    const searchParams = new URLSearchParams({ limit: "25" });
     const listRes = await fetch(`https://api.stripe.com/v1/checkout/sessions?${searchParams.toString()}`, {
       headers,
       signal: AbortSignal.timeout(15_000),
     });
     const list = await listRes.json().catch(() => ({})) as any;
     if (listRes.ok && Array.isArray(list.data)) {
-      const matched = list.data.find((s: any) => s.client_reference_id === params.reference);
+      const matched = list.data.find((s: any) => (s.client_reference_id || s.metadata?.reference) === params.reference);
       if (matched) {
-        const isPaid = matched.payment_status === "paid" || matched.status === "complete";
+        if (matched.metadata?.storeId && matched.metadata.storeId !== storeId) {
+          throw Object.assign(new Error("Stripe checkout session store attribution mismatch."), { statusCode: 403 });
+        }
+        const isPaid = matched.payment_status === "paid";
         return {
           success: isPaid,
-          reference: matched.client_reference_id || params.reference,
+          reference: matched.client_reference_id || matched.metadata?.reference || params.reference,
           providerTransactionId: matched.id,
           amount: Number(matched.amount_total || 0),
           currency: (matched.currency || "usd").toUpperCase(),
-          status: isPaid ? "paid" : matched.payment_status || matched.status,
+          status: isPaid ? "paid" : matched.payment_status || matched.status || "unpaid",
+          storeId: matched.metadata?.storeId || null,
+          providerAccountId: connection.accountId || null,
           customerEmail: matched.customer_details?.email || matched.customer_email,
           paymentMethod: matched.payment_method_types?.[0] || "card",
           raw: matched,
@@ -401,20 +420,16 @@ export class StripePaymentProvider implements IPaymentProvider {
       }
     }
 
-    throw new Error(`Could not find Stripe transaction with reference ${params.reference}`);
+    throw Object.assign(new Error(`Could not find Stripe transaction with reference ${params.reference}`), { statusCode: 404 });
   }
 
   async processRefund(storeId: string, connection: DecryptedConnection, params: RefundParams): Promise<RefundResult> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) throw new Error("Stripe credentials missing.");
+    const authKey = this.requireVendorAccessToken(connection);
 
     const headers: Record<string, string> = {
       Authorization: `Bearer ${authKey}`,
       "Content-Type": "application/x-www-form-urlencoded",
     };
-    if (connection.accountId && !connection.accessToken) {
-      headers["Stripe-Account"] = connection.accountId;
-    }
 
     const bodyParams = new URLSearchParams({
       amount: String(params.amount),
@@ -426,9 +441,11 @@ export class StripePaymentProvider implements IPaymentProvider {
     } else if (params.providerTransactionId?.startsWith("ch_")) {
       bodyParams.set("charge", params.providerTransactionId);
     } else if (params.providerTransactionId?.startsWith("cs_")) {
-      // Retrieve session to get payment intent
-      const sessRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${params.providerTransactionId}`, { headers });
-      const sess = await sessRes.json() as any;
+      const sessRes = await fetch(`https://api.stripe.com/v1/checkout/sessions/${encodeURIComponent(params.providerTransactionId)}`, {
+        headers,
+        signal: AbortSignal.timeout(15_000),
+      });
+      const sess = await sessRes.json().catch(() => ({})) as any;
       if (sess.payment_intent) {
         bodyParams.set("payment_intent", sess.payment_intent);
       }
@@ -460,37 +477,24 @@ export class StripePaymentProvider implements IPaymentProvider {
     rawBody: string,
     signature: string | undefined,
     headers: Record<string, string | string[] | undefined>,
-    secretOverride?: string
+    secretOrOptions?: string | WebhookVerificationOptions
   ): Promise<WebhookEventResult> {
-    const webhookSecret = secretOverride || this.getWebhookSecret();
-    if (!signature) {
-      throw new Error("Missing Stripe-Signature header.");
-    }
-    if (!webhookSecret) {
-      throw new Error("Stripe webhook secret is not configured.");
-    }
+    const opts: WebhookVerificationOptions =
+      typeof secretOrOptions === "string"
+        ? { secretOverride: secretOrOptions }
+        : (secretOrOptions ?? {});
 
-    // Validate signature
-    const sigElements = signature.split(",").reduce((acc, pair) => {
-      const [k, v] = pair.split("=");
-      if (k && v) acc[k.trim()] = v.trim();
-      return acc;
-    }, {} as Record<string, string>);
+    // Vendor webhooks MUST verify with a store-specific secret (never global platform secret fallback)
+    const webhookSecret = opts.secretOverride;
+    const verification = verifyStripeWebhookSignature(
+      rawBody,
+      signature,
+      webhookSecret,
+      opts.toleranceSeconds ?? DEFAULT_WEBHOOK_TOLERANCE_SECONDS
+    );
 
-    const timestamp = sigElements["t"];
-    const v1 = sigElements["v1"];
-
-    if (!timestamp || !v1) {
-      throw new Error("Malformed Stripe signature header.");
-    }
-
-    const signedPayload = `${timestamp}.${rawBody}`;
-    const expected = createHmac("sha256", webhookSecret).update(signedPayload).digest("hex");
-
-    const left = Buffer.from(expected, "hex");
-    const right = Buffer.from(v1, "hex");
-    if (left.length !== right.length || !timingSafeEqual(left, right)) {
-      throw new Error("Invalid Stripe webhook signature.");
+    if (!verification.valid) {
+      throw Object.assign(new Error(verification.error || "Invalid Stripe webhook signature."), { statusCode: 401 });
     }
 
     const event = JSON.parse(rawBody) as {
@@ -500,25 +504,38 @@ export class StripePaymentProvider implements IPaymentProvider {
       account?: string;
     };
 
-    const obj = event.data?.object ?? {};
-    let reference = obj.client_reference_id || obj.metadata?.reference;
-    let providerTransactionId = obj.id;
-    let status: "paid" | "failed" | "refunded" | "processing" = "processing";
-    let amount = Number(obj.amount_total || obj.amount || 0);
-    let currency = (obj.currency || "USD").toUpperCase();
+    if (opts.expectedAccountId && event.account && event.account !== opts.expectedAccountId) {
+      throw Object.assign(new Error("Stripe webhook account does not match store connection."), { statusCode: 403 });
+    }
 
-    if (event.type === "checkout.session.completed" || event.type === "payment_intent.succeeded") {
+    const obj = event.data?.object ?? {};
+    const reference = obj.client_reference_id || obj.metadata?.reference;
+    const providerTransactionId = obj.id;
+    let status: "paid" | "failed" | "refunded" | "processing" | "disputed" = "processing";
+    const amount = Number(obj.amount_total ?? obj.amount_received ?? obj.amount ?? 0);
+    const currency = (obj.currency || "USD").toUpperCase();
+
+    if (event.type === "checkout.session.completed") {
+      // Only treat Checkout Session as paid when Stripe confirms payment_status === 'paid'
+      status = obj.payment_status === "paid" ? "paid" : "processing";
+    } else if (event.type === "checkout.session.async_payment_succeeded" || event.type === "payment_intent.succeeded") {
       status = "paid";
-    } else if (event.type === "payment_intent.payment_failed" || event.type === "charge.failed") {
+    } else if (
+      event.type === "checkout.session.async_payment_failed" ||
+      event.type === "payment_intent.payment_failed" ||
+      event.type === "charge.failed"
+    ) {
       status = "failed";
     } else if (event.type === "charge.refunded") {
       status = "refunded";
+    } else if (event.type.startsWith("charge.dispute.")) {
+      status = "disputed";
     }
 
     return {
       handled: true,
       provider: "stripe",
-      eventId: event.id,
+      eventId: deriveDeterministicWebhookEventId("stripe", event.type, event.id, rawBody),
       eventType: event.type,
       reference,
       providerTransactionId,
@@ -526,12 +543,13 @@ export class StripePaymentProvider implements IPaymentProvider {
       amount,
       currency,
       storeId: obj.metadata?.storeId,
+      providerAccountId: event.account || null,
       raw: event,
     };
   }
 
   async disconnect(storeId: string, connection: DecryptedConnection): Promise<void> {
-    const clientSecret = this.getPlatformSecretKey();
+    const clientSecret = this.getConnectOAuthClientSecret();
     const clientId = this.getClientId();
     if (connection.accessToken && clientSecret && clientId && connection.accountId) {
       try {

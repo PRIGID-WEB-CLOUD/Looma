@@ -1,7 +1,8 @@
 import { Router, type IRouter, type Response } from "express";
 import { db, appSettingsTable } from "@workspace/db";
-import { and, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { decryptCredential, isEncryptedCredential } from "../services/credentialVault";
 
 const router: IRouter = Router();
 
@@ -15,19 +16,22 @@ async function getGoogleMapsApiKey(storeId?: string): Promise<string> {
   if (process.env.VITE_GOOGLE_MAPS_API_KEY?.trim()) {
     return process.env.VITE_GOOGLE_MAPS_API_KEY.trim();
   }
+  if (!storeId) {
+    return "";
+  }
   try {
-    const query = db
+    const rows = await db
       .select()
-      .from(appSettingsTable);
-    
-    const conditions = [inArray(appSettingsTable.key, ["google_maps_api_key", "google_maps_key"])];
-    if (storeId) {
-      conditions.push(inArray(appSettingsTable.storeId, [storeId, "global"]));
-    }
-    
-    const rows = await query.where(and(...conditions));
+      .from(appSettingsTable)
+      .where(and(
+        eq(appSettingsTable.storeId, storeId),
+        inArray(appSettingsTable.key, ["google_maps_api_key", "google_maps_key"])
+      ));
     const match = rows.find((r) => r.value && r.value.trim().length > 0);
-    if (match) return match.value.trim();
+    if (match) {
+      const raw = match.value.trim();
+      return isEncryptedCredential(raw) ? decryptCredential(raw).trim() : raw;
+    }
   } catch (err) {
     console.warn("Could not query appSettingsTable for google maps key", err);
   }

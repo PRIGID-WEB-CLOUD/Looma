@@ -43,7 +43,7 @@ import { Avatar } from './Avatar';
 import { GifPickerModal } from './GifPickerModal';
 import { VerifiedBadge } from './VerifiedBadge';
 
-const DEFAULT_CATEGORY: PostCategory = 'Journal';
+const DEFAULT_CATEGORY: PostCategory = 'General';
 
 export interface CreatePostExtra {
   videoUrl?: string;
@@ -64,6 +64,7 @@ interface CreatePostModalProps {
   open: boolean;
   profile: UserProfile;
   activeBusinessProfile?: BusinessProfile | null;
+  canPublishAsBusiness?: boolean;
   communityUsers?: UserProfile[];
   savedHashtags?: string[];
   categories?: string[];
@@ -82,20 +83,31 @@ export function CreatePostModal({
   open,
   profile,
   activeBusinessProfile = null,
+  canPublishAsBusiness = Boolean(activeBusinessProfile),
   communityUsers = [],
   savedHashtags = [],
-  categories = POST_CATEGORIES,
+  categories = [],
   voiceNotesEnabled = true,
   onSaveHashtag,
   onClose,
   onCreatePost,
 }: CreatePostModalProps) {
   const categoryOptions = useMemo(
-    () => mergeCategoryNames(categories, POST_CATEGORIES),
+    () => mergeCategoryNames(categories, []),
     [categories]
   );
   const [caption, setCaption] = useState('');
-  const [category, setCategory] = useState<PostCategory>(DEFAULT_CATEGORY);
+  const [category, setCategory] = useState<PostCategory>(
+    () => categoryOptions[0] || DEFAULT_CATEGORY
+  );
+
+  useEffect(() => {
+    if (categoryOptions.length > 0 && !categoryOptions.includes(category)) {
+      setCategory(categoryOptions[0]);
+    } else if (categoryOptions.length === 0 && category !== DEFAULT_CATEGORY) {
+      setCategory(DEFAULT_CATEGORY);
+    }
+  }, [category, categoryOptions]);
   const [imageUrl, setImageUrl] = useState('');
   const [videoUrl, setVideoUrl] = useState('');
   const [audioUrl, setAudioUrl] = useState('');
@@ -109,13 +121,20 @@ export function CreatePostModal({
   const [submitting, setSubmitting] = useState(false);
   const [gifPickerOpen, setGifPickerOpen] = useState(false);
   const [identitySwitchWarning, setIdentitySwitchWarning] = useState(false);
+  const [preferPersonalAuthor, setPreferPersonalAuthor] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevAuthorKeyRef = useRef<string>('');
 
-  const currentAuthorKey = activeBusinessProfile ? `biz:${activeBusinessProfile.id}` : `user:${profile.uid}`;
+  const eligibleBusinessAuthor =
+    canPublishAsBusiness && activeBusinessProfile ? activeBusinessProfile : null;
+  const activeBusinessAuthor =
+    eligibleBusinessAuthor && !preferPersonalAuthor ? eligibleBusinessAuthor : null;
+
+  const currentAuthorKey = activeBusinessAuthor ? `biz:${activeBusinessAuthor.id}` : `user:${profile.uid}`;
 
   useEffect(() => {
     if (!open) {
+      setPreferPersonalAuthor(false);
       prevAuthorKeyRef.current = currentAuthorKey;
       setIdentitySwitchWarning(false);
       return;
@@ -128,8 +147,6 @@ export function CreatePostModal({
     }
     prevAuthorKeyRef.current = currentAuthorKey;
   }, [audioUrl, caption, currentAuthorKey, imageUrl, open, videoUrl]);
-
-  const activeBusinessAuthor = activeBusinessProfile;
 
   const handleSelectGif = (gif: CuratedGif) => {
     setImageUrl(gif.url);
@@ -547,11 +564,45 @@ export function CreatePostModal({
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                       {activeBusinessAuthor
-                        ? `@${activeBusinessAuthor.slug}`
-                        : `@${profile.handle} · Public to Looma feed`}
+                        ? `@${activeBusinessAuthor.slug} · Business post`
+                        : `@${profile.handle} · Personal post`}
                     </p>
                   </div>
                 </div>
+
+                {eligibleBusinessAuthor && (
+                  <div
+                    role="group"
+                    aria-label="Posting identity"
+                    data-testid="post-identity-toggle"
+                    className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shrink-0"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={!preferPersonalAuthor}
+                      onClick={() => setPreferPersonalAuthor(false)}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        !preferPersonalAuthor
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      Business
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={preferPersonalAuthor}
+                      onClick={() => setPreferPersonalAuthor(true)}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        preferPersonalAuthor
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      Personal
+                    </button>
+                  </div>
+                )}
               </div>
 
               {identitySwitchWarning && (
@@ -586,36 +637,38 @@ export function CreatePostModal({
                 </div>
               )}
 
-              {/* Topic Category Picker */}
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-                  Topic Category
-                </p>
-                <div
-                  role="group"
-                  aria-label="Post category"
-                  className="flex flex-wrap gap-2"
-                >
-                  {categoryOptions.map((cat) => {
-                    const selected = category === cat;
-                    return (
-                      <button
-                        key={cat}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => setCategory(cat)}
-                        className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                          selected
-                            ? 'bg-blue-600 border-blue-600 text-white dark:bg-blue-500 dark:border-blue-500'
-                            : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        {cat}
-                      </button>
-                    );
-                  })}
+              {/* Topic Category Picker (shown once staff create categories) */}
+              {categoryOptions.length > 0 && (
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
+                    Topic Category
+                  </p>
+                  <div
+                    role="group"
+                    aria-label="Post category"
+                    className="flex flex-wrap gap-2"
+                  >
+                    {categoryOptions.map((cat) => {
+                      const selected = category === cat;
+                      return (
+                        <button
+                          key={cat}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => setCategory(cat)}
+                          className={`min-h-[40px] px-3.5 rounded-xl text-xs font-semibold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            selected
+                              ? 'bg-blue-600 border-blue-600 text-white dark:bg-blue-500 dark:border-blue-500'
+                              : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
+              )}
 
               {error && (
                 <div

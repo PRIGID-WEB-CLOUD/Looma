@@ -6,24 +6,50 @@ export type OrderStatus =
   | 'CONFIRMED'
   | 'SHIPPED'
   | 'DELIVERED'
-  | 'CANCELLED';
+  | 'CANCELLED'
+  | 'REFUNDED';
 export type PaymentMethod = 'card' | 'cod' | 'wallet';
 export type PaymentStatus = 'pending' | 'paid' | 'refunded';
-export type PaymentProviderId = 'stripe' | 'paystack' | 'flutterwave';
+export type PaymentProviderId = 'stripe' | 'paystack' | 'flutterwave' | 'loomapay';
 
 export interface CheckoutPaymentProviderOption {
   provider: PaymentProviderId;
   name: string;
   publishableKey: string | null;
+  iconUrl?: string | null;
+  logoUrl?: string | null;
   livemode: boolean;
 }
 
+export interface StoreCodPolicy {
+  enabled: boolean;
+  walletEnabled: boolean;
+  maxOrderCents: number;
+  maxPendingPerBuyer: number;
+  allowedCountries: string[];
+  expiryHours: number;
+  requireConfirmation: boolean;
+}
+
 export interface CheckoutPaymentConfig {
-  activeProvider: PaymentProviderId;
+  activeProvider: PaymentProviderId | null;
   publishableKey: string | null;
+  iconUrl?: string | null;
+  logoUrl?: string | null;
   livemode: boolean;
   activeProviders: CheckoutPaymentProviderOption[];
   currency: string;
+  codPolicy?: StoreCodPolicy;
+}
+
+export interface PendingPaymentVerification {
+  reference: string;
+  storeId: string;
+  storeName?: string;
+  queryParams?: Record<string, string>;
+  lastError?: string;
+  failedAtMs?: number;
+  attempts?: number;
 }
 
 export interface ProductVariant {
@@ -40,6 +66,7 @@ export interface MarketplaceStore {
   id: string;
   slug: string;
   name: string;
+  legalName?: string;
   tagline: string;
   ownerUid: string;
   ownerHandle: string;
@@ -53,6 +80,13 @@ export interface MarketplaceStore {
   country?: string;
   countryCode?: string;
   location?: string;
+  address?: string;
+  email?: string;
+  phone?: string;
+  taxId?: string;
+  supportEmail?: string;
+  supportPhone?: string;
+  refundPolicy?: string;
   verified: boolean;
   featured: boolean;
   createdAtMs: number;
@@ -83,6 +117,8 @@ export interface MarketplaceProduct {
   status: ProductStatus;
   featured: boolean;
   tag?: string;
+  sku?: string;
+  planPeriod?: 'monthly' | 'yearly' | 'lifetime' | string;
   variants?: ProductVariant[];
   createdAtMs: number;
   updatedAtMs: number;
@@ -92,6 +128,8 @@ export interface CartItem {
   productId: string;
   variantId?: string;
   variantLabel?: string;
+  sku?: string;
+  planPeriod?: 'monthly' | 'yearly' | 'lifetime' | string;
   storeId: string;
   storeName: string;
   title: string;
@@ -108,6 +146,8 @@ export interface OrderLineItem {
   priceCents: number;
   quantity: number;
   imageUrl: string;
+  sku?: string;
+  planPeriod?: 'monthly' | 'yearly' | 'lifetime' | string;
 }
 
 export type MarketplaceInboxRole = 'selling' | 'buying';
@@ -122,8 +162,15 @@ export interface MarketplaceOrder {
   buyerUid: string;
   buyerName: string;
   buyerEmail: string;
+  buyerPhone?: string;
   storeId: string;
   storeName: string;
+  storeLegalName?: string;
+  storeAddress?: string;
+  storeEmail?: string;
+  storePhone?: string;
+  storeTaxId?: string;
+  storeLogoUrl?: string;
   storeOwnerUid?: string;
   storeBusinessProfileId?: string;
   items: OrderLineItem[];
@@ -132,9 +179,13 @@ export interface MarketplaceOrder {
   totalCents: number;
   currency: string;
   paymentMethod: PaymentMethod;
+  paymentChannel?: 'card' | 'mobile_money' | 'cod' | 'wallet' | string;
+  paymentLast4?: string;
+  paymentBrand?: string;
   paymentStatus: PaymentStatus;
   paymentProvider?: PaymentProviderId | string;
   paymentReference?: string;
+  providerTransactionId?: string;
   status: OrderStatus;
   shippingName: string;
   shippingPhone: string;
@@ -144,6 +195,10 @@ export interface MarketplaceOrder {
   shippingCountryCode?: string;
   shippingState?: string;
   shippingPostalCode?: string;
+  supportEmail?: string;
+  supportPhone?: string;
+  refundPolicy?: string;
+  timeZone?: string;
   note: string;
   createdAtMs: number;
   updatedAtMs: number;
@@ -152,8 +207,7 @@ export interface MarketplaceOrder {
 export interface CommerceProxyStatus {
   configured: boolean;
   upstreamConfigured: boolean;
-  defaultStoreId: string | null;
-  hasPublishableKey: boolean;
+  ssoConfigured?: boolean;
   adminDashboardUrl: string | null;
 }
 

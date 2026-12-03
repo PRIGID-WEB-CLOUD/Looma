@@ -540,28 +540,44 @@ export function buildOrderConfirmationEmail(options: {
   storeUrl: string;
   storeId?: string;
   storeName?: string;
+  currency?: string;
+  paymentMethod?: string;
+  paymentReference?: string;
 }): { subject: string; text: string; html: string } {
   const storeName = options.storeName || getBranding(options.storeId).store_name;
+  const currency = (options.currency || "USD").toUpperCase();
+  const isOffline = options.paymentMethod === "cod" || options.paymentMethod === "wallet";
+  const paymentIntro = isOffline
+    ? options.paymentMethod === "cod"
+      ? "Your Cash on Delivery order has been recorded and sent to the seller for confirmation. Payment will be collected upon delivery."
+      : "Your Direct Invoice order has been recorded. The seller will confirm payment and shipping details shortly."
+    : "We have received your payment and are currently preparing your items.";
+  const totalLabel = isOffline ? "Amount Due:" : "Total Paid:";
+  const refHtml = options.paymentReference
+    ? `<p style="font-size:12px; color:#64748B; margin-top:4px;">Payment Reference: <strong style="font-family:monospace; color:#0F172A;">${options.paymentReference}</strong></p>`
+    : "";
+
   const subject = `${storeName} Order Confirmation #${options.orderId.slice(0, 8).toUpperCase()}`;
-  const text = `Dear ${options.customerName}, thank you for your order #${options.orderId} totaling $${options.total.toLocaleString()}. We are processing your items.`;
-  
+  const text = `Dear ${options.customerName}, thank you for your order #${options.orderId} totaling ${currency} ${options.total.toLocaleString()}. ${paymentIntro}`;
+
   const itemsHtml = options.items.map(item => `
     <tr>
       <td style="padding:10px 0; border-bottom:1px solid #F1F5F9; font-size:13px; color:#1E293B; font-weight:600;">${item.name}</td>
       <td style="padding:10px 0; border-bottom:1px solid #F1F5F9; font-size:13px; color:#64748B; text-align:center;">x${item.qty}</td>
-      <td style="padding:10px 0; border-bottom:1px solid #F1F5F9; font-size:13px; color:#0F172A; font-weight:700; text-align:right;">$${(item.price * item.qty).toLocaleString()}</td>
+      <td style="padding:10px 0; border-bottom:1px solid #F1F5F9; font-size:13px; color:#0F172A; font-weight:700; text-align:right;">${currency} ${(item.price * item.qty).toLocaleString()}</td>
     </tr>
   `).join("");
 
   const html = renderSystemEmail({
     title: `Order Confirmation #${options.orderId.slice(0, 8).toUpperCase()}`,
-    badge: "ORDER CONFIRMED",
-    preheader: `Thank you for your order of $${options.total.toLocaleString()}`,
+    badge: isOffline ? "ORDER RECEIVED" : "ORDER CONFIRMED",
+    preheader: `Thank you for your order of ${currency} ${options.total.toLocaleString()}`,
     storeId: options.storeId,
     storeName,
     contentHtml: `
       <p style="margin-top:0;">Dear ${options.customerName},</p>
-      <p>Thank you for your order with ${storeName}. We have received your payment and are currently preparing your items.</p>
+      <p>Thank you for your order with ${storeName}. ${paymentIntro}</p>
+      ${refHtml}
       
       <table width="100%" border="0" cellspacing="0" cellpadding="0" style="margin:20px 0; border-collapse:collapse;">
         <thead>
@@ -576,13 +592,13 @@ export function buildOrderConfirmationEmail(options: {
         </tbody>
         <tfoot>
           <tr>
-            <td colspan="2" align="right" style="padding:12px 0; font-size:14px; font-weight:700; color:#0F172A;">Total Paid:</td>
-            <td align="right" style="padding:12px 0; font-size:16px; font-weight:800; color:#0F172A;">$${options.total.toLocaleString()}</td>
+            <td colspan="2" align="right" style="padding:12px 0; font-size:14px; font-weight:700; color:#0F172A;">${totalLabel}</td>
+            <td align="right" style="padding:12px 0; font-size:16px; font-weight:800; color:#0F172A;">${currency} ${options.total.toLocaleString()}</td>
           </tr>
         </tfoot>
       </table>
     `,
-    actionButton: { text: "View Order History", url: `${options.storeUrl}/account/orders` },
+    actionButton: { text: "View Order History", url: `${options.storeUrl}/marketplace` },
   });
 
   return { subject, text, html };
@@ -615,9 +631,51 @@ export function buildOrderStatusUpdateEmail(options: {
         <span style="font-size:20px; font-weight:800; color:#0F172A; text-transform:uppercase;">${options.status}</span>
       </div>
 
-      <p>You can review your complete order details anytime in your private account portal.</p>
+      <p>You can review your complete order details anytime in your account portal.</p>
     `,
-    actionButton: { text: "Track Order Status", url: `${options.storeUrl}/account/orders` },
+    actionButton: { text: "Track Order Status", url: `${options.storeUrl}/marketplace` },
+  });
+
+  return { subject, text, html };
+}
+
+export function buildOrderRefundEmail(options: {
+  orderId: string;
+  customerName: string;
+  refundAmountCents: number;
+  currency: string;
+  reason?: string;
+  isPartial?: boolean;
+  refundReference?: string;
+  storeUrl: string;
+  storeId?: string;
+  storeName?: string;
+}): { subject: string; text: string; html: string } {
+  const storeName = options.storeName || getBranding(options.storeId).store_name;
+  const currency = (options.currency || "USD").toUpperCase();
+  const formattedAmount = `${currency} ${(options.refundAmountCents / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const kindLabel = options.isPartial ? "Partial Refund" : "Full Refund";
+  const subject = `${storeName} ${kindLabel} Issued — Order #${options.orderId.slice(0, 8).toUpperCase()}`;
+  const text = `Dear ${options.customerName}, a ${kindLabel.toLowerCase()} of ${formattedAmount} has been issued for your order #${options.orderId}.${options.reason ? ` Reason: ${options.reason}.` : ""} Funds typically appear back on your original payment method within 3–10 business days.`;
+
+  const html = renderSystemEmail({
+    title: `${kindLabel} Processed`,
+    badge: "REFUND ISSUED",
+    preheader: `${formattedAmount} refunded for order #${options.orderId.slice(0, 8).toUpperCase()}`,
+    storeId: options.storeId,
+    storeName,
+    contentHtml: `
+      <p style="margin-top:0;">Dear ${options.customerName},</p>
+      <p>A <strong>${kindLabel.toLowerCase()}</strong> has been processed for your order <strong>#${options.orderId.slice(0, 8).toUpperCase()}</strong> with ${storeName}.</p>
+      <div style="text-align:center; margin:20px 0; background-color:#F8FAFC; border:1px solid #CBD5E1; border-radius:12px; padding:16px;">
+        <span style="font-size:11px; font-weight:700; letter-spacing:2px; text-transform:uppercase; color:#64748B; display:block; margin-bottom:4px;">Refund Amount</span>
+        <span style="font-size:22px; font-weight:800; color:#0F172A;">${formattedAmount}</span>
+        ${options.refundReference ? `<span style="display:block; margin-top:6px; font-size:11px; font-family:monospace; color:#64748B;">Ref: ${options.refundReference}</span>` : ""}
+      </div>
+      ${options.reason ? `<p><strong>Reason:</strong> ${options.reason}</p>` : ""}
+      <p>Depending on your card issuer or payment provider, funds typically settle back to your original payment method within 3–10 business days.</p>
+    `,
+    actionButton: { text: "View Orders", url: `${options.storeUrl}/marketplace` },
   });
 
   return { subject, text, html };

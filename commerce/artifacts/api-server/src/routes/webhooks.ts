@@ -5,8 +5,23 @@ import { addEvent } from "./channels";
 import { eventBus } from "../lib/eventBus";
 import { logger } from "../lib/logger";
 import { eq, sql } from "drizzle-orm";
+import { verifyMetaHubSignature } from "../services/externalWebhookSecurity";
 
 const router = Router();
+
+function requireMetaWebhookSignature(req: any, res: any, next: any) {
+  const rawBody = req.rawBody ?? JSON.stringify(req.body ?? {});
+  const appSecret = process.env.META_APP_SECRET || process.env.FACEBOOK_APP_SECRET;
+  const result = verifyMetaHubSignature(rawBody, req.get("x-hub-signature-256"), appSecret);
+  if (!result.valid) {
+    logger.warn({ reason: result.reason, path: req.path }, "Meta webhook signature verification failed");
+    return res.status(401).json({
+      error: result.reason || "Invalid Meta webhook signature.",
+      code: "INVALID_WEBHOOK_SIGNATURE",
+    });
+  }
+  return next();
+}
 
 // Helper to resolve storeId from recipientId (Page ID, WABA ID, etc)
 async function resolveStoreIdFromRecipient(recipientId: string): Promise<string | null> {
@@ -31,16 +46,18 @@ async function handleMetaVerify(req: any, res: any, channelName: string) {
   logger.info({ mode, token, challenge, channelName }, "Meta Webhook verification requested");
 
   if (mode === "subscribe") {
-    // Read the expected token from environment variable, falling back to "Luxe"
-    const expectedToken = process.env.META_WEBHOOK_VERIFY_TOKEN || "Luxe";
+    const expectedToken = (process.env.META_WEBHOOK_VERIFY_TOKEN || "").trim();
+    if (!expectedToken) {
+      logger.warn({ channelName }, "Meta Webhook verification rejected: META_WEBHOOK_VERIFY_TOKEN not configured");
+      return res.status(503).send("Webhook verification token is not configured");
+    }
 
     // Strictly validate the verify token
     if (token === expectedToken) {
-      // Note: verification event is logged without storeId because we don't know the store yet during GET verification
       res.set("Content-Type", "text/plain");
-      return res.status(200).send(String(challenge));
+      return res.status(200).send(String(challenge ?? ""));
     } else {
-      logger.warn({ received: token, expected: expectedToken }, "Meta Webhook verification token mismatch");
+      logger.warn({ channelName }, "Meta Webhook verification token mismatch");
     }
   }
   return res.status(403).send("Forbidden: Verification failed due to token mismatch");
@@ -313,50 +330,50 @@ async function processInstagramWebhook(payload: any) {
   }
 }
 
-// POST Event endpoints
-router.post("/webhooks/whatsapp", async (req, res) => {
+// POST Event endpoints — all require valid X-Hub-Signature-256
+router.post("/webhooks/whatsapp", requireMetaWebhookSignature, async (req, res) => {
   const payload = req.body;
-  logger.info({ payload }, "WhatsApp Webhook Payload Received");
+  logger.info({ entryCount: payload?.entry?.length ?? 0 }, "WhatsApp Webhook Payload Received");
 
   try {
     await processWhatsAppWebhook(payload);
     return res.status(200).json({ ok: true });
   } catch (err) {
     logger.error({ err }, "Error processing WhatsApp webhook");
-    return res.status(500).json({ error: String(err) });
+    return res.status(500).json({ error: "Failed to process WhatsApp webhook." });
   }
 });
 
-router.post("/webhooks/facebook", async (req, res) => {
+router.post("/webhooks/facebook", requireMetaWebhookSignature, async (req, res) => {
   const payload = req.body;
-  logger.info({ payload }, "Facebook Webhook Payload Received");
+  logger.info({ entryCount: payload?.entry?.length ?? 0 }, "Facebook Webhook Payload Received");
 
   try {
     await processFacebookWebhook(payload);
     return res.status(200).json({ ok: true });
   } catch (err) {
     logger.error({ err }, "Error processing Facebook webhook");
-    return res.status(500).json({ error: String(err) });
+    return res.status(500).json({ error: "Failed to process Facebook webhook." });
   }
 });
 
-router.post("/webhooks/instagram", async (req, res) => {
+router.post("/webhooks/instagram", requireMetaWebhookSignature, async (req, res) => {
   const payload = req.body;
-  logger.info({ payload }, "Instagram Webhook Payload Received");
+  logger.info({ entryCount: payload?.entry?.length ?? 0 }, "Instagram Webhook Payload Received");
 
   try {
     await processInstagramWebhook(payload);
     return res.status(200).json({ ok: true });
   } catch (err) {
     logger.error({ err }, "Error processing Instagram webhook");
-    return res.status(500).json({ error: String(err) });
+    return res.status(500).json({ error: "Failed to process Instagram webhook." });
   }
 });
 
 // POST Commerce/Catalog Webhook endpoint
-router.post("/webhooks/commerce", async (req, res) => {
+router.post("/webhooks/commerce", requireMetaWebhookSignature, async (req, res) => {
   const payload = req.body;
-  logger.info({ payload }, "Meta Commerce Webhook Payload Received");
+  logger.info({ entryCount: payload?.entry?.length ?? 0 }, "Meta Commerce Webhook Payload Received");
 
   try {
     const entry = payload?.entry?.[0];
@@ -383,14 +400,14 @@ router.post("/webhooks/commerce", async (req, res) => {
     return res.status(200).json({ ok: true });
   } catch (err) {
     logger.error({ err }, "Error processing Commerce webhook");
-    return res.status(500).json({ error: String(err) });
+    return res.status(500).json({ error: "Failed to process Commerce webhook." });
   }
 });
 
 // POST Ads Webhook endpoint
-router.post("/webhooks/ads", async (req, res) => {
+router.post("/webhooks/ads", requireMetaWebhookSignature, async (req, res) => {
   const payload = req.body;
-  logger.info({ payload }, "Meta Ads Webhook Payload Received");
+  logger.info({ entryCount: payload?.entry?.length ?? 0 }, "Meta Ads Webhook Payload Received");
 
   try {
     const entry = payload?.entry?.[0];
@@ -416,12 +433,12 @@ router.post("/webhooks/ads", async (req, res) => {
     return res.status(200).json({ ok: true });
   } catch (err) {
     logger.error({ err }, "Error processing Ads webhook");
-    return res.status(500).json({ error: String(err) });
+    return res.status(500).json({ error: "Failed to process Ads webhook." });
   }
 });
 
 // A unified catch-all endpoint for any Meta webhook integration
-router.post("/webhooks/meta", async (req, res) => {
+router.post("/webhooks/meta", requireMetaWebhookSignature, async (req, res) => {
   const payload = req.body;
   const objectType = payload?.object;
 
@@ -443,7 +460,7 @@ router.post("/webhooks/meta", async (req, res) => {
     }
   } catch (err: any) {
     logger.error({ err: err.message, stack: err.stack }, "Error processing unified Meta webhook");
-    return res.status(500).json({ error: String(err.message || err) });
+    return res.status(500).json({ error: "Failed to process Meta webhook." });
   }
 });
 

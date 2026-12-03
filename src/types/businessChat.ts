@@ -28,6 +28,8 @@ export interface BusinessChatThread {
   customerName: string;
   customerAvatar: string;
   customerHandle: string;
+  customerType?: 'personal' | 'business';
+  customerBusinessProfileId?: string;
   participantIds: string[];
   status: BusinessChatStatus;
   labels: string[];

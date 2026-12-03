@@ -5,7 +5,6 @@ import {
   Mic,
   MicOff,
   MonitorUp,
-  Phone,
   PhoneOff,
   RotateCcw,
   Users,
@@ -20,9 +19,12 @@ import type { CallParticipant, CallSession, UserProfile } from '../types/social'
 import {
   collectPendingRemoteTrackSubscriptions,
   extractCallsErrorMessage,
+  formatCallDuration,
   formatRenegotiatePayload,
   formatSubscribeTracksPayload,
   formatTracksClosePayload,
+  resolveCallStageLayout,
+  resolveCallStatusPresentation,
   validateIceServersConfig,
 } from '../utils/callsLogic';
 import { Avatar } from './Avatar';
@@ -442,11 +444,13 @@ export function CallRoomModal({
         const idToken = await currentUser.getIdToken();
         if (cancelled) return;
 
+        const { getActiveProfileHeaders } = await import('../services/activeProfileHeaders');
         const res = await fetch('/api/calls/sessions/new', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${idToken}`,
             'Content-Type': 'application/json',
+            ...getActiveProfileHeaders(),
           },
           body: JSON.stringify({ callId, idempotencyKey }),
         });
@@ -1052,29 +1056,24 @@ export function CallRoomModal({
     (p) => p.uid !== profile.uid
   );
 
-  const statusMeta =
-    session.status === 'active' && cfStatus === 'connected'
-      ? { dot: 'bg-emerald-400', textColor: 'text-emerald-400', label: 'Live Call' }
-      : session.status === 'ringing'
-        ? { dot: 'bg-amber-400', textColor: 'text-amber-300', label: 'Ringing / Calling...' }
-        : cfStatus === 'reconnecting'
-          ? { dot: 'bg-amber-400', textColor: 'text-amber-300', label: 'Reconnecting...' }
-          : cfStatus === 'error'
-            ? { dot: 'bg-rose-500', textColor: 'text-rose-400', label: 'Connection Error' }
-            : { dot: 'bg-blue-400', textColor: 'text-blue-300', label: 'Connecting...' };
+  const stageLayout = resolveCallStageLayout(remoteParticipants.length);
+  const statusMeta = resolveCallStatusPresentation({
+    sessionStatus: session.status || 'active',
+    cfStatus,
+  });
 
   const getPeerStatusText = (peer: CallParticipant) =>
     peer.connectionState === 'declined'
       ? 'Declined call'
       : peer.connectionState === 'left'
-        ? 'Left the room'
+        ? 'Left call'
         : peer.connectionState === 'invited'
-          ? 'Ringing / Invited...'
-            : peer.isScreenSharing
-              ? 'Sharing screen'
-              : peer.isMuted
-                ? 'Joined · Muted'
-                : 'Joined · Live audio';
+          ? 'Ringing...'
+          : peer.isScreenSharing
+            ? 'Sharing screen'
+            : peer.isMuted
+              ? 'Muted'
+              : 'Audio active';
 
   const verifiedSet = useMemo(() => {
     const ids = new Set(verifiedUserIds);
@@ -1087,25 +1086,38 @@ export function CallRoomModal({
       (session.isVideoOff || isUsingFallbackStream) && !session.isScreenSharing;
     return (
       <div
-        className={`relative rounded-3xl bg-slate-900 border border-white/15 overflow-hidden shadow-2xl flex flex-col items-center justify-center ${className}`}
+        className={`relative rounded-2xl bg-[#0D121D] border border-white/[0.08] overflow-hidden flex flex-col items-center justify-center ${className}`}
       >
         {showAvatarPlaceholder ? (
-          <div className="flex flex-col items-center justify-center gap-2.5 p-4 text-center">
+          <div
+            className={`flex flex-col items-center justify-center text-center ${
+              isCompact ? 'pb-4' : 'gap-3 p-6'
+            }`}
+          >
             <Avatar
               src={profile.avatarUrl}
               name={profile.displayName}
-              size={isCompact ? 'md' : 'xl'}
+              size={isCompact ? 'sm' : 'xl'}
             />
             {!isCompact && (
-              <div>
-                <p className="font-display text-base font-bold text-white inline-flex items-center justify-center gap-1.5 max-w-full">
+              <div className="flex flex-col items-center gap-1 max-w-xs">
+                <p className="font-display text-base font-semibold text-white inline-flex items-center justify-center gap-1.5 max-w-full">
                   <span className="truncate">{profile.displayName} (You)</span>
                   {verifiedSet.has(profile.uid) && <VerifiedBadge size={14} />}
                 </p>
-                <p className="text-xs text-slate-400 mt-1">
-                  {isUsingFallbackStream
-                    ? 'Camera unavailable — silent stream active'
-                    : 'Camera turned off'}
+                <p className="text-xs text-slate-400 inline-flex items-center justify-center gap-1.5 flex-wrap">
+                  {session.isMuted ? (
+                    <MicOff className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                  )}
+                  <span>
+                    {isUsingFallbackStream
+                      ? 'Camera unavailable'
+                      : 'Camera off'}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>{session.isMuted ? 'Muted' : 'Mic active'}</span>
                 </p>
               </div>
             )}
@@ -1122,31 +1134,33 @@ export function CallRoomModal({
           />
         )}
 
-        <div
-          className={`absolute ${
-            isCompact
-              ? 'bottom-2 left-2 right-2 px-2.5 py-1.5 rounded-xl text-[11px]'
-              : 'bottom-3 left-3 right-3 px-3.5 py-2 rounded-2xl text-xs'
-          } flex items-center justify-between gap-2 bg-black/65 backdrop-blur-md border border-white/10`}
-        >
-          <span className="font-semibold inline-flex items-center gap-1 min-w-0">
-            <span className="truncate">
-              {isCompact ? 'You' : `${profile.displayName} (You)`}
-              {session.isScreenSharing ? ' · Screen' : ''}
+        {(!showAvatarPlaceholder || isCompact) && (
+          <div
+            className={`absolute ${
+              isCompact
+                ? 'bottom-1.5 left-1.5 px-2 py-0.5 rounded-md text-[10px]'
+                : 'bottom-3.5 left-3.5 px-3 py-1.5 rounded-xl text-xs'
+            } max-w-[calc(100%-1rem)] inline-flex items-center gap-1.5 bg-black/65 backdrop-blur-md text-white`}
+          >
+            <span className="font-medium inline-flex items-center gap-1 min-w-0">
+              <span className="truncate">
+                {isCompact ? 'You' : `${profile.displayName} (You)`}
+                {session.isScreenSharing ? ' · Screen' : ''}
+              </span>
+              {verifiedSet.has(profile.uid) && <VerifiedBadge size={11} />}
             </span>
-            {verifiedSet.has(profile.uid) && <VerifiedBadge size={12} />}
-          </span>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {session.isMuted ? (
-              <MicOff className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
-            ) : (
-              <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-            )}
-            {session.isVideoOff && (
-              <VideoOff className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
-            )}
+            <span className="inline-flex items-center gap-1 shrink-0">
+              {session.isMuted ? (
+                <MicOff className="w-3 h-3 text-rose-400" aria-hidden="true" />
+              ) : (
+                <Mic className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+              )}
+              {!isCompact && session.isVideoOff && (
+                <VideoOff className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+              )}
+            </span>
           </div>
-        </div>
+        )}
       </div>
     );
   };
@@ -1163,25 +1177,34 @@ export function CallRoomModal({
     return (
       <div
         key={peer.uid}
-        className={`relative rounded-3xl bg-slate-900 border border-white/15 overflow-hidden shadow-2xl flex flex-col items-center justify-center ${className}`}
+        className={`relative rounded-2xl bg-[#0D121D] border border-white/[0.08] overflow-hidden flex flex-col items-center justify-center ${className}`}
       >
         {remoteStream && hasRemoteVideo ? (
           <RemoteVideoPlayer stream={remoteStream} muted={isSpeakerMuted} />
         ) : (
-          <div className="flex flex-col items-center justify-center gap-2.5 p-4 text-center">
+          <div
+            className={`flex flex-col items-center justify-center text-center ${
+              isCompact ? 'pb-4' : 'gap-3 p-6'
+            }`}
+          >
             <Avatar
               src={peer.avatar}
               name={peer.name}
-              size={isCompact ? 'md' : 'xl'}
+              size={isCompact ? 'sm' : 'xl'}
             />
             {!isCompact && (
-              <div>
-                <p className="font-display text-base font-bold text-white inline-flex items-center justify-center gap-1.5 max-w-full">
+              <div className="flex flex-col items-center gap-1 max-w-xs">
+                <p className="font-display text-base font-semibold text-white inline-flex items-center justify-center gap-1.5 max-w-full">
                   <span className="truncate">{peer.name}</span>
                   {verifiedSet.has(peer.uid) && <VerifiedBadge size={14} />}
                 </p>
-                <p className="text-xs text-slate-400 mt-1">
-                  {getPeerStatusText(peer)}
+                <p className="text-xs text-slate-400 inline-flex items-center justify-center gap-1.5">
+                  {peer.isMuted ? (
+                    <MicOff className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                  )}
+                  <span>{getPeerStatusText(peer)}</span>
                 </p>
               </div>
             )}
@@ -1194,25 +1217,27 @@ export function CallRoomModal({
             <RemoteAudioPlayer stream={remoteStream} muted={isSpeakerMuted} />
           )}
 
-        <div
-          className={`absolute ${
-            isCompact
-              ? 'bottom-2 left-2 right-2 px-2.5 py-1.5 rounded-xl text-[11px]'
-              : 'bottom-3 left-3 right-3 px-3.5 py-2 rounded-2xl text-xs'
-          } flex items-center justify-between gap-2 bg-black/65 backdrop-blur-md border border-white/10`}
-        >
-          <span className="font-semibold inline-flex items-center gap-1 min-w-0">
-            <span className="truncate">{peer.name}</span>
-            {verifiedSet.has(peer.uid) && <VerifiedBadge size={12} />}
-          </span>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {peer.isMuted ? (
-              <MicOff className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
-            ) : (
-              <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-            )}
+        {(hasRemoteVideo || isCompact) && (
+          <div
+            className={`absolute ${
+              isCompact
+                ? 'bottom-1.5 left-1.5 px-2 py-0.5 rounded-md text-[10px]'
+                : 'bottom-3.5 left-3.5 px-3 py-1.5 rounded-xl text-xs'
+            } max-w-[calc(100%-1rem)] inline-flex items-center gap-1.5 bg-black/65 backdrop-blur-md text-white`}
+          >
+            <span className="font-medium inline-flex items-center gap-1 min-w-0">
+              <span className="truncate">{peer.name}</span>
+              {verifiedSet.has(peer.uid) && <VerifiedBadge size={11} />}
+            </span>
+            <span className="inline-flex items-center shrink-0">
+              {peer.isMuted ? (
+                <MicOff className="w-3 h-3 text-rose-400" aria-hidden="true" />
+              ) : (
+                <Mic className="w-3 h-3 text-emerald-400" aria-hidden="true" />
+              )}
+            </span>
           </div>
-        </div>
+        )}
       </div>
     );
   };
@@ -1228,41 +1253,42 @@ export function CallRoomModal({
       }
       data-testid="call-room-modal"
       data-call-mode={session.isAudioOnly ? 'audio' : 'video'}
-      className="fixed inset-0 z-50 h-[100dvh] w-screen bg-slate-950 text-white flex flex-col overflow-hidden"
+      className="fixed inset-0 z-50 h-[100dvh] w-screen bg-[#07090F] text-white flex flex-col overflow-hidden select-none looma-stage-enter"
     >
-      {/* Top Studio Header */}
-      <header className="h-16 px-4 sm:px-6 border-b border-white/10 flex items-center justify-between gap-3 shrink-0 bg-slate-950/90 backdrop-blur-md">
-        <div className="flex items-center gap-3 min-w-0">
-          <div
-            className={`w-10 h-10 rounded-2xl border flex items-center justify-center shrink-0 ${
-              session.isAudioOnly
-                ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
-                : 'bg-blue-500/15 text-blue-400 border-blue-500/30'
-            }`}
-          >
-            {session.isAudioOnly ? (
-              <Phone className="w-5 h-5" aria-hidden="true" />
-            ) : (
-              <Video className="w-5 h-5" aria-hidden="true" />
-            )}
-          </div>
-          <div className="min-w-0">
-            <h2 className="font-display text-sm sm:text-base font-bold text-white truncate">
-              {session.title}
-            </h2>
-            <p className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
-              <span
-                data-testid="calls-connection-status"
-                className={`inline-flex items-center gap-1.5 font-medium ${statusMeta.textColor}`}
-              >
-                <span className={`w-2 h-2 rounded-full ${statusMeta.dot}`} />
-                <span>{statusMeta.label}</span>
-              </span>
-              <span aria-hidden="true">·</span>
-              <span className="tabular-nums font-mono text-slate-200">
-                {formatDuration(elapsedSec)}
-              </span>
-            </p>
+      {/* Subtle Ambient Studio Glow */}
+      <div
+        aria-hidden="true"
+        className={`pointer-events-none absolute inset-0 ${
+          session.isAudioOnly
+            ? 'bg-[radial-gradient(ellipse_at_top,_rgba(16,185,129,0.08),transparent_60%)]'
+            : 'bg-[radial-gradient(ellipse_at_top,_rgba(37,99,235,0.08),transparent_60%)]'
+        }`}
+      />
+
+      {/* Minimal Studio Top Bar */}
+      <header className="relative z-20 h-16 px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0">
+        <div className="min-w-0 flex flex-col justify-center">
+          <h2 className="font-display text-sm sm:text-base font-semibold tracking-tight text-white truncate">
+            {session.title}
+          </h2>
+          <div className="flex items-center gap-2 text-xs text-slate-400 whitespace-nowrap">
+            <span>{session.isAudioOnly ? 'Voice Call' : 'Video Call'}</span>
+            <span aria-hidden="true">·</span>
+            <span
+              data-testid="calls-connection-status"
+              className={`inline-flex items-center gap-1.5 font-medium ${statusMeta.textColor}`}
+            >
+              {(statusMeta.tone === 'live' ||
+                statusMeta.tone === 'reconnecting' ||
+                statusMeta.tone === 'error') && (
+                <span className={`w-1.5 h-1.5 rounded-full ${statusMeta.dotColor}`} />
+              )}
+              <span>{statusMeta.label}</span>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums font-mono text-slate-200">
+              {formatCallDuration(elapsedSec)}
+            </span>
           </div>
         </div>
 
@@ -1271,44 +1297,50 @@ export function CallRoomModal({
           onClick={() => setShowParticipantsDrawer((v) => !v)}
           aria-expanded={showParticipantsDrawer}
           aria-label="Toggle call participants list"
-          className="min-h-[44px] px-3.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/10 text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors shrink-0"
+          className={`min-h-[40px] px-3.5 rounded-xl border text-xs font-medium inline-flex items-center gap-2 cursor-pointer transition-colors shrink-0 whitespace-nowrap ${
+            showParticipantsDrawer
+              ? 'bg-blue-600/20 border-blue-500/40 text-blue-200'
+              : 'bg-white/[0.05] hover:bg-white/[0.1] border-white/[0.08] text-slate-200'
+          }`}
         >
-          <Users className="w-4 h-4 text-blue-400" aria-hidden="true" />
-          <span className="tabular-nums">{session.participants.length} in call</span>
+          <Users className="w-4 h-4 text-slate-300" aria-hidden="true" />
+          <span className="tabular-nums">
+            {session.participants.length} {session.participants.length === 1 ? 'person' : 'people'}
+          </span>
         </button>
       </header>
 
-      <div className="flex-1 min-h-0 flex overflow-hidden relative">
+      <div className="relative z-10 flex-1 min-h-0 flex overflow-hidden">
         <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-          {/* Honest Error & Hardware Banners (No Overlapping Over Controls) */}
+          {/* Connection & Hardware Notices */}
           {(cfError || cameraError) && (
-            <div className="px-4 sm:px-6 pt-3 space-y-2 max-w-5xl mx-auto w-full shrink-0">
+            <div className="px-3 sm:px-6 pb-2.5 space-y-1.5 max-w-4xl mx-auto w-full shrink-0">
               {cfError && (
                 <div
                   role="alert"
                   data-testid="calls-error-banner"
-                  className="px-4 py-2.5 rounded-2xl bg-rose-950/85 border border-rose-500/40 text-xs text-rose-100 flex flex-wrap items-center justify-between gap-2"
+                  className="px-3.5 py-2 rounded-xl bg-rose-950/75 border border-rose-500/30 text-xs text-rose-100 flex items-center justify-between gap-2.5 backdrop-blur-md"
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" aria-hidden="true" />
-                    <span>{cfError}</span>
+                    <span className="leading-snug">{cfError}</span>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     {cfStatus === 'error' && (
                       <button
                         type="button"
                         onClick={() => setRetryNonce((n) => n + 1)}
-                        className="min-h-[34px] px-3 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                        className="min-h-[32px] px-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors whitespace-nowrap"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Retry Connection</span>
+                        <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                        <span>Retry</span>
                       </button>
                     )}
                     <button
                       type="button"
                       onClick={() => setCfError(null)}
                       aria-label="Dismiss connection notice"
-                      className="min-h-[34px] min-w-[34px] rounded-xl bg-white/10 hover:bg-white/20 text-rose-100 flex items-center justify-center cursor-pointer"
+                      className="min-h-[32px] min-w-[32px] rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-rose-100 flex items-center justify-center cursor-pointer transition-colors"
                     >
                       <X className="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
@@ -1317,13 +1349,13 @@ export function CallRoomModal({
               )}
 
               {cameraError && (
-                <div className="px-4 py-2.5 rounded-2xl bg-amber-950/70 border border-amber-500/40 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
-                  <span className="truncate">{cameraError}</span>
+                <div className="px-3.5 py-2 rounded-xl bg-amber-950/55 border border-amber-500/25 text-xs text-amber-100 flex items-center justify-between gap-2.5 backdrop-blur-md">
+                  <span className="leading-snug min-w-0">{cameraError}</span>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={handleRetryHardware}
-                      className="min-h-[34px] px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-semibold cursor-pointer text-xs"
+                      className="min-h-[32px] px-2.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/35 text-amber-200 font-semibold cursor-pointer text-xs transition-colors whitespace-nowrap"
                     >
                       Retry Hardware
                     </button>
@@ -1331,7 +1363,7 @@ export function CallRoomModal({
                       type="button"
                       onClick={() => setCameraError(null)}
                       aria-label="Dismiss hardware notice"
-                      className="min-h-[34px] min-w-[34px] rounded-xl bg-white/10 hover:bg-white/20 text-amber-100 flex items-center justify-center cursor-pointer"
+                      className="min-h-[32px] min-w-[32px] rounded-lg bg-white/[0.07] hover:bg-white/[0.14] text-amber-100 flex items-center justify-center cursor-pointer transition-colors"
                     >
                       <X className="w-3.5 h-3.5" aria-hidden="true" />
                     </button>
@@ -1341,195 +1373,199 @@ export function CallRoomModal({
             </div>
           )}
 
-          {/* Main Stage: Distinct Audio Call Studio vs Adaptive Video Call Stage */}
+          {/* Main Stage */}
           {session.isAudioOnly ? (
             <main
               data-testid="audio-call-stage"
-              className="flex-1 min-h-0 flex flex-col items-center justify-center p-6 sm:p-10 overflow-y-auto relative"
+              className="flex-1 min-h-0 flex flex-col items-center justify-center px-6 py-8 overflow-y-auto relative"
             >
-          {/* Always mount hidden audio tracks for every remote participant */}
-          {remoteParticipants.map((peer) => {
-            const remoteStream = remoteStreams[peer.uid];
-            if (!remoteStream || remoteStream.getAudioTracks().length === 0) {
-              return null;
-            }
-            return (
-              <RemoteAudioPlayer
-                key={`audio-${peer.uid}`}
-                stream={remoteStream}
-                muted={isSpeakerMuted}
-              />
-            );
-          })}
+              {/* Mount hidden audio tracks for every remote participant */}
+              {remoteParticipants.map((peer) => {
+                const remoteStream = remoteStreams[peer.uid];
+                if (!remoteStream || remoteStream.getAudioTracks().length === 0) {
+                  return null;
+                }
+                return (
+                  <RemoteAudioPlayer
+                    key={`audio-${peer.uid}`}
+                    stream={remoteStream}
+                    muted={isSpeakerMuted}
+                  />
+                );
+              })}
 
-          {remoteParticipants.length <= 1 ? (() => {
-            const primaryPartner = remoteParticipants[0];
-            const focalName = primaryPartner ? primaryPartner.name : session.title;
-            const focalAvatar = primaryPartner
-              ? primaryPartner.avatar
-              : profile.avatarUrl;
-            const focalStatus = primaryPartner
-              ? getPeerStatusText(primaryPartner)
-              : isUsingFallbackStream
-                ? 'Microphone unavailable — waiting for others'
-                : session.isMuted
-                  ? 'Microphone muted · Waiting for partner'
-                  : 'Voice ready · Waiting for partner';
+              {stageLayout !== 'grid' ? (() => {
+                const primaryPartner = remoteParticipants[0];
+                const focalName = primaryPartner ? primaryPartner.name : session.title;
+                const focalAvatar = primaryPartner
+                  ? primaryPartner.avatar
+                  : profile.avatarUrl;
+                const focalStatus = primaryPartner
+                  ? getPeerStatusText(primaryPartner)
+                  : isUsingFallbackStream
+                    ? 'Microphone unavailable · Waiting for others'
+                    : session.isMuted
+                      ? 'Your microphone is muted'
+                      : 'Calling · Ready for conversation';
+                const isLiveVoice = cfStatus === 'connected' && !session.isMuted;
 
-            return (
-              <div className="flex flex-col items-center text-center max-w-md w-full space-y-6">
-                <div className="relative flex items-center justify-center">
-                  <div className="w-52 h-52 sm:w-60 sm:h-60 rounded-full border border-white/10 flex items-center justify-center bg-slate-900/40">
-                    <div
-                      className={`w-40 h-40 sm:w-44 sm:h-44 rounded-full border flex items-center justify-center transition-colors ${
-                        cfStatus === 'connected' && !session.isMuted
-                          ? 'border-emerald-400/50 bg-emerald-500/10'
-                          : 'border-white/15 bg-slate-900/80'
-                      }`}
-                    >
-                      <Avatar
-                        src={focalAvatar}
-                        name={focalName}
-                        size="xl"
-                      />
+                return (
+                  <div className="flex flex-col items-center text-center max-w-md w-full space-y-7">
+                    {/* Acoustic Halo Portrait */}
+                    <div className="relative flex items-center justify-center">
+                      <div
+                        className={`w-48 h-48 sm:w-56 sm:h-56 rounded-full border flex items-center justify-center transition-colors duration-200 ${
+                          isLiveVoice
+                            ? 'border-emerald-400/25 bg-emerald-500/[0.04]'
+                            : 'border-white/[0.06] bg-white/[0.02]'
+                        }`}
+                      >
+                        <div
+                          className={`w-36 h-36 sm:w-40 sm:h-40 rounded-full border flex items-center justify-center transition-colors duration-200 ${
+                            isLiveVoice
+                              ? 'border-emerald-400/45 bg-emerald-500/[0.08]'
+                              : 'border-white/[0.12] bg-[#0D121D]'
+                          }`}
+                        >
+                          <Avatar
+                            src={focalAvatar}
+                            name={focalName}
+                            size="xl"
+                          />
+                        </div>
+                      </div>
                     </div>
-                  </div>
-                </div>
 
-                <div className="space-y-1.5">
-                  <p className="text-xs font-semibold uppercase tracking-widest text-emerald-400">
-                    {primaryPartner ? 'Voice Call' : 'Voice Room'}
-                  </p>
-                  <h3 className="font-display text-2xl sm:text-3xl font-bold text-white inline-flex items-center justify-center gap-2 max-w-full">
-                    <span className="truncate">{focalName}</span>
-                    {primaryPartner && verifiedSet.has(primaryPartner.uid) && (
-                      <VerifiedBadge size={18} />
-                    )}
-                  </h3>
-                  <p className="text-sm text-slate-300">{focalStatus}</p>
-                </div>
+                    <div className="space-y-2 w-full">
+                      <h3 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-white inline-flex items-center justify-center gap-2 max-w-full">
+                        <span className="truncate">{focalName}</span>
+                        {primaryPartner && verifiedSet.has(primaryPartner.uid) && (
+                          <VerifiedBadge size={18} />
+                        )}
+                      </h3>
+                      <p className="text-sm text-slate-300">{focalStatus}</p>
+                    </div>
 
-                <div className="inline-flex items-center gap-2.5 px-4 py-2.5 rounded-2xl bg-slate-900 border border-white/10 text-xs text-slate-300">
-                  {session.isMuted ? (
-                    <MicOff className="w-4 h-4 text-rose-400" aria-hidden="true" />
-                  ) : (
-                    <Mic className="w-4 h-4 text-emerald-400" aria-hidden="true" />
-                  )}
-                  <span className="inline-flex items-center gap-1">
-                    <span>{profile.displayName} (You)</span>
-                    {verifiedSet.has(profile.uid) && <VerifiedBadge size={12} />}
-                    <span>· {session.isMuted ? 'Muted' : 'Mic active'}</span>
-                  </span>
-                </div>
-              </div>
-            );
-          })() : (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 max-w-4xl w-full">
-              {/* Self Card */}
-              <div className="rounded-3xl bg-slate-900 border border-white/15 p-5 flex flex-col items-center text-center gap-3">
-                <Avatar
-                  src={profile.avatarUrl}
-                  name={profile.displayName}
-                  size="lg"
-                />
-                <div className="min-w-0 w-full">
-                  <p className="text-sm font-bold text-white inline-flex items-center justify-center gap-1 max-w-full min-w-0">
-                    <span className="truncate">{profile.displayName} (You)</span>
-                    {verifiedSet.has(profile.uid) && <VerifiedBadge size={13} />}
-                  </p>
-                  <p className="text-xs text-slate-400 mt-0.5 inline-flex items-center gap-1">
-                    {session.isMuted ? (
-                      <>
-                        <MicOff className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
-                        <span>Muted</span>
-                      </>
-                    ) : (
-                      <>
-                        <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-                        <span>Mic active</span>
-                      </>
-                    )}
-                  </p>
-                </div>
-              </div>
-
-              {remoteParticipants.map((peer) => (
-                <div
-                  key={peer.uid}
-                  className="rounded-3xl bg-slate-900 border border-white/15 p-5 flex flex-col items-center text-center gap-3"
-                >
-                  <Avatar src={peer.avatar} name={peer.name} size="lg" />
-                  <div className="min-w-0 w-full">
-                    <p className="text-sm font-bold text-white inline-flex items-center justify-center gap-1 max-w-full min-w-0">
-                      <span className="truncate">{peer.name}</span>
-                      {verifiedSet.has(peer.uid) && <VerifiedBadge size={13} />}
-                    </p>
-                    <p className="text-xs text-slate-400 mt-0.5 inline-flex items-center gap-1">
-                      {peer.isMuted ? (
+                    <div className="flex items-center justify-center gap-2 text-xs text-slate-400">
+                      {session.isMuted ? (
                         <MicOff className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
                       ) : (
                         <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
                       )}
-                      <span className="truncate">{getPeerStatusText(peer)}</span>
-                    </p>
+                      <span>{profile.displayName} (You)</span>
+                      {verifiedSet.has(profile.uid) && <VerifiedBadge size={12} />}
+                      <span aria-hidden="true">·</span>
+                      <span>{session.isMuted ? 'Muted' : 'Mic active'}</span>
+                    </div>
                   </div>
+                );
+              })() : (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4 max-w-4xl w-full">
+                  <div className="rounded-2xl bg-[#0D121D] border border-white/[0.08] p-5 flex flex-col items-center text-center gap-3">
+                    <Avatar
+                      src={profile.avatarUrl}
+                      name={profile.displayName}
+                      size="lg"
+                    />
+                    <div className="min-w-0 w-full space-y-1">
+                      <p className="font-display text-sm font-semibold text-white inline-flex items-center justify-center gap-1 max-w-full min-w-0">
+                        <span className="truncate">{profile.displayName} (You)</span>
+                        {verifiedSet.has(profile.uid) && <VerifiedBadge size={13} />}
+                      </p>
+                      <p className="text-xs text-slate-400 inline-flex items-center justify-center gap-1">
+                        {session.isMuted ? (
+                          <>
+                            <MicOff className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+                            <span>Muted</span>
+                          </>
+                        ) : (
+                          <>
+                            <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                            <span>Mic active</span>
+                          </>
+                        )}
+                      </p>
+                    </div>
+                  </div>
+
+                  {remoteParticipants.map((peer) => (
+                    <div
+                      key={peer.uid}
+                      className={`rounded-2xl bg-[#0D121D] border p-5 flex flex-col items-center text-center gap-3 transition-colors ${
+                        peer.connectionState === 'joined' && !peer.isMuted
+                          ? 'border-emerald-500/35'
+                          : 'border-white/[0.08]'
+                      }`}
+                    >
+                      <Avatar src={peer.avatar} name={peer.name} size="lg" />
+                      <div className="min-w-0 w-full space-y-1">
+                        <p className="font-display text-sm font-semibold text-white inline-flex items-center justify-center gap-1 max-w-full min-w-0">
+                          <span className="truncate">{peer.name}</span>
+                          {verifiedSet.has(peer.uid) && <VerifiedBadge size={13} />}
+                        </p>
+                        <p className="text-xs text-slate-400 inline-flex items-center justify-center gap-1">
+                          {peer.isMuted ? (
+                            <MicOff className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+                          ) : (
+                            <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                          )}
+                          <span className="truncate">{getPeerStatusText(peer)}</span>
+                        </p>
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
-        </main>
-      ) : (
-        <main
-          data-testid="video-call-stage"
-          className="flex-1 min-h-0 p-3 sm:p-5 flex flex-col overflow-hidden relative"
-        >
-          {remoteParticipants.length === 0 && (
-            <div className="relative flex-1 min-h-0 max-w-5xl mx-auto w-full flex flex-col">
-              {renderLocalVideoTile('w-full flex-1 min-h-0')}
-              <div className="mt-3 flex items-center justify-center">
-                <p className="text-xs text-slate-400 bg-slate-900/90 border border-white/10 rounded-xl px-3.5 py-2">
-                  Room is ready · Invited participants will appear automatically when they join
-                </p>
-              </div>
-            </div>
-          )}
-
-          {remoteParticipants.length === 1 && (() => {
-            const partner = remoteParticipants[0];
-            return (
-              <div className="relative flex-1 min-h-0 max-w-6xl mx-auto w-full">
-                {swappedLocalToMain
-                  ? renderLocalVideoTile('w-full h-full')
-                  : renderRemoteVideoTile(partner, 'w-full h-full')}
-
-                <button
-                  type="button"
-                  onClick={() => setSwappedLocalToMain((v) => !v)}
-                  aria-label="Swap main video and self preview"
-                  className="absolute bottom-4 right-4 sm:bottom-6 sm:right-6 w-36 sm:w-56 aspect-video rounded-2xl overflow-hidden shadow-2xl border-2 border-white/25 hover:border-blue-400 transition-colors cursor-pointer z-20 text-left group"
-                >
-                  {swappedLocalToMain
-                    ? renderRemoteVideoTile(partner, 'w-full h-full rounded-none border-0', true)
-                    : renderLocalVideoTile('w-full h-full rounded-none border-0', true)}
-                  <span className="absolute top-2 right-2 w-7 h-7 rounded-lg bg-black/60 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                    <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" />
-                  </span>
-                </button>
-              </div>
-            );
-          })()}
-
-          {remoteParticipants.length >= 2 && (
-            <div className="flex-1 min-h-0 max-w-6xl mx-auto w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 auto-rows-fr overflow-y-auto">
-              {renderLocalVideoTile('min-h-[200px] h-full')}
-              {remoteParticipants.map((peer) =>
-                renderRemoteVideoTile(peer, 'min-h-[200px] h-full')
               )}
-            </div>
-          )}
-        </main>
-      )}
+            </main>
+          ) : (
+            <main
+              data-testid="video-call-stage"
+              className="flex-1 min-h-0 px-3 sm:px-6 pb-2 flex flex-col overflow-hidden relative"
+            >
+              {stageLayout === 'solo' && (
+                <div className="relative flex-1 min-h-0 max-w-6xl mx-auto w-full flex flex-col gap-2">
+                  {renderLocalVideoTile('w-full flex-1 min-h-0')}
+                  <p className="text-center text-xs text-slate-400 py-1">
+                    Room ready · Invited participants appear automatically when they join
+                  </p>
+                </div>
+              )}
 
+              {stageLayout === 'one-on-one' && (() => {
+                const partner = remoteParticipants[0];
+                return (
+                  <div className="relative flex-1 min-h-0 max-w-6xl mx-auto w-full">
+                    {swappedLocalToMain
+                      ? renderLocalVideoTile('w-full h-full')
+                      : renderRemoteVideoTile(partner, 'w-full h-full')}
+
+                    <button
+                      type="button"
+                      onClick={() => setSwappedLocalToMain((v) => !v)}
+                      aria-label="Swap main video and self preview"
+                      className="absolute bottom-3.5 right-3.5 sm:bottom-5 sm:right-5 w-32 sm:w-52 aspect-video rounded-xl overflow-hidden shadow-2xl border border-white/20 hover:border-blue-400 transition-colors cursor-pointer z-20 text-left group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                    >
+                      {swappedLocalToMain
+                        ? renderRemoteVideoTile(partner, 'w-full h-full rounded-none border-0', true)
+                        : renderLocalVideoTile('w-full h-full rounded-none border-0', true)}
+                      <span className="absolute top-2 right-2 w-7 h-7 rounded-lg bg-black/60 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 group-focus-visible:opacity-100 transition-opacity">
+                        <ArrowLeftRight className="w-3.5 h-3.5" aria-hidden="true" />
+                      </span>
+                    </button>
+                  </div>
+                );
+              })()}
+
+              {stageLayout === 'grid' && (
+                <div className="flex-1 min-h-0 max-w-6xl mx-auto w-full grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4 auto-rows-fr overflow-y-auto">
+                  {renderLocalVideoTile('min-h-[200px] h-full')}
+                  {remoteParticipants.map((peer) =>
+                    renderRemoteVideoTile(peer, 'min-h-[200px] h-full')
+                  )}
+                </div>
+              )}
+            </main>
+          )}
         </div>
 
         {/* Slide-Over / Side-Docked Participants Drawer */}
@@ -1537,28 +1573,28 @@ export function CallRoomModal({
           <aside
             aria-label="Participants in call"
             data-testid="call-participants-drawer"
-            className="absolute inset-0 sm:static sm:inset-auto w-full sm:w-80 shrink-0 bg-slate-900/95 backdrop-blur-xl border-l border-white/15 z-40 flex flex-col shadow-2xl"
+            className="absolute inset-0 sm:static sm:inset-auto w-full sm:w-80 shrink-0 bg-[#0B0F19]/95 backdrop-blur-2xl border-l border-white/[0.08] z-40 flex flex-col"
           >
-            <div className="px-4 py-3.5 border-b border-white/10 flex items-center justify-between">
-              <h3 className="font-display text-sm font-bold text-white">
+            <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
+              <h3 className="font-display text-sm font-semibold text-white">
                 Participants ({session.participants.length})
               </h3>
               <button
                 type="button"
                 onClick={() => setShowParticipantsDrawer(false)}
                 aria-label="Close participants drawer"
-                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
+                className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer transition-colors"
               >
                 <X className="w-4 h-4" aria-hidden="true" />
               </button>
             </div>
-            <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+            <div className="flex-1 overflow-y-auto px-5 divide-y divide-white/[0.06]">
               {session.participants.map((p) => {
                 const isSelf = p.uid === profile.uid;
                 return (
                   <div
                     key={p.uid}
-                    className="p-3 rounded-2xl bg-slate-950/60 border border-white/10 flex items-center justify-between gap-3"
+                    className="py-3.5 flex items-center justify-between gap-3"
                   >
                     <div className="flex items-center gap-3 min-w-0">
                       <Avatar src={p.avatar} name={p.name} size="sm" />
@@ -1582,17 +1618,17 @@ export function CallRoomModal({
                         </p>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex items-center gap-2 shrink-0">
                       {(isSelf ? session.isMuted : p.isMuted) ? (
-                        <MicOff className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+                        <MicOff className="w-4 h-4 text-rose-400" aria-hidden="true" />
                       ) : (
-                        <Mic className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                        <Mic className="w-4 h-4 text-emerald-400" aria-hidden="true" />
                       )}
                       {!session.isAudioOnly &&
                         ((isSelf ? session.isVideoOff : p.isVideoOff) ? (
-                          <VideoOff className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                          <VideoOff className="w-4 h-4 text-slate-400" aria-hidden="true" />
                         ) : (
-                          <Video className="w-3.5 h-3.5 text-blue-400" aria-hidden="true" />
+                          <Video className="w-4 h-4 text-blue-400" aria-hidden="true" />
                         ))}
                     </div>
                   </div>
@@ -1604,24 +1640,25 @@ export function CallRoomModal({
       </div>
 
       {/* Floating Studio Control Dock */}
-      <footer className="relative z-50 px-4 py-4 pb-5 bg-slate-950/95 border-t border-white/10 shrink-0 flex justify-center">
-        <div className="inline-flex flex-wrap items-center justify-center gap-2 sm:gap-3 px-3 sm:px-5 py-2.5 rounded-3xl bg-slate-900 border border-white/15 shadow-2xl">
+      <footer className="relative z-30 px-4 pt-2 pb-5 shrink-0 flex justify-center">
+        <div className="inline-flex items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-2 rounded-2xl bg-[#101522]/90 backdrop-blur-2xl border border-white/[0.1] shadow-2xl max-w-full">
           <button
             type="button"
             onClick={onToggleMute}
+            aria-pressed={session.isMuted}
             aria-label={session.isMuted ? 'Unmute microphone' : 'Mute microphone'}
-            className={`min-h-[52px] min-w-[58px] px-3 rounded-2xl flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+            className={`min-h-[44px] min-w-[44px] px-3 sm:px-4 rounded-xl inline-flex items-center justify-center gap-2 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               session.isMuted
-                ? 'bg-rose-600 text-white'
-                : 'bg-white/10 hover:bg-white/20 text-white'
+                ? 'bg-rose-500/20 text-rose-200 border border-rose-500/40 hover:bg-rose-500/30'
+                : 'bg-white/[0.07] hover:bg-white/[0.13] text-white'
             }`}
           >
             {session.isMuted ? (
-              <MicOff className="w-5 h-5" aria-hidden="true" />
+              <MicOff className="w-4 h-4" aria-hidden="true" />
             ) : (
-              <Mic className="w-5 h-5" aria-hidden="true" />
+              <Mic className="w-4 h-4" aria-hidden="true" />
             )}
-            <span className="text-[10px] font-semibold">
+            <span className="hidden sm:inline">
               {session.isMuted ? 'Unmute' : 'Mute'}
             </span>
           </button>
@@ -1630,19 +1667,20 @@ export function CallRoomModal({
             <button
               type="button"
               onClick={onToggleVideo}
+              aria-pressed={session.isVideoOff}
               aria-label={session.isVideoOff ? 'Turn camera on' : 'Turn camera off'}
-              className={`min-h-[52px] min-w-[58px] px-3 rounded-2xl flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              className={`min-h-[44px] min-w-[44px] px-3 sm:px-4 rounded-xl inline-flex items-center justify-center gap-2 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 session.isVideoOff
-                  ? 'bg-rose-600 text-white'
-                  : 'bg-white/10 hover:bg-white/20 text-white'
+                  ? 'bg-rose-500/20 text-rose-200 border border-rose-500/40 hover:bg-rose-500/30'
+                  : 'bg-white/[0.07] hover:bg-white/[0.13] text-white'
               }`}
             >
               {session.isVideoOff ? (
-                <VideoOff className="w-5 h-5" aria-hidden="true" />
+                <VideoOff className="w-4 h-4" aria-hidden="true" />
               ) : (
-                <Video className="w-5 h-5" aria-hidden="true" />
+                <Video className="w-4 h-4" aria-hidden="true" />
               )}
-              <span className="text-[10px] font-semibold">
+              <span className="hidden sm:inline">
                 {session.isVideoOff ? 'Cam On' : 'Cam Off'}
               </span>
             </button>
@@ -1654,14 +1692,16 @@ export function CallRoomModal({
               onClick={onToggleScreenShare}
               aria-pressed={session.isScreenSharing}
               aria-label={session.isScreenSharing ? 'Stop screen share' : 'Share screen'}
-              className={`min-h-[52px] min-w-[58px] px-3 rounded-2xl flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+              className={`min-h-[44px] min-w-[44px] px-3 sm:px-4 rounded-xl inline-flex items-center justify-center gap-2 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                 session.isScreenSharing
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-white/10 hover:bg-white/20 text-white'
+                  ? 'bg-blue-600 hover:bg-blue-500 text-white'
+                  : 'bg-white/[0.07] hover:bg-white/[0.13] text-white'
               }`}
             >
-              <MonitorUp className="w-5 h-5" aria-hidden="true" />
-              <span className="text-[10px] font-semibold">Share</span>
+              <MonitorUp className="w-4 h-4" aria-hidden="true" />
+              <span className="hidden sm:inline">
+                {session.isScreenSharing ? 'Sharing' : 'Share'}
+              </span>
             </button>
           )}
 
@@ -1670,18 +1710,18 @@ export function CallRoomModal({
             onClick={() => setIsSpeakerMuted((v) => !v)}
             aria-pressed={isSpeakerMuted}
             aria-label={isSpeakerMuted ? 'Unmute call speaker' : 'Mute call speaker'}
-            className={`min-h-[52px] min-w-[58px] px-3 rounded-2xl flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+            className={`min-h-[44px] min-w-[44px] px-3 sm:px-4 rounded-xl inline-flex items-center justify-center gap-2 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               isSpeakerMuted
-                ? 'bg-amber-600 text-white'
-                : 'bg-white/10 hover:bg-white/20 text-white'
+                ? 'bg-amber-500/20 text-amber-200 border border-amber-500/40 hover:bg-amber-500/30'
+                : 'bg-white/[0.07] hover:bg-white/[0.13] text-white'
             }`}
           >
             {isSpeakerMuted ? (
-              <VolumeX className="w-5 h-5" aria-hidden="true" />
+              <VolumeX className="w-4 h-4" aria-hidden="true" />
             ) : (
-              <Volume2 className="w-5 h-5" aria-hidden="true" />
+              <Volume2 className="w-4 h-4" aria-hidden="true" />
             )}
-            <span className="text-[10px] font-semibold">
+            <span className="hidden sm:inline">
               {isSpeakerMuted ? 'Audio Off' : 'Speaker'}
             </span>
           </button>
@@ -1691,27 +1731,30 @@ export function CallRoomModal({
             onClick={() => setShowParticipantsDrawer((v) => !v)}
             aria-pressed={showParticipantsDrawer}
             aria-label="View call participants"
-            className={`min-h-[52px] min-w-[58px] px-3 rounded-2xl flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${
+            className={`min-h-[44px] min-w-[44px] px-3 sm:px-4 rounded-xl inline-flex items-center justify-center gap-2 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               showParticipantsDrawer
-                ? 'bg-blue-600 text-white'
-                : 'bg-white/10 hover:bg-white/20 text-white'
+                ? 'bg-blue-600 hover:bg-blue-500 text-white'
+                : 'bg-white/[0.07] hover:bg-white/[0.13] text-white'
             }`}
           >
-            <Users className="w-5 h-5" aria-hidden="true" />
-            <span className="text-[10px] font-semibold">People</span>
+            <Users className="w-4 h-4" aria-hidden="true" />
+            <span className="hidden sm:inline">People</span>
           </button>
+
+          <div aria-hidden="true" className="w-px h-6 bg-white/10 mx-0.5 sm:mx-1 shrink-0" />
 
           <button
             type="button"
             onClick={onEndCall}
             aria-label="End call"
-            className="min-h-[52px] px-5 sm:px-6 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm inline-flex items-center gap-2 transition-colors cursor-pointer shadow-lg"
+            className="min-h-[44px] px-4 sm:px-5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-semibold text-xs sm:text-sm inline-flex items-center justify-center gap-2 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
           >
-            <PhoneOff className="w-5 h-5" aria-hidden="true" />
-            <span>End Call</span>
+            <PhoneOff className="w-4 h-4" aria-hidden="true" />
+            <span>End</span>
           </button>
         </div>
       </footer>
     </div>
   );
 }
+

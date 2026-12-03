@@ -12,12 +12,6 @@ export interface R2EnvInput {
   R2_SECRET_ACCESS_KEY?: string;
   R2_BUCKET_NAME?: string;
   R2_PUBLIC_URL?: string;
-  CLOUDFLARE_ACCOUNT_ID?: string;
-  CLOUDFLARE_ACCESS_KEY_ID?: string;
-  CLOUDFLARE_SECRET_ACCESS_KEY?: string;
-  CLOUDFLARE_R2_BUCKET_NAME?: string;
-  CLOUDFLARE_R2_PUBLIC_DOMAIN?: string;
-  CLOUDFLARE_R2_PUBLIC_URL?: string;
 }
 
 export interface R2Config {
@@ -62,8 +56,12 @@ function isPlaceholderSecret(val: string | undefined): boolean {
 export function normalizePublicBaseUrl(rawUrl: string | undefined): string {
   const trimmed = cleanEnvValue(rawUrl);
   if (!trimmed) return '';
+  const candidate =
+    /^[a-z0-9.-]+\.[a-z]{2,}(?:\/.*)?$/i.test(trimmed) && !trimmed.includes('://')
+      ? `https://${trimmed}`
+      : trimmed;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(candidate);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
       return '';
     }
@@ -85,32 +83,16 @@ function firstConfiguredValue(
 }
 
 export function resolveConfiguredR2PublicUrl(env: R2EnvInput): string {
-  const candidate = firstConfiguredValue(
-    env.R2_PUBLIC_URL,
-    env.CLOUDFLARE_R2_PUBLIC_DOMAIN,
-    env.CLOUDFLARE_R2_PUBLIC_URL
-  );
+  const candidate = firstConfiguredValue(env.R2_PUBLIC_URL);
   return normalizePublicBaseUrl(candidate);
 }
 
 export function parseR2Config(env: R2EnvInput): R2ConfigParseResult {
   const missing: string[] = [];
-  const accountId = firstConfiguredValue(
-    env.R2_ACCOUNT_ID,
-    env.CLOUDFLARE_ACCOUNT_ID
-  );
-  const accessKeyId = firstConfiguredValue(
-    env.R2_ACCESS_KEY_ID,
-    env.CLOUDFLARE_ACCESS_KEY_ID
-  );
-  const secretAccessKey = firstConfiguredValue(
-    env.R2_SECRET_ACCESS_KEY,
-    env.CLOUDFLARE_SECRET_ACCESS_KEY
-  );
-  const bucketName = firstConfiguredValue(
-    env.R2_BUCKET_NAME,
-    env.CLOUDFLARE_R2_BUCKET_NAME
-  );
+  const accountId = firstConfiguredValue(env.R2_ACCOUNT_ID);
+  const accessKeyId = firstConfiguredValue(env.R2_ACCESS_KEY_ID);
+  const secretAccessKey = firstConfiguredValue(env.R2_SECRET_ACCESS_KEY);
+  const bucketName = firstConfiguredValue(env.R2_BUCKET_NAME);
 
   if (!accountId) missing.push('R2_ACCOUNT_ID');
   if (!accessKeyId) missing.push('R2_ACCESS_KEY_ID');
@@ -455,7 +437,7 @@ export function classifyR2BackendError(err: unknown): R2BackendErrorInfo {
       status: 502,
       isAuthError: false,
       message:
-        'Configured Cloudflare R2 bucket was not found. Verify R2_BUCKET_NAME / CLOUDFLARE_R2_BUCKET_NAME in Secrets.',
+        'Configured Cloudflare R2 bucket was not found. Verify R2_BUCKET_NAME in Secrets.',
     };
   }
 

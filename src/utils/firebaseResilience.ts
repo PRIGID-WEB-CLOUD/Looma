@@ -4,7 +4,6 @@ import {
   sanitizeHandle,
   sanitizeSafeHttpUrl,
 } from './socialLogic';
-import { isAllowlistedAdminEmail } from '../../admin/adminLogic';
 
 export interface FirebaseAuthUserLike {
   uid: string;
@@ -102,7 +101,6 @@ export function buildFallbackUserProfile(
   const defaultHandle = sanitizeHandle(
     authUser.email?.split('@')[0] || authUser.displayName || 'looma_user'
   );
-  const isAdmin = Boolean(authUser.email && isAllowlistedAdminEmail(authUser.email));
 
   if (cachedProfile && cachedProfile.uid === authUser.uid) {
     const resolvedDisplayName =
@@ -130,7 +128,7 @@ export function buildFallbackUserProfile(
       businessWebsiteUrl: sanitizeSafeHttpUrl(cachedProfile.businessWebsiteUrl, 200),
       followersCount: Number(cachedProfile.followersCount || 0),
       followingCount: Number(cachedProfile.followingCount || 0),
-      isVerified: Boolean(cachedProfile.isVerified || isAdmin),
+      isVerified: Boolean(cachedProfile.isVerified),
       onboardingCompleted:
         Boolean(cachedProfile.onboardingCompleted) || autostart,
     };
@@ -143,13 +141,13 @@ export function buildFallbackUserProfile(
     bio: 'Sharing daylight notes, design studies, and field dispatches.',
     avatarUrl: authAvatar,
     location: 'Earth',
-    interests: ['Architecture', 'Photography'],
+    interests: [],
     accountType: 'personal',
     businessCategory: '',
     businessWebsiteUrl: '',
     followersCount: 0,
     followingCount: 0,
-    isVerified: isAdmin,
+    isVerified: false,
     onboardingCompleted: autostart,
     createdAtMs: nowMs,
     updatedAtMs: nowMs,

@@ -64,7 +64,7 @@ function getFirestoreTargetConfig(): {
   databaseId: string;
   serviceAccount: { client_email: string; private_key: string } | null;
 } {
-  const projectId = (process.env.FIREBASE_PROJECT_ID || "").trim();
+  const projectId = (process.env.FIREBASE_PROJECT_ID || "gen-lang-client-0152852248").trim();
   const databaseId = (process.env.FIREBASE_DATABASE_ID || "ai-studio-82404cfa-89f7-49b0-ab36-ea32adf1e5cc").trim();
   const rawSa = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "").trim();
 
@@ -139,21 +139,60 @@ async function getGoogleServiceAccessToken(sa: {
   return cachedServiceToken.token;
 }
 
-export async function getFirestoreServiceAuth(): Promise<{
+async function getGoogleMetadataAccessToken(): Promise<string | null> {
+  if (process.env.CLOUDFLARE_WORKER === "true") {
+    return null;
+  }
+  if (cachedServiceToken && cachedServiceToken.expiresAtMs > Date.now() + 60_000) {
+    return cachedServiceToken.token;
+  }
+  try {
+    const res = await fetch(
+      "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+      {
+        headers: { "Metadata-Flavor": "Google" },
+        signal: AbortSignal.timeout(1500),
+      }
+    );
+    if (!res.ok) return null;
+    const data = (await res.json()) as { access_token?: string; expires_in?: number };
+    if (!data.access_token) return null;
+    cachedServiceToken = {
+      token: data.access_token,
+      expiresAtMs: Date.now() + Number(data.expires_in || 3000) * 1000,
+    };
+    return data.access_token;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveFirestoreAccessToken(
+  cfg: ReturnType<typeof getFirestoreTargetConfig>,
+  explicitToken?: string
+): Promise<string | null> {
+  const cleanExplicit = (explicitToken || "").trim();
+  if (cleanExplicit) {
+    return cleanExplicit;
+  }
+  if (cfg.serviceAccount) {
+    return getGoogleServiceAccessToken(cfg.serviceAccount);
+  }
+  return getGoogleMetadataAccessToken();
+}
+
+export async function getFirestoreServiceAuth(explicitToken?: string): Promise<{
   projectId: string;
   databaseId: string;
   accessToken: string | null;
 }> {
-  const { projectId, databaseId, serviceAccount } = getFirestoreTargetConfig();
-  if (!serviceAccount) {
-    return { projectId, databaseId, accessToken: null };
-  }
+  const cfg = getFirestoreTargetConfig();
   try {
-    const accessToken = await getGoogleServiceAccessToken(serviceAccount);
-    return { projectId, databaseId, accessToken };
+    const accessToken = await resolveFirestoreAccessToken(cfg, explicitToken);
+    return { projectId: cfg.projectId, databaseId: cfg.databaseId, accessToken };
   } catch (err) {
     console.warn("[FirestoreAuth] Unable to obtain Google OAuth2 token:", err);
-    return { projectId, databaseId, accessToken: null };
+    return { projectId: cfg.projectId, databaseId: cfg.databaseId, accessToken: null };
   }
 }
 
@@ -272,33 +311,122 @@ async function commitOutboxToFirestore(
         updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
       });
     }
-  } else if (event.aggregateType === "ORDER" && typeof payload.businessProfileId === "string" && payload.businessProfileId) {
-    const notifId = `bnotif_${event.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32)}`;
-    const notifPath = `projects/${config.projectId}/databases/${config.databaseId}/documents/businessProfiles/${payload.businessProfileId}/notifications/${notifId}`;
-    writes.push({
-      update: {
-        name: notifPath,
-        fields: {
-          id: toFirestoreValue(notifId),
-          businessProfileId: toFirestoreValue(payload.businessProfileId),
-          actorId: toFirestoreValue(String(payload.buyerFirebaseUid || "buyer")),
-          actorName: toFirestoreValue(String(payload.customerName || "Customer")),
-          actorAvatar: toFirestoreValue(""),
-          type: toFirestoreValue("order"),
-          title: toFirestoreValue(
-            event.eventType === "ORDER_UPDATED"
-              ? `Order #${event.aggregateId.slice(0, 8)} status: ${String(payload.status || "UPDATED")}`
-              : `New order #${event.aggregateId.slice(0, 8)}`
-          ),
-          body: toFirestoreValue(
-            `Order total: ${Number(payload.total || 0).toLocaleString()} (${String(payload.paymentStatus || "PENDING")})`
-          ),
-          targetId: toFirestoreValue(event.aggregateId),
-          read: toFirestoreValue(false),
+  } else if (event.aggregateType === "ORDER") {
+    const shortId = event.aggregateId.slice(0, 8).toUpperCase();
+    const orderStatus = String(payload.status || "UPDATED").toUpperCase();
+    const paymentStatus = String(payload.paymentStatus || "PENDING").toUpperCase();
+    const orderTotal = Number(payload.total || 0);
+    const currency = String(payload.currency || "USD").toUpperCase();
+    const storeName = String(payload.storeName || "Looma Storefront");
+
+    if (typeof payload.businessProfileId === "string" && payload.businessProfileId) {
+      const notifId = `bnotif_${event.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32)}`;
+      const notifPath = `projects/${config.projectId}/databases/${config.databaseId}/documents/businessProfiles/${payload.businessProfileId}/notifications/${notifId}`;
+      const sellerTitle =
+        event.eventType === "ORDER_DISPUTED"
+          ? `Payment dispute opened on order #${shortId}`
+          : event.eventType === "OVERSELL_REFUND"
+            ? `Oversell alert on order #${shortId} — refund triggered`
+            : event.eventType === "ORDER_UPDATED"
+              ? `Order #${shortId} status: ${orderStatus}`
+              : `New order #${shortId}`;
+      writes.push({
+        update: {
+          name: notifPath,
+          fields: {
+            id: toFirestoreValue(notifId),
+            businessProfileId: toFirestoreValue(payload.businessProfileId),
+            actorId: toFirestoreValue(String(payload.buyerFirebaseUid || "buyer")),
+            actorName: toFirestoreValue(String(payload.customerName || "Customer")),
+            actorAvatar: toFirestoreValue(""),
+            type: toFirestoreValue(event.eventType === "ORDER_DISPUTED" ? "payment" : "order"),
+            title: toFirestoreValue(sellerTitle),
+            body: toFirestoreValue(
+              `Order total: ${currency} ${orderTotal.toLocaleString()} (${paymentStatus})`
+            ),
+            targetId: toFirestoreValue(event.aggregateId),
+            read: toFirestoreValue(false),
+          },
         },
-      },
-      updateTransforms: [{ fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" }],
-    });
+        updateTransforms: [{ fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" }],
+      });
+    }
+
+    // Write buyer-side in-app notification so buyers get real-time order/refund alerts
+    if (typeof payload.buyerFirebaseUid === "string" && payload.buyerFirebaseUid) {
+      const buyerNotifId = `onotif_${event.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32)}`;
+      const buyerNotifPath = `projects/${config.projectId}/databases/${config.databaseId}/documents/users/${payload.buyerFirebaseUid}/notifications/${buyerNotifId}`;
+      const buyerTitle =
+        orderStatus === "REFUNDED" || paymentStatus === "REFUNDED"
+          ? `Refund issued for order #${shortId}`
+          : event.eventType === "ORDER_CREATED"
+            ? `Order #${shortId} confirmed`
+            : `Order #${shortId} is now ${orderStatus}`;
+      const buyerBody =
+        orderStatus === "REFUNDED" || paymentStatus === "REFUNDED"
+          ? `${storeName} processed a refund for your order (${currency} ${orderTotal.toLocaleString()}).`
+          : `${storeName} · ${currency} ${orderTotal.toLocaleString()} (${paymentStatus.toLowerCase()})`;
+      writes.push({
+        update: {
+          name: buyerNotifPath,
+          fields: {
+            id: toFirestoreValue(buyerNotifId),
+            recipientId: toFirestoreValue(payload.buyerFirebaseUid),
+            actorId: toFirestoreValue(String(payload.businessProfileId || event.storeId)),
+            actorName: toFirestoreValue(storeName),
+            actorAvatar: toFirestoreValue(""),
+            type: toFirestoreValue("system"),
+            title: toFirestoreValue(buyerTitle),
+            body: toFirestoreValue(buyerBody),
+            targetPostId: toFirestoreValue(event.aggregateId),
+            read: toFirestoreValue(false),
+          },
+        },
+        updateTransforms: [{ fieldPath: "createdAt", setToServerValue: "REQUEST_TIME" }],
+      });
+    }
+
+    // Mirror resilient order summary into Firestore marketplaceOrders so buyers/sellers keep access if Commerce API is temporarily unavailable
+    if (typeof payload.buyerFirebaseUid === "string" && payload.buyerFirebaseUid && payload.mirrorOrder !== false) {
+      const orderDocPath = `projects/${config.projectId}/databases/${config.databaseId}/documents/marketplaceOrders/${event.aggregateId}`;
+      const mappedClientStatus =
+        orderStatus === "PROCESSING" ? "CONFIRMED" : orderStatus === "REFUNDED" ? "CANCELLED" : orderStatus;
+      const mappedClientPaymentStatus =
+        paymentStatus === "PAID" ? "paid" : paymentStatus === "REFUNDED" ? "refunded" : "pending";
+      const orderFields: Record<string, unknown> = {
+        id: toFirestoreValue(event.aggregateId),
+        storeId: toFirestoreValue(event.storeId),
+        storeName: toFirestoreValue(storeName),
+        buyerUid: toFirestoreValue(payload.buyerFirebaseUid),
+        buyerName: toFirestoreValue(String(payload.customerName || "Customer")),
+        status: toFirestoreValue(mappedClientStatus),
+        paymentStatus: toFirestoreValue(mappedClientPaymentStatus),
+        totalCents: toFirestoreValue(Math.round(orderTotal * 100)),
+        currency: toFirestoreValue(currency),
+      };
+      if (typeof payload.businessProfileId === "string" && payload.businessProfileId) {
+        orderFields.storeBusinessProfileId = toFirestoreValue(payload.businessProfileId);
+      }
+      if (typeof payload.paymentMethod === "string") {
+        orderFields.paymentMethod = toFirestoreValue(payload.paymentMethod);
+      }
+      if (typeof payload.paymentReference === "string" && payload.paymentReference) {
+        orderFields.paymentReference = toFirestoreValue(payload.paymentReference);
+      }
+      if (typeof payload.paymentProvider === "string" && payload.paymentProvider) {
+        orderFields.paymentProvider = toFirestoreValue(payload.paymentProvider);
+      }
+      writes.push({
+        update: {
+          name: orderDocPath,
+          fields: orderFields,
+        },
+        updateMask: {
+          fieldPaths: Object.keys(orderFields),
+        },
+        updateTransforms: [{ fieldPath: "updatedAt", setToServerValue: "REQUEST_TIME" }],
+      });
+    }
   }
 
   if (writes.length === 0) {
@@ -324,6 +452,7 @@ async function commitOutboxToFirestore(
 export async function processPendingOutbox(options?: {
   storeId?: string;
   limit?: number;
+  accessToken?: string;
 }): Promise<{ processed: number; failed: number; deferred: number }> {
   const cfg = getFirestoreTargetConfig();
   const limit = Math.max(1, Math.min(100, options?.limit ?? 25));
@@ -343,13 +472,13 @@ export async function processPendingOutbox(options?: {
     return { processed: 0, failed: 0, deferred: 0 };
   }
 
-  if (!cfg.projectId || !cfg.serviceAccount) {
+  if (!cfg.projectId) {
     return { processed: 0, failed: 0, deferred: pending.length };
   }
 
-  let token = "";
+  let token: string | null = null;
   try {
-    token = await getGoogleServiceAccessToken(cfg.serviceAccount);
+    token = await resolveFirestoreAccessToken(cfg, options?.accessToken);
   } catch (err) {
     const message = err instanceof Error ? err.message : "OAuth token error";
     for (const row of pending) {
@@ -359,6 +488,10 @@ export async function processPendingOutbox(options?: {
         .where(eq(commerceSyncOutboxTable.id, row.id));
     }
     return { processed: 0, failed: pending.length, deferred: 0 };
+  }
+
+  if (!token) {
+    return { processed: 0, failed: 0, deferred: pending.length };
   }
 
   let processed = 0;
@@ -389,7 +522,10 @@ export async function processPendingOutbox(options?: {
   return { processed, failed, deferred: 0 };
 }
 
-export async function reconcileStoreOutbox(storeId: string): Promise<{
+export async function reconcileStoreOutbox(
+  storeId: string,
+  options?: { accessToken?: string }
+): Promise<{
   storeId: string;
   queued: number;
   processed: number;
@@ -481,10 +617,82 @@ export async function reconcileStoreOutbox(storeId: string): Promise<{
     });
   }
 
-  const result = await processPendingOutbox({ storeId, limit: 100 });
+  const result = await processPendingOutbox({
+    storeId,
+    limit: 100,
+    accessToken: options?.accessToken,
+  });
   return {
     storeId,
     queued: 1 + products.length,
+    ...result,
+  };
+}
+
+export async function getOutboxStatus(storeId: string): Promise<{
+  pending: number;
+  deadLetter: number;
+  deadLettered: number;
+  recentErrors: Array<{ id: string; aggregateType: string; eventType: string; attempts: number; lastError: string | null }>;
+}> {
+  const rows = await db
+    .select()
+    .from(commerceSyncOutboxTable)
+    .where(and(eq(commerceSyncOutboxTable.storeId, storeId), isNull(commerceSyncOutboxTable.processedAt)))
+    .limit(100);
+
+  let pending = 0;
+  let deadLettered = 0;
+  const recentErrors: Array<{
+    id: string;
+    aggregateType: string;
+    eventType: string;
+    attempts: number;
+    lastError: string | null;
+  }> = [];
+
+  for (const r of rows) {
+    if (r.attempts >= MAX_OUTBOX_ATTEMPTS) {
+      deadLettered += 1;
+    } else {
+      pending += 1;
+    }
+    if (r.lastError && recentErrors.length < 10) {
+      recentErrors.push({
+        id: r.id,
+        aggregateType: r.aggregateType,
+        eventType: r.eventType,
+        attempts: r.attempts,
+        lastError: r.lastError,
+      });
+    }
+  }
+
+  return { pending, deadLetter: deadLettered, deadLettered, recentErrors };
+}
+
+export async function retryDeadLetterOutbox(
+  storeId: string,
+  options?: { accessToken?: string }
+): Promise<{
+  requeued: number;
+  processed: number;
+  failed: number;
+  deferred: number;
+}> {
+  const resetRows = await db
+    .update(commerceSyncOutboxTable)
+    .set({ attempts: 0, lastError: null })
+    .where(and(eq(commerceSyncOutboxTable.storeId, storeId), isNull(commerceSyncOutboxTable.processedAt)))
+    .returning({ id: commerceSyncOutboxTable.id });
+
+  const result = await processPendingOutbox({
+    storeId,
+    limit: 100,
+    accessToken: options?.accessToken,
+  });
+  return {
+    requeued: resetRows.length,
     ...result,
   };
 }

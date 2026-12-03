@@ -13,13 +13,14 @@ import {
   Video,
 } from 'lucide-react';
 import type { Post, PostCategory, StoryGroup } from '../../src/types/social';
-import { formatRelativeTime, POST_CATEGORIES } from '../../src/utils/socialLogic';
+import { formatRelativeTime, mergeCategoryNames } from '../../src/utils/socialLogic';
 import { filterAdminComments, type AdminCommentItem } from '../adminLogic';
 
 interface ContentModerationSectionProps {
   posts: Post[];
   storyGroups: StoryGroup[];
   comments?: AdminCommentItem[];
+  categories?: string[];
   hiddenSet: Set<string>;
   postSearch: string;
   postCategory: 'All' | PostCategory | 'Hidden';
@@ -48,6 +49,7 @@ export function ContentModerationSection({
   posts,
   storyGroups,
   comments = [],
+  categories = [],
   hiddenSet,
   postSearch,
   postCategory,
@@ -59,11 +61,21 @@ export function ContentModerationSection({
   onDeleteStory,
   onDeleteComment,
 }: ContentModerationSectionProps) {
+  const categoryOptions = useMemo(
+    () =>
+      mergeCategoryNames(
+        [...categories, ...posts.map((p) => p.category)].filter(Boolean),
+        []
+      ),
+    [categories, posts]
+  );
   const [subTab, setSubTab] = useState<'posts' | 'stories' | 'comments'>('posts');
   const [confirmDeletePostId, setConfirmDeletePostId] = useState<string | null>(null);
   const [editingPostId, setEditingPostId] = useState<string | null>(null);
   const [editCaption, setEditCaption] = useState('');
-  const [editCategory, setEditCategory] = useState<PostCategory>('Architecture');
+  const [editCategory, setEditCategory] = useState<PostCategory>(
+    () => categoryOptions[0] || 'General'
+  );
   const [editImageUrl, setEditImageUrl] = useState('');
   const [editLinkUrl, setEditLinkUrl] = useState('');
   const [editMediaTitle, setEditMediaTitle] = useState('');
@@ -206,7 +218,7 @@ export function ContentModerationSection({
             >
               <option value="All">All Categories</option>
               <option value="Hidden">Hidden Only</option>
-              {POST_CATEGORIES.map((cat) => (
+              {categoryOptions.map((cat) => (
                 <option key={cat} value={cat}>
                   {cat}
                 </option>
@@ -357,7 +369,10 @@ export function ContentModerationSection({
                             onChange={(e) => setEditCategory(e.target.value as PostCategory)}
                             className="w-full min-h-[38px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white"
                           >
-                            {POST_CATEGORIES.map((cat) => (
+                            {mergeCategoryNames(
+                              [...categoryOptions, editCategory].filter(Boolean),
+                              []
+                            ).map((cat) => (
                               <option key={cat} value={cat}>
                                 {cat}
                               </option>

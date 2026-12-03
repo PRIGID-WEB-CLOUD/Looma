@@ -9,6 +9,7 @@ import { logger } from "../lib/logger";
 import { getCloudinaryConfig, uploadToCloudinary } from "../services/cloudinary";
 import { type TenantRequest } from "../middleware/tenantContext";
 import { getUploadsDir, saveUploadedObject } from "../lib/objectStorage";
+import { SAFE_RASTER_MIMES, validateRasterImageBuffer } from "../lib/uploadSecurity";
 
 const router = Router();
 
@@ -19,18 +20,15 @@ const fileFilter = (
   file: Express.Multer.File,
   cb: multer.FileFilterCallback
 ) => {
-  const allowedMimes = [
-    "image/jpeg",
-    "image/png",
-    "image/webp",
-    "image/gif",
-    "image/avif",
-    "image/svg+xml",
-  ];
-  if (allowedMimes.includes(file.mimetype.toLowerCase())) {
+  const mime = (file.mimetype || "").toLowerCase();
+  const ext = path.extname(file.originalname || "").toLowerCase();
+  if (mime === "image/svg+xml" || mime.includes("svg") || ext === ".svg" || ext === ".svgz") {
+    return cb(new Error("SVG uploads are prohibited for security reasons."));
+  }
+  if (SAFE_RASTER_MIMES.has(mime)) {
     cb(null, true);
   } else {
-    cb(new Error(`Unsupported file type: ${file.mimetype}. Allowed types: JPG, PNG, WEBP, GIF, AVIF, SVG.`));
+    cb(new Error(`Unsupported file type: ${file.mimetype}. Allowed types: JPG, PNG, WEBP, GIF, AVIF.`));
   }
 };
 
@@ -75,15 +73,25 @@ const handleUpload = async (req: TenantRequest, res: Response) => {
     const cloudinaryFolder = `tenants/${storeId}/uploads`;
 
     for (const file of files) {
-      const ext = path.extname(file.originalname || "").toLowerCase() || ".jpg";
-      const cleanName = path.basename(file.originalname || "img", ext).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
-      const uniqueName = `${cleanName || "img"}-${Date.now()}-${randomUUID().slice(0, 8)}${ext}`;
-      const relativeKey = `${safeStoreSegment}/${uniqueName}`;
       const fileBuffer = file.buffer && file.buffer.length > 0
         ? file.buffer
         : file.path
           ? await fs.promises.readFile(file.path)
           : Buffer.alloc(0);
+
+      const validation = validateRasterImageBuffer(fileBuffer, file.mimetype, file.originalname);
+      if (!validation.valid || !validation.detectedMime || !validation.extension) {
+        return res.status(400).json({
+          error: validation.reason || "Invalid or unsafe image file.",
+          code: "INVALID_IMAGE_UPLOAD",
+        });
+      }
+
+      const ext = validation.extension;
+      const verifiedMime = validation.detectedMime;
+      const cleanName = path.basename(file.originalname || "img", path.extname(file.originalname || "")).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+      const uniqueName = `${cleanName || "img"}-${Date.now()}-${randomUUID().slice(0, 8)}${ext}`;
+      const relativeKey = `${safeStoreSegment}/${uniqueName}`;
 
       let fileUrl = `/api/uploads/${relativeKey}`;
       let publicId: string = randomUUID();
@@ -95,7 +103,7 @@ const handleUpload = async (req: TenantRequest, res: Response) => {
       if (cloudinaryCfg.isConfigured && cloudinaryCfg.cloudName && cloudinaryCfg.cloudName !== "undefined") {
         try {
           const cloudRes = await uploadToCloudinary(
-            { buffer: fileBuffer, filename: uniqueName, mimeType: file.mimetype },
+            { buffer: fileBuffer, filename: uniqueName, mimeType: verifiedMime },
             storeId,
             cloudinaryFolder
           );
@@ -118,7 +126,7 @@ const handleUpload = async (req: TenantRequest, res: Response) => {
         const stored = await saveUploadedObject({
           relativeKey,
           data: fileBuffer,
-          contentType: file.mimetype || "image/jpeg",
+          contentType: verifiedMime,
         });
         fileUrl = stored.url;
       }
@@ -131,7 +139,7 @@ const handleUpload = async (req: TenantRequest, res: Response) => {
         storeId,
         filename: file.originalname || uniqueName,
         url: fileUrl,
-        mimeType: file.mimetype,
+        mimeType: verifiedMime,
         size: file.size || fileBuffer.length,
         createdAt: new Date(),
       };

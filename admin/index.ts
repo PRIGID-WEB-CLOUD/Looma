@@ -16,6 +16,7 @@ export {
   filterAppeals,
   filterAuditLogs,
   filterReports,
+  formatAdminRoleLabel,
   isAllowlistedAdminEmail,
   resolveAdminAuthorization,
   reviewAppealDecision,

@@ -95,11 +95,21 @@ import {
 } from './utils/commerceProxyLogic.ts';
 import { resolveCountryOption } from './utils/countries.ts';
 import {
-  buildFallbackLinkPreview,
   extractLinkMetadataFromHtml,
+  fetchSafePublicUrl,
   isSafePublicPreviewUrl,
   type LinkPreviewMetadata,
 } from './utils/linkPreviewLogic.ts';
+import {
+  ACTIVE_PROFILE_ID_HEADER,
+  ACTIVE_PROFILE_TYPE_HEADER,
+  authorizeActiveProfileHeader,
+  type ActiveProfileType,
+} from './utils/profileIsolation.ts';
+import {
+  ensureAutomatedSsoSecretProvisioned,
+  loadLocalSecretFile,
+} from './services/ssoSecretService.js';
 
 export interface WorkerEnv {
   ASSETS?: Fetcher;
@@ -110,17 +120,12 @@ export interface WorkerEnv {
   ALLOWED_ORIGINS?: string;
   PUBLIC_APP_URL?: string;
   APP_URL?: string;
+  LOOMA_APP_URL?: string;
   R2_ACCOUNT_ID?: string;
   R2_ACCESS_KEY_ID?: string;
   R2_SECRET_ACCESS_KEY?: string;
   R2_BUCKET_NAME?: string;
   R2_PUBLIC_URL?: string;
-  CLOUDFLARE_ACCOUNT_ID?: string;
-  CLOUDFLARE_ACCESS_KEY_ID?: string;
-  CLOUDFLARE_SECRET_ACCESS_KEY?: string;
-  CLOUDFLARE_R2_BUCKET_NAME?: string;
-  CLOUDFLARE_R2_PUBLIC_DOMAIN?: string;
-  CLOUDFLARE_R2_PUBLIC_URL?: string;
   CLOUDFLARE_CALLS_APP_ID?: string;
   CLOUDFLARE_CALLS_APP_TOKEN?: string;
   CLOUDFLARE_TURN_KEY_ID?: string;
@@ -132,10 +137,10 @@ export interface WorkerEnv {
   GEMINI_API_KEY?: string;
   COMMERCE_API_URL?: string;
   COMMERCE_SERVICE?: Fetcher;
-  COMMERCE_DEFAULT_STORE_ID?: string;
   COMMERCE_INTERNAL_SSO_SECRET?: string;
-  COMMERCE_PUBLISHABLE_KEY?: string;
-  COMMERCE_ADMIN_DASHBOARD_URL?: string;
+  COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET?: string;
+  GOOGLE_MAPS_API_KEY?: string;
+  VITE_GOOGLE_MAPS_API_KEY?: string;
 }
 
 async function fetchCommerceUpstream(
@@ -159,9 +164,17 @@ async function fetchCommerceUpstream(
   return fetch(url, init);
 }
 
+type VerifiedActiveProfileContext = {
+  profileType: ActiveProfileType;
+  profileId: string;
+  explicit: boolean;
+  role?: 'OWNER' | 'ADMIN' | 'EDITOR' | 'VIEWER';
+};
+
 type AppVariables = {
   authUser: VerifiedAuthUser;
   authToken: string;
+  activeProfile: VerifiedActiveProfileContext;
 };
 
 interface CallsSessionBindingPayload {
@@ -217,9 +230,7 @@ async function deriveHmacSecret(env: WorkerEnv, domain: string): Promise<string>
     return `${domain}:${configured}`;
   }
   const callsSecret = cleanCallsEnvValue(env.CLOUDFLARE_CALLS_APP_TOKEN);
-  const r2Secret = cleanCallsEnvValue(
-    env.R2_SECRET_ACCESS_KEY || env.CLOUDFLARE_SECRET_ACCESS_KEY
-  );
+  const r2Secret = cleanCallsEnvValue(env.R2_SECRET_ACCESS_KEY);
   const seed = `${domain}:${callsSecret}:${r2Secret}:${getFirebaseSettings(env).projectId}`;
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(seed));
   return Array.from(new Uint8Array(digest))
@@ -418,7 +429,7 @@ export function createWorkerApp() {
       c.header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       c.header(
         'Access-Control-Allow-Headers',
-        'Authorization, Content-Type, X-Content-Type, X-Filename, X-Folder, X-Call-Session-Token, X-Idempotency-Key, X-Store-Id, X-Publishable-Key, X-Api-Key'
+        'Authorization, Content-Type, X-Content-Type, X-Filename, X-Folder, X-Call-Session-Token, X-Idempotency-Key, X-Store-Id, X-Publishable-Key, X-Api-Key, X-Active-Profile-Id, X-Active-Profile-Type'
       );
     } else if (reqOrigin) {
       if (c.req.method === 'OPTIONS') {
@@ -432,6 +443,88 @@ export function createWorkerApp() {
 
     await next();
   });
+
+  const validateAndAttachActiveProfile = async (
+    c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>,
+    authUser: VerifiedAuthUser,
+    authToken: string,
+    requireExplicitHeader: boolean = false
+  ): Promise<{ ok: true; profile: VerifiedActiveProfileContext } | { ok: false; response: Response }> => {
+    const rawId = (c.req.header('x-active-profile-id') || '').trim();
+    const rawType = (c.req.header('x-active-profile-type') || '').trim().toLowerCase();
+
+    if (!rawId) {
+      const baseRes = authorizeActiveProfileHeader({
+        headerProfileId: '',
+        headerProfileType: rawType,
+        authenticatedUid: authUser.uid,
+        requireExplicitHeader,
+      });
+      if (!baseRes.ok) {
+        return { ok: false, response: c.json({ code: baseRes.code, error: baseRes.error }, baseRes.status) };
+      }
+      const profile: VerifiedActiveProfileContext = {
+        profileType: baseRes.profileType,
+        profileId: baseRes.profileId,
+        explicit: baseRes.explicit,
+      };
+      c.set('activeProfile', profile);
+      return { ok: true, profile };
+    }
+
+    const needsBusinessLookup =
+      rawType === 'business' || (!rawType && rawId !== authUser.uid);
+
+    if (needsBusinessLookup) {
+      const membership = await verifyBusinessMembershipServer(
+        c.env,
+        rawId,
+        authUser.uid,
+        authToken
+      );
+      const authRes = authorizeActiveProfileHeader({
+        headerProfileId: rawId,
+        headerProfileType: rawType,
+        authenticatedUid: authUser.uid,
+        requireExplicitHeader,
+        hasBusinessAccess: membership.ok,
+      });
+      if (!authRes.ok) {
+        return {
+          ok: false,
+          response: c.json({ code: authRes.code, error: authRes.error }, authRes.status),
+        };
+      }
+      const profile: VerifiedActiveProfileContext = {
+        profileType: 'business',
+        profileId: authRes.profileId,
+        explicit: true,
+        role: membership.ok ? membership.role : undefined,
+      };
+      c.set('activeProfile', profile);
+      return { ok: true, profile };
+    }
+
+    const personalRes = authorizeActiveProfileHeader({
+      headerProfileId: rawId,
+      headerProfileType: rawType,
+      authenticatedUid: authUser.uid,
+      requireExplicitHeader,
+    });
+    if (!personalRes.ok) {
+      return {
+        ok: false,
+        response: c.json({ code: personalRes.code, error: personalRes.error }, personalRes.status),
+      };
+    }
+    const profile: VerifiedActiveProfileContext = {
+      profileType: personalRes.profileType,
+      profileId: personalRes.profileId,
+      explicit: personalRes.explicit,
+    };
+    c.set('activeProfile', profile);
+    return { ok: true, profile };
+  };
 
   // Reusable Cryptographic Firebase Auth Middleware
   const requireVerifiedAuth = async (
@@ -449,16 +542,14 @@ export function createWorkerApp() {
 
     const token = match[1].trim();
     const fb = getFirebaseSettings(c.env);
+    let verified: VerifiedAuthUser;
     try {
-      const verified = await verifyFirebaseIdTokenCrypto(token, {
+      verified = await verifyFirebaseIdTokenCrypto(token, {
         expectedProjectId: fb.projectId,
         firebaseApiKey: fb.apiKey,
         requireVerifiedEmail: true,
         checkAccountActive: Boolean(fb.apiKey),
       });
-      c.set('authUser', verified);
-      c.set('authToken', token);
-      await next();
     } catch (err) {
       return c.json(
         {
@@ -468,7 +559,52 @@ export function createWorkerApp() {
         401
       );
     }
+
+    c.set('authUser', verified);
+    c.set('authToken', token);
+
+    const profileCheck = await validateAndAttachActiveProfile(c, verified, token, false);
+    if (!profileCheck.ok) {
+      return profileCheck.response;
+    }
+
+    await next();
   };
+
+  app.get('/api/profile/context', requireVerifiedAuth, async (c) => {
+    const authUser = c.get('authUser');
+    const authToken = c.get('authToken');
+    const explicitCheck = await validateAndAttachActiveProfile(c, authUser, authToken, true);
+    if (!explicitCheck.ok) {
+      return explicitCheck.response;
+    }
+
+    const active = explicitCheck.profile;
+    if (active.profileType === 'business') {
+      const membership = await verifyBusinessMembershipServer(
+        c.env,
+        active.profileId,
+        authUser.uid,
+        authToken
+      );
+      if (!membership.ok) {
+        return c.json({ error: membership.error }, membership.status as 403);
+      }
+      return c.json({
+        ok: true,
+        profileType: 'business',
+        profileId: active.profileId,
+        role: membership.role,
+        businessProfile: membership.bp,
+      });
+    }
+
+    return c.json({
+      ok: true,
+      profileType: 'personal',
+      profileId: authUser.uid,
+    });
+  });
 
   // --- Storage Endpoints ---
   app.get('/api/storage/status', async (c) => {
@@ -565,6 +701,11 @@ export function createWorkerApp() {
       Date.now(),
       generateCryptoTokenHex(8)
     );
+    const activeProfile = c.get('activeProfile') || {
+      profileType: 'personal' as const,
+      profileId: authUser.uid,
+      explicit: false,
+    };
     const cacheControl = resolveStorageCacheControl(folder);
     const publicBase = resolveConfiguredR2PublicUrl(c.env);
 
@@ -582,6 +723,8 @@ export function createWorkerApp() {
           customMetadata: {
             uploader_uid: authUser.uid,
             media_kind: classified.kind,
+            active_profile_id: activeProfile.profileId,
+            active_profile_type: activeProfile.profileType,
           },
         });
         const url = resolveStoragePublicUrl(key, publicBase);
@@ -627,6 +770,8 @@ export function createWorkerApp() {
           Metadata: {
             uploader_uid: authUser.uid,
             media_kind: classified.kind,
+            active_profile_id: activeProfile.profileId,
+            active_profile_type: activeProfile.profileType,
           },
         })
       );
@@ -881,9 +1026,20 @@ export function createWorkerApp() {
         }
 
         const headers = new Headers();
-        if (r2Obj.httpMetadata?.contentType) {
-          headers.set('Content-Type', r2Obj.httpMetadata.contentType);
+        const rawMime = (r2Obj.httpMetadata?.contentType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+        const isSafeInlineMedia =
+          rawMime === 'image/jpeg' ||
+          rawMime === 'image/png' ||
+          rawMime === 'image/webp' ||
+          rawMime === 'image/gif' ||
+          rawMime === 'image/avif' ||
+          rawMime.startsWith('video/') ||
+          rawMime.startsWith('audio/');
+        headers.set('Content-Type', isSafeInlineMedia ? rawMime : 'application/octet-stream');
+        if (!isSafeInlineMedia) {
+          headers.set('Content-Disposition', 'attachment');
         }
+        headers.set('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'none'; script-src 'none'");
         headers.set('Accept-Ranges', 'bytes');
         headers.set('Cache-Control', cacheControl);
         headers.set('X-Content-Type-Options', 'nosniff');
@@ -983,16 +1139,25 @@ export function createWorkerApp() {
 
   app.get('/api/storage/list', requireVerifiedAuth, async (c) => {
     const authUser = c.get('authUser');
+    const activeProfile = c.get('activeProfile');
     const prefix = `uploads/${authUser.uid}/`;
     const publicBase = resolveConfiguredR2PublicUrl(c.env);
 
     if (c.env.R2_BUCKET) {
       try {
         const listed = await c.env.R2_BUCKET.list({ prefix, limit: 50 });
+        const filteredObjects = listed.objects.filter((item) => {
+          if (!activeProfile?.explicit) return true;
+          const taggedProfile = item.customMetadata?.active_profile_id;
+          if (!taggedProfile) {
+            return activeProfile.profileType === 'personal';
+          }
+          return taggedProfile === activeProfile.profileId;
+        });
         return c.json({
           ok: true,
           provider: 'cloudflare-r2',
-          items: listed.objects.map((item) => ({
+          items: filteredObjects.map((item) => ({
             key: item.key,
             url: resolveStoragePublicUrl(item.key, publicBase),
             size: item.size,
@@ -1865,29 +2030,49 @@ export function createWorkerApp() {
     return c.json({
       configured: Boolean(cfg.apiUrl),
       upstreamConfigured: Boolean(cfg.apiUrl),
-      defaultStoreId: cfg.defaultStoreId || null,
-      hasPublishableKey: Boolean(cfg.publishableKey),
       adminDashboardUrl: cfg.adminDashboardUrl || null,
       ssoConfigured: Boolean(cfg.apiUrl && cfg.internalSsoSecret),
     });
   });
 
+  app.get('/api/maps/config', (c) => {
+    const apiKey = (
+      c.env.VITE_GOOGLE_MAPS_API_KEY ||
+      c.env.GOOGLE_MAPS_API_KEY ||
+      ''
+    ).trim();
+    return c.json(
+      {
+        configured: Boolean(apiKey),
+        apiKey,
+      },
+      200,
+      {
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      }
+    );
+  });
+
   app.post('/api/business-profiles/:bpId/provision-store', requireVerifiedAuth, async (c) => {
     const authUser = c.get('authUser');
     const authToken = c.get('authToken');
+    const activeProfile = c.get('activeProfile');
     const bpId = (c.req.param('bpId') || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(bpId)) {
       return c.json({ error: 'Invalid Business Profile ID.' }, 400);
     }
 
-    const cfg = parseCommerceConfig(c.env);
-    if (!cfg.apiUrl || !cfg.internalSsoSecret) {
+    if (
+      activeProfile?.explicit &&
+      (activeProfile.profileType !== 'business' || activeProfile.profileId !== bpId)
+    ) {
       return c.json(
         {
-          code: 'COMMERCE_SSO_UNCONFIGURED',
-          error: 'Commerce provisioning is unavailable until COMMERCE_API_URL and COMMERCE_INTERNAL_SSO_SECRET are configured.',
+          code: 'ACTIVE_PROFILE_MISMATCH',
+          error: 'Forbidden: active profile ID does not match target business profile.',
         },
-        503
+        403
       );
     }
 
@@ -1915,6 +2100,17 @@ export function createWorkerApp() {
         storeSlug: verifiedMembership.bp.commerceStoreSlug,
         alreadyProvisioned: true,
       });
+    }
+
+    const cfg = parseCommerceConfig(c.env);
+    if (!cfg.apiUrl || !cfg.internalSsoSecret) {
+      return c.json(
+        {
+          code: 'COMMERCE_SSO_UNCONFIGURED',
+          error: 'Commerce store provisioning requires COMMERCE_API_URL and COMMERCE_INTERNAL_SSO_SECRET.',
+        },
+        503
+      );
     }
 
     try {
@@ -1952,8 +2148,10 @@ export function createWorkerApp() {
       };
       if (!upstream.ok || !data.storeId) {
         return c.json(
-          { error: data.error || 'Commerce API failed to provision merchant store.' },
-          (upstream.status || 502) as 502
+          {
+            error: data.error || 'Failed to provision Commerce store upstream.',
+          },
+          (upstream.status >= 400 ? upstream.status : 502) as 502
         );
       }
 
@@ -1978,17 +2176,34 @@ export function createWorkerApp() {
         201
       );
     } catch (err) {
-      console.error('[worker/provision-store] Upstream error:', err);
-      return c.json({ error: 'Unable to reach Commerce store provisioning service.' }, 502);
+      console.error('[worker/provision-store] Upstream provisioning failed:', err);
+      return c.json(
+        { error: 'Unable to reach Commerce API to provision store.' },
+        502
+      );
     }
   });
 
   app.post('/api/business-profiles/:bpId/sync-store', requireVerifiedAuth, async (c) => {
     const authUser = c.get('authUser');
     const authToken = c.get('authToken');
+    const activeProfile = c.get('activeProfile');
     const bpId = (c.req.param('bpId') || '').trim();
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(bpId)) {
       return c.json({ error: 'Invalid Business Profile ID.' }, 400);
+    }
+
+    if (
+      activeProfile?.explicit &&
+      (activeProfile.profileType !== 'business' || activeProfile.profileId !== bpId)
+    ) {
+      return c.json(
+        {
+          code: 'ACTIVE_PROFILE_MISMATCH',
+          error: 'Forbidden: active profile ID does not match target business profile.',
+        },
+        403
+      );
     }
 
     const cfg = parseCommerceConfig(c.env);
@@ -2067,6 +2282,7 @@ export function createWorkerApp() {
   app.post('/api/commerce/sso/authorize', requireVerifiedAuth, async (c) => {
     const authUser = c.get('authUser');
     const authToken = c.get('authToken');
+    const activeProfile = c.get('activeProfile');
     const rate = rateLimiter.check(`sso_auth:${authUser.uid}`, 30, 60_000);
     if (!rate.allowed) {
       return c.json({ error: 'Too many SSO authorization attempts. Please wait a moment.' }, 429);
@@ -2076,6 +2292,19 @@ export function createWorkerApp() {
     const bpId = typeof body.businessProfileId === 'string' ? body.businessProfileId.trim() : '';
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(bpId)) {
       return c.json({ error: 'Valid businessProfileId is required.' }, 400);
+    }
+
+    if (
+      activeProfile?.explicit &&
+      (activeProfile.profileType !== 'business' || activeProfile.profileId !== bpId)
+    ) {
+      return c.json(
+        {
+          code: 'ACTIVE_PROFILE_MISMATCH',
+          error: 'Forbidden: active profile ID does not match target business profile.',
+        },
+        403
+      );
     }
 
     const cfg = parseCommerceConfig(c.env);
@@ -2179,8 +2408,11 @@ export function createWorkerApp() {
       };
       if (!issueRes.ok || !issueData.code) {
         return c.json(
-          { error: issueData.error || 'Commerce API denied SSO authorization code.' },
-          (issueRes.status || 502) as 502
+          {
+            code: 'COMMERCE_SSO_UPSTREAM_DENIED',
+            error: issueData.error || 'Commerce API denied SSO authorization code.',
+          },
+          (issueRes.status >= 400 ? issueRes.status : 502) as 502
         );
       }
 
@@ -2203,13 +2435,20 @@ export function createWorkerApp() {
       });
     } catch (err) {
       console.error('[worker/commerce/sso/authorize] Upstream error:', err);
-      return c.json({ error: 'Unable to reach Commerce SSO authorization endpoint.' }, 502);
+      return c.json(
+        {
+          code: 'COMMERCE_SSO_UPSTREAM_UNREACHABLE',
+          error: 'Unable to reach Commerce SSO authorization service.',
+        },
+        502
+      );
     }
   });
 
   app.post('/api/commerce/sso/revoke', requireVerifiedAuth, async (c) => {
     const authUser = c.get('authUser');
     const authToken = c.get('authToken');
+    const activeProfile = c.get('activeProfile');
     const body = (await c.req.json().catch(() => ({}))) as {
       businessProfileId?: unknown;
       firebaseUid?: unknown;
@@ -2221,6 +2460,19 @@ export function createWorkerApp() {
     const bpId = typeof body.businessProfileId === 'string' ? body.businessProfileId.trim() : '';
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(bpId)) {
       return c.json({ error: 'Valid businessProfileId is required.' }, 400);
+    }
+
+    if (
+      activeProfile?.explicit &&
+      (activeProfile.profileType !== 'business' || activeProfile.profileId !== bpId)
+    ) {
+      return c.json(
+        {
+          code: 'ACTIVE_PROFILE_MISMATCH',
+          error: 'Forbidden: active profile ID does not match target business profile.',
+        },
+        403
+      );
     }
 
     const verifiedMembership = await verifyBusinessMembershipServer(
@@ -2278,6 +2530,58 @@ export function createWorkerApp() {
     }
   });
 
+  // Admin-only automated internal SSO secret status and zero-downtime rotation
+  app.get('/api/admin/commerce/sso/status', requireVerifiedAuth, async (c) => {
+    const isAdmin = await verifyAdminRequest(c);
+    if (!isAdmin) {
+      return c.json({ error: 'Forbidden: administrator access required.' }, 403);
+    }
+    const cfg = parseCommerceConfig(c.env);
+    const local = loadLocalSecretFile();
+    const hasSecret = Boolean(cfg.internalSsoSecret || local?.primary);
+    const keyCount =
+      cfg.validSsoSecrets && cfg.validSsoSecrets.length > 0
+        ? cfg.validSsoSecrets.length
+        : local?.validSecrets?.length || (hasSecret ? 1 : 0);
+    return c.json({
+      ok: true,
+      configured: hasSecret,
+      ssoStatus: hasSecret ? 'configured' : 'unprovisioned',
+      keyCount,
+      hasCloudflareApi: Boolean(
+        (c.env as Record<string, unknown>).CLOUDFLARE_API_TOKEN ||
+          process.env.CLOUDFLARE_API_TOKEN
+      ),
+      hasStoragePersisted: Boolean(local),
+    });
+  });
+
+  app.post('/api/admin/commerce/sso/rotate', requireVerifiedAuth, async (c) => {
+    const isAdmin = await verifyAdminRequest(c);
+    if (!isAdmin) {
+      return c.json({ error: 'Forbidden: administrator access required.' }, 403);
+    }
+    const result = await ensureAutomatedSsoSecretProvisioned({ forceRotate: true });
+    return c.json({
+      ok: result.status !== 'failed',
+      status: result.status,
+      rotated: result.rotated,
+      keyCount: result.keyCount,
+      cloudflareSynced: result.cloudflareSynced,
+      message: result.message,
+      error: result.error,
+    });
+  });
+
+  interface CachedIdempotentResponse {
+    status: number;
+    contentType: string;
+    bodyText: string;
+    expiresAtMs: number;
+  }
+  const orderIdempotencyInFlight = new Map<string, Promise<CachedIdempotentResponse>>();
+  const orderIdempotencyCache = new Map<string, CachedIdempotentResponse>();
+
   const forwardCommerceRequest = async (
     c: Context<{ Bindings: WorkerEnv; Variables: AppVariables }>,
     mountPrefix: '/api/marketplace' | '/api/commerce' | '/api/commerce/admin' | '/api',
@@ -2306,8 +2610,6 @@ export function createWorkerApp() {
     const tenantHeaders = resolveTenantForwardHeaders({
       reqHeaders: cleanReqHeaders,
       requestUrl: c.req.url,
-      defaultStoreId: options?.stripStoreOverride ? '' : cfg.defaultStoreId,
-      defaultPublishableKey: cfg.publishableKey,
       omitStoreHeaders: options?.stripStoreOverride,
     });
     for (const [key, value] of Object.entries(tenantHeaders)) {
@@ -2333,6 +2635,13 @@ export function createWorkerApp() {
       'stripe-signature',
       'x-paystack-signature',
       'verif-hash',
+      'x-looma-signature',
+      'x-looma-signature-256',
+      'x-webhook-signature',
+      'x-looma-event',
+      'x-looma-timestamp',
+      'looma-account',
+      'x-looma-account',
     ];
     for (const headerName of forwardHeaderAllowlist) {
       const val = cleanReqHeaders.get(headerName);
@@ -2343,6 +2652,7 @@ export function createWorkerApp() {
 
     const authToken = c.get('authToken');
     const authUser = c.get('authUser');
+    const activeProfile = c.get('activeProfile');
     if (authToken) {
       forwardHeaders.set('Authorization', `Bearer ${authToken}`);
     } else {
@@ -2350,6 +2660,13 @@ export function createWorkerApp() {
       if (incomingAuth) {
         forwardHeaders.set('Authorization', incomingAuth);
       }
+    }
+
+    forwardHeaders.delete(ACTIVE_PROFILE_ID_HEADER);
+    forwardHeaders.delete(ACTIVE_PROFILE_TYPE_HEADER);
+    if (activeProfile) {
+      forwardHeaders.set(ACTIVE_PROFILE_ID_HEADER, activeProfile.profileId);
+      forwardHeaders.set(ACTIVE_PROFILE_TYPE_HEADER, activeProfile.profileType);
     }
 
     if (options?.attachAdminIdentity && authUser) {
@@ -2362,6 +2679,119 @@ export function createWorkerApp() {
     const method = c.req.method.toUpperCase();
     const hasBody = method !== 'GET' && method !== 'HEAD';
     const bodyBuffer = hasBody ? await c.req.arrayBuffer() : undefined;
+
+    const reqPathname = new URL(c.req.url).pathname;
+    if (
+      method === 'POST' &&
+      (reqPathname === '/api/payments/outbox/retry' ||
+        reqPathname === '/api/commerce/payments/outbox/retry')
+    ) {
+      try {
+        const metaRes = await fetch(
+          'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+          {
+            headers: { 'Metadata-Flavor': 'Google' },
+            signal: AbortSignal.timeout(1200),
+          }
+        );
+        if (metaRes.ok) {
+          const metaData = (await metaRes.json()) as { access_token?: string };
+          if (metaData.access_token) {
+            forwardHeaders.set('X-Looma-Firestore-Token', metaData.access_token);
+          }
+        }
+      } catch {
+        // Not running in a GCP metadata environment
+      }
+    }
+    const rawIdempotencyKey = (cleanReqHeaders.get('x-idempotency-key') || '').trim();
+    const isOrderMutationPath =
+      method === 'POST' &&
+      rawIdempotencyKey.length >= 6 &&
+      (reqPathname === '/api/marketplace/orders/offline' ||
+        reqPathname === '/api/commerce/payments/initialize');
+    const idempotencyScopeKey = isOrderMutationPath
+      ? `${authUser?.uid || 'anon'}:${reqPathname}:${rawIdempotencyKey}`
+      : '';
+
+    if (idempotencyScopeKey) {
+      const now = Date.now();
+      for (const [k, entry] of orderIdempotencyCache.entries()) {
+        if (entry.expiresAtMs <= now) orderIdempotencyCache.delete(k);
+      }
+      const cached = orderIdempotencyCache.get(idempotencyScopeKey);
+      if (cached && cached.expiresAtMs > now) {
+        return new Response(cached.bodyText, {
+          status: cached.status,
+          headers: {
+            'Content-Type': cached.contentType,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'no-store',
+            'X-Idempotent-Replay': 'true',
+          },
+        });
+      }
+      const pending = orderIdempotencyInFlight.get(idempotencyScopeKey);
+      if (pending) {
+        const resolved = await pending;
+        return new Response(resolved.bodyText, {
+          status: resolved.status,
+          headers: {
+            'Content-Type': resolved.contentType,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'no-store',
+            'X-Idempotent-Replay': 'true',
+          },
+        });
+      }
+    }
+
+    if (idempotencyScopeKey) {
+      const execPromise = (async (): Promise<CachedIdempotentResponse> => {
+        const upstreamRes = await fetchCommerceUpstream(c.env, upstreamUrl, {
+          method,
+          headers: forwardHeaders,
+          body: bodyBuffer && bodyBuffer.byteLength > 0 ? bodyBuffer : undefined,
+          redirect: 'manual',
+        });
+        const bodyText = await upstreamRes.text();
+        const contentType = upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8';
+        const record: CachedIdempotentResponse = {
+          status: upstreamRes.status,
+          contentType,
+          bodyText,
+          expiresAtMs: Date.now() + 5 * 60_000,
+        };
+        if (upstreamRes.ok) {
+          orderIdempotencyCache.set(idempotencyScopeKey, record);
+        }
+        return record;
+      })();
+
+      orderIdempotencyInFlight.set(idempotencyScopeKey, execPromise);
+      try {
+        const result = await execPromise;
+        return new Response(result.bodyText, {
+          status: result.status,
+          headers: {
+            'Content-Type': result.contentType,
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'no-store',
+          },
+        });
+      } catch (err) {
+        console.error('[worker/commerce/proxy] Upstream idempotent request failed:', err);
+        return c.json(
+          {
+            code: 'COMMERCE_UPSTREAM_UNREACHABLE',
+            error: 'Unable to reach the configured Commerce API upstream server.',
+          },
+          502
+        );
+      } finally {
+        orderIdempotencyInFlight.delete(idempotencyScopeKey);
+      }
+    }
 
     try {
       const upstreamRes = await fetchCommerceUpstream(c.env, upstreamUrl, {
@@ -2421,11 +2851,43 @@ export function createWorkerApp() {
       return c.json({ error: 'Marketplace rate limit exceeded.' }, 429);
     }
     const isProtectedOrderRoute = c.req.path.startsWith('/api/marketplace/orders/');
-    if (isProtectedOrderRoute || (c.req.method !== 'GET' && c.req.method !== 'HEAD')) {
+    const hasAuthHeader = Boolean(c.req.header('authorization'));
+    if (
+      isProtectedOrderRoute ||
+      hasAuthHeader ||
+      (c.req.method !== 'GET' && c.req.method !== 'HEAD')
+    ) {
       return requireVerifiedAuth(c, async () => {
         return;
       }).then((maybeDenied) => {
         if (maybeDenied instanceof Response) return maybeDenied;
+        const activeProfile = c.get('activeProfile');
+        if (
+          c.req.path === '/api/marketplace/orders/selling' &&
+          activeProfile?.explicit &&
+          activeProfile.profileType === 'personal'
+        ) {
+          return c.json(
+            {
+              code: 'BUSINESS_PROFILE_REQUIRED',
+              error: 'Seller orders require switching to an active Business Profile.',
+            },
+            403
+          );
+        }
+        if (
+          c.req.path === '/api/marketplace/orders/mine' &&
+          activeProfile?.explicit &&
+          activeProfile.profileType === 'business'
+        ) {
+          return c.json(
+            {
+              code: 'PERSONAL_PROFILE_REQUIRED',
+              error: 'Personal buyer orders cannot be loaded in Business mode.',
+            },
+            403
+          );
+        }
         return forwardCommerceRequest(c, '/api/marketplace');
       });
     }
@@ -2433,7 +2895,27 @@ export function createWorkerApp() {
   });
 
   app.all('/api/uploads/*', async (c) => {
-    return forwardCommerceRequest(c, '/api');
+    const proxied = await forwardCommerceRequest(c, '/api');
+    const safeHeaders = new Headers(proxied.headers);
+    const rawMime = (safeHeaders.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const isSafeInlineUpload =
+      rawMime === 'image/jpeg' ||
+      rawMime === 'image/png' ||
+      rawMime === 'image/webp' ||
+      rawMime === 'image/gif' ||
+      rawMime === 'image/avif' ||
+      rawMime === 'video/mp4' ||
+      rawMime === 'video/quicktime';
+    safeHeaders.set('X-Content-Type-Options', 'nosniff');
+    safeHeaders.set('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'none'; script-src 'none'");
+    if (!isSafeInlineUpload) {
+      safeHeaders.set('Content-Type', 'application/octet-stream');
+      safeHeaders.set('Content-Disposition', 'attachment');
+    }
+    return new Response(proxied.body, {
+      status: proxied.status,
+      headers: safeHeaders,
+    });
   });
 
   app.all('/api/commerce/admin/*', async (c) => {
@@ -2458,7 +2940,12 @@ export function createWorkerApp() {
       );
     }
 
-    if (requiresVerifiedBuyerAuth(c.req.method, subpath)) {
+    const hasAuthHeader = Boolean(c.req.header('authorization'));
+    const hasProfileHeader = Boolean(c.req.header('x-active-profile-id'));
+    if (
+      requiresVerifiedBuyerAuth(c.req.method, subpath) ||
+      (hasAuthHeader && hasProfileHeader)
+    ) {
       let authorized = false;
       const maybeDenied = await requireVerifiedAuth(c, async () => {
         authorized = true;
@@ -2512,29 +2999,34 @@ export function createWorkerApp() {
     };
 
     try {
-      const upstream = await fetch(canonicalUrl, {
-        method: 'GET',
-        redirect: 'follow',
+      const safeFetch = await fetchSafePublicUrl(canonicalUrl, {
+        maxRedirects: 3,
         signal: AbortSignal.timeout(5000),
         headers: {
           Accept: 'text/html,application/xhtml+xml,image/*,video/*;q=0.8,*/*;q=0.5',
           'User-Agent': 'Mozilla/5.0 (compatible; LoomaLinkPreview/1.0)',
         },
       });
-
-      const finalUrl = upstream.url || canonicalUrl;
-      const finalCheck = isSafePublicPreviewUrl(finalUrl);
-      if (!finalCheck.valid) {
-        return c.json({ error: 'Redirect target is not a public URL.' }, 400);
+      if (!safeFetch.ok) {
+        return c.json({ error: safeFetch.reason }, safeFetch.status as 400);
       }
 
+      const upstream = safeFetch.response;
+      const finalUrl = safeFetch.finalUrl || canonicalUrl;
+
       const contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      const parsedFinalUrl = new URL(finalUrl);
+      const cleanHostname = parsedFinalUrl.hostname.replace(/^www\./, '');
       if (contentType.startsWith('image/')) {
         const preview: LinkPreviewMetadata = {
-          ...buildFallbackLinkPreview(finalUrl),
           url: canonicalUrl,
           finalUrl,
+          hostname: cleanHostname,
+          siteName: cleanHostname,
+          title: cleanHostname,
+          description: '',
           imageUrl: finalUrl,
+          videoUrl: '',
           mediaKind: 'image',
         };
         saveCache(preview);
@@ -2542,9 +3034,13 @@ export function createWorkerApp() {
       }
       if (contentType.startsWith('video/')) {
         const preview: LinkPreviewMetadata = {
-          ...buildFallbackLinkPreview(finalUrl),
           url: canonicalUrl,
           finalUrl,
+          hostname: cleanHostname,
+          siteName: cleanHostname,
+          title: cleanHostname,
+          description: '',
+          imageUrl: '',
           videoUrl: finalUrl,
           mediaKind: 'video',
         };
@@ -2553,9 +3049,7 @@ export function createWorkerApp() {
       }
 
       if (!upstream.ok || (!contentType.includes('html') && !contentType.includes('xhtml'))) {
-        const fallback = buildFallbackLinkPreview(canonicalUrl);
-        saveCache(fallback);
-        return c.json({ ok: true, preview: fallback });
+        return c.json({ error: 'Upstream URL did not return link preview metadata.' }, 502);
       }
 
       const reader = upstream.body?.getReader();
@@ -2589,8 +3083,7 @@ export function createWorkerApp() {
       saveCache(preview);
       return c.json({ ok: true, preview });
     } catch {
-      const fallback = buildFallbackLinkPreview(canonicalUrl);
-      return c.json({ ok: true, preview: fallback });
+      return c.json({ error: 'Unable to fetch link preview metadata.' }, 502);
     }
   });
 
@@ -2652,23 +3145,8 @@ export function createWorkerApp() {
 
       const fetchAssetHtml = async (assetPath: string): Promise<Response> => {
         const primary = await fetchSingleAsset(assetPath);
-        if (primary.ok || assetPath === '/index.html') {
+        if (primary.ok || assetPath === '/index.html' || assetPath.startsWith('/seller')) {
           return primary;
-        }
-        if (assetPath.startsWith('/seller')) {
-          const cfg = parseCommerceConfig(c.env);
-          if (cfg.apiUrl) {
-            try {
-              const upstream = await fetchCommerceUpstream(
-                c.env,
-                new URL('/seller/', cfg.apiUrl).toString(),
-                c.req.raw
-              );
-              if (upstream.ok) return upstream;
-            } catch {
-              // fallback to root index if upstream fails
-            }
-          }
         }
         return fetchSingleAsset('/index.html');
       };
@@ -2708,19 +3186,6 @@ export function createWorkerApp() {
           return fetchAssetHtml('/admin/index.html');
         }
         if (pathname.startsWith('/seller')) {
-          const cfg = parseCommerceConfig(c.env);
-          if (cfg.apiUrl) {
-            try {
-              const upstream = await fetchCommerceUpstream(
-                c.env,
-                new URL(pathname + url.search, cfg.apiUrl).toString(),
-                c.req.raw
-              );
-              if (upstream.ok) return upstream;
-            } catch {
-              // fallback below
-            }
-          }
           return fetchAssetHtml('/seller/index.html');
         }
         if (pathname.startsWith('/landingpage') || pathname.startsWith('/landing')) {

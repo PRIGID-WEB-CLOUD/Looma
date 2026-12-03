@@ -8,14 +8,10 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Outbound email queue collection (write-only queue)
+    // Outbound email queue collection — server Admin SDK only (F-06 remediation)
+    // Client SDK writes are strictly denied to prevent unauthenticated email relay / phishing.
     match /mail/{mailId} {
-      allow create: if request.resource.data.to is string
-        && request.resource.data.to.size() <= 320
-        && (!('storeId' in request.resource.data) || (request.resource.data.storeId is string && request.resource.data.storeId.size() <= 64))
-        && request.resource.data.message is map
-        && request.resource.data.delivery is map;
-      allow read, update, delete: if false;
+      allow read, write: if false;
     }
   }
 }

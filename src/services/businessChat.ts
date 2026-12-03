@@ -26,6 +26,7 @@ import type {
   BusinessChatStatus,
   BusinessChatThread,
 } from '../types/businessChat';
+import { computeThreadPreviewAfterMessageDelete } from '../utils/unifiedMessaging';
 
 function timestampToMs(val: unknown): number {
   if (val instanceof Timestamp) return val.toMillis();
@@ -46,10 +47,38 @@ function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${rand}`;
 }
 
-export function buildBusinessChatId(businessProfileId: string, customerUid: string): string {
+export function buildBusinessChatId(
+  businessProfileId: string,
+  customerUid: string,
+  customerBusinessProfileId?: string
+): string {
   const cleanBp = businessProfileId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const cleanCustBp = (customerBusinessProfileId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (cleanCustBp) {
+    return `bchat_${cleanBp}_bp_${cleanCustBp}`.slice(0, 128);
+  }
   const cleanCust = customerUid.replace(/[^a-zA-Z0-9_-]/g, '');
   return `bchat_${cleanBp}_${cleanCust}`.slice(0, 128);
+}
+
+function sanitizeBusinessChatSlug(raw: string): string {
+  const cleaned = (raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  return cleaned.length >= 2 ? cleaned : 'business';
+}
+
+function sanitizeParticipantIds(ids: string[]): string[] {
+  return Array.from(
+    new Set(
+      ids
+        .map((id) => (id || '').trim())
+        .filter((id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id))
+    )
+  ).slice(0, 50);
 }
 
 function mapBusinessChatThread(id: string, d: Record<string, unknown>): BusinessChatThread {
@@ -70,6 +99,12 @@ function mapBusinessChatThread(id: string, d: Record<string, unknown>): Business
     customerName: String(d.customerName || 'Customer'),
     customerAvatar: String(d.customerAvatar || ''),
     customerHandle: String(d.customerHandle || ''),
+    ...(d.customerType === 'business'
+      ? { customerType: 'business' as const }
+      : {}),
+    ...(typeof d.customerBusinessProfileId === 'string' && d.customerBusinessProfileId
+      ? { customerBusinessProfileId: d.customerBusinessProfileId }
+      : {}),
     participantIds: Array.isArray(d.participantIds) ? d.participantIds.map(String) : [],
     status,
     labels: Array.isArray(d.labels) ? d.labels.map(String) : [],
@@ -178,6 +213,8 @@ export async function startOrOpenBusinessInquiry(params: {
   customerName: string;
   customerAvatar: string;
   customerHandle: string;
+  customerType?: 'personal' | 'business';
+  customerBusinessProfileId?: string;
   actorUid: string;
   initialMessage?: string;
   linkedProduct?: {
@@ -191,30 +228,70 @@ export async function startOrOpenBusinessInquiry(params: {
   };
   linkedOrderId?: string;
 }): Promise<BusinessChatThread> {
-  const chatId = buildBusinessChatId(params.businessProfileId, params.customerUid);
+  const isBusinessInitiator =
+    params.customerType === 'business' && Boolean(params.customerBusinessProfileId);
+  const chatId = buildBusinessChatId(
+    params.businessProfileId,
+    params.customerUid,
+    isBusinessInitiator ? params.customerBusinessProfileId : undefined
+  );
 
   try {
     // Query safely via allow list predicate so nonexistent threads return empty without permission-denied
+    const isPersonalCustomerQuery =
+      !isBusinessInitiator && params.actorUid === params.customerUid;
     const existingSnap = await getDocs(
-      query(
-        collection(db, 'businessChats'),
-        where('businessProfileId', '==', params.businessProfileId),
-        where('customerUid', '==', params.customerUid)
-      )
+      isPersonalCustomerQuery
+        ? query(
+            collection(db, 'businessChats'),
+            where('businessProfileId', '==', params.businessProfileId),
+            where('customerUid', '==', params.customerUid)
+          )
+        : query(
+            collection(db, 'businessChats'),
+            where('id', '==', chatId),
+            where('participantIds', 'array-contains', params.actorUid)
+          )
     );
 
-    const existingDoc = existingSnap.docs[0];
+    const existingDoc =
+      existingSnap.docs.find((d) => d.id === chatId) ||
+      (isPersonalCustomerQuery
+        ? existingSnap.docs.find((d) => !d.data()?.customerBusinessProfileId)
+        : existingSnap.docs[0]);
+
+    const targetStaffUids = await resolveStaffUidsForBusiness(
+      params.businessProfileId,
+      params.businessOwnerUid
+    );
+    const initiatorStaffUids =
+      isBusinessInitiator && params.customerBusinessProfileId
+        ? await resolveStaffUidsForBusiness(
+            params.customerBusinessProfileId,
+            params.customerUid
+          )
+        : [];
+
+    const isTargetBusinessActor =
+      !isBusinessInitiator &&
+      params.actorUid !== params.customerUid &&
+      targetStaffUids.includes(params.actorUid);
+
     if (existingDoc) {
       const existingThread = mapBusinessChatThread(existingDoc.id, existingDoc.data());
-      const staffUids = await resolveStaffUidsForBusiness(
-        params.businessProfileId,
-        params.businessOwnerUid
-      );
-      const mergedParticipants = Array.from(
-        new Set([params.customerUid, ...existingThread.participantIds, ...staffUids])
-      ).slice(0, 50);
+      const mergedParticipants = sanitizeParticipantIds([
+        params.customerUid,
+        params.actorUid,
+        ...existingThread.participantIds,
+        ...targetStaffUids,
+        ...initiatorStaffUids,
+      ]);
 
-      if (params.linkedProduct || params.linkedOrderId || mergedParticipants.length !== existingThread.participantIds.length) {
+      if (
+        params.linkedProduct ||
+        params.linkedOrderId ||
+        mergedParticipants.length !== existingThread.participantIds.length
+      ) {
         await updateDoc(doc(db, 'businessChats', existingThread.id), {
           participantIds: mergedParticipants,
           ...(params.linkedProduct
@@ -239,9 +316,9 @@ export async function startOrOpenBusinessInquiry(params: {
             participantIds: mergedParticipants,
           },
           senderUid: params.actorUid,
-          senderType: params.actorUid === params.customerUid ? 'customer' : 'business',
-          senderName: params.actorUid === params.customerUid ? params.customerName : params.businessName,
-          senderAvatar: params.actorUid === params.customerUid ? params.customerAvatar : params.businessAvatar,
+          senderType: isTargetBusinessActor ? 'business' : 'customer',
+          senderName: isTargetBusinessActor ? params.businessName : params.customerName,
+          senderAvatar: isTargetBusinessActor ? params.businessAvatar : params.customerAvatar,
           text: params.initialMessage.trim(),
           messageType: params.linkedProduct ? 'product' : params.linkedOrderId ? 'order' : 'text',
           ...(params.linkedProduct && typeof params.linkedProduct.priceCents === 'number'
@@ -268,27 +345,31 @@ export async function startOrOpenBusinessInquiry(params: {
       };
     }
 
-    const staffUids = await resolveStaffUidsForBusiness(
-      params.businessProfileId,
-      params.businessOwnerUid
-    );
-    const participantIds = Array.from(
-      new Set([params.customerUid, params.actorUid, ...staffUids].filter(Boolean))
-    ).slice(0, 50);
+    const participantIds = sanitizeParticipantIds([
+      params.customerUid,
+      params.actorUid,
+      ...targetStaffUids,
+      ...initiatorStaffUids,
+    ]);
 
     const previewText = params.initialMessage?.trim().slice(0, 500) || 'Started a conversation';
-    const isCustomerActor = params.actorUid === params.customerUid;
 
     const payload = {
       id: chatId,
       businessProfileId: params.businessProfileId,
       businessName: params.businessName.slice(0, 80) || 'Business',
       businessAvatar: (params.businessAvatar || '').slice(0, 250000),
-      businessSlug: params.businessSlug.slice(0, 64) || 'business',
+      businessSlug: sanitizeBusinessChatSlug(params.businessSlug),
       customerUid: params.customerUid,
       customerName: params.customerName.slice(0, 80) || 'Customer',
       customerAvatar: (params.customerAvatar || '').slice(0, 250000),
       customerHandle: (params.customerHandle || '').slice(0, 64),
+      ...(isBusinessInitiator && params.customerBusinessProfileId
+        ? {
+            customerType: 'business' as const,
+            customerBusinessProfileId: params.customerBusinessProfileId,
+          }
+        : {}),
       participantIds,
       status: 'open' as const,
       labels: [],
@@ -306,9 +387,9 @@ export async function startOrOpenBusinessInquiry(params: {
       ...(params.linkedOrderId ? { linkedOrderId: params.linkedOrderId.slice(0, 128) } : {}),
       lastMessageText: previewText,
       lastMessageSenderId: params.actorUid,
-      lastMessageSenderType: isCustomerActor ? ('customer' as const) : ('business' as const),
-      unreadByBusiness: isCustomerActor,
-      unreadByCustomer: !isCustomerActor,
+      lastMessageSenderType: isTargetBusinessActor ? ('business' as const) : ('customer' as const),
+      unreadByBusiness: !isTargetBusinessActor,
+      unreadByCustomer: isTargetBusinessActor,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -326,6 +407,10 @@ export async function startOrOpenBusinessInquiry(params: {
       customerName: payload.customerName,
       customerAvatar: payload.customerAvatar,
       customerHandle: payload.customerHandle,
+      ...(payload.customerType ? { customerType: payload.customerType } : {}),
+      ...(payload.customerBusinessProfileId
+        ? { customerBusinessProfileId: payload.customerBusinessProfileId }
+        : {}),
       participantIds,
       status: 'open',
       labels: [],
@@ -348,9 +433,9 @@ export async function startOrOpenBusinessInquiry(params: {
       await sendBusinessChatMessage({
         thread: createdThread,
         senderUid: params.actorUid,
-        senderType: isCustomerActor ? 'customer' : 'business',
-        senderName: isCustomerActor ? params.customerName : params.businessName,
-        senderAvatar: isCustomerActor ? params.customerAvatar : params.businessAvatar,
+        senderType: isTargetBusinessActor ? 'business' : 'customer',
+        senderName: isTargetBusinessActor ? params.businessName : params.customerName,
+        senderAvatar: isTargetBusinessActor ? params.businessAvatar : params.customerAvatar,
         text: params.initialMessage.trim(),
         messageType: params.linkedProduct ? 'product' : params.linkedOrderId ? 'order' : 'text',
         ...(params.linkedProduct && typeof params.linkedProduct.priceCents === 'number'
@@ -372,7 +457,7 @@ export async function startOrOpenBusinessInquiry(params: {
     }
 
     // Automated Welcome / Away response when a customer initiates a new business conversation
-    if (isCustomerActor) {
+    if (!isTargetBusinessActor) {
       const settings = await getBusinessMessagingSettings(params.businessProfileId);
       if (settings.welcomeEnabled && settings.welcomeMessage.trim()) {
         await sendBusinessChatMessage({
@@ -462,7 +547,7 @@ export async function sendBusinessChatMessage(params: {
         actorId: params.senderUid,
         actorName: params.senderName,
         actorAvatar: params.senderAvatar,
-        type: 'system',
+        type: 'mention',
         title: `New inquiry from ${params.senderName}`,
         body: cleanText.slice(0, 220),
         targetId: params.thread.id,
@@ -491,6 +576,76 @@ export async function sendBusinessChatMessage(params: {
       OperationType.WRITE,
       `businessChats/${params.thread.id}/messages/${messageId}`
     );
+  }
+}
+
+export async function deleteBusinessChatMessage(params: {
+  thread: BusinessChatThread;
+  messageId: string;
+  remainingMessages: BusinessChatMessage[];
+  actorUid: string;
+}): Promise<void> {
+  const { thread, messageId, remainingMessages, actorUid } = params;
+  if (!thread.id || !messageId) return;
+
+  const remaining = remainingMessages.filter((m) => m.id !== messageId);
+  const nextPreview = computeThreadPreviewAfterMessageDelete(remaining, actorUid);
+
+  try {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'businessChats', thread.id, 'messages', messageId));
+    batch.update(doc(db, 'businessChats', thread.id), {
+      lastMessageText: nextPreview.lastMessageText,
+      lastMessageSenderId: nextPreview.lastMessageSenderId,
+      lastMessageSenderType: nextPreview.lastMessageSenderType,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      OperationType.DELETE,
+      `businessChats/${thread.id}/messages/${messageId}`
+    );
+  }
+}
+
+export async function deleteBusinessChatThread(params: {
+  chatId: string;
+  actorUid: string;
+}): Promise<void> {
+  const { chatId, actorUid } = params;
+  if (!chatId || !actorUid) return;
+
+  try {
+    const msgSnap = await getDocs(
+      query(
+        collection(db, 'businessChats', chatId, 'messages'),
+        where('participantIds', 'array-contains', actorUid)
+      )
+    );
+
+    const messageDocs = msgSnap.docs;
+    const CHUNK_SIZE = 450;
+    for (let i = 0; i < messageDocs.length; i += CHUNK_SIZE) {
+      const chunk = messageDocs.slice(i, i + CHUNK_SIZE);
+      const batch = writeBatch(db);
+      for (const d of chunk) {
+        batch.delete(d.ref);
+      }
+      if (i + CHUNK_SIZE >= messageDocs.length) {
+        batch.delete(doc(db, 'businessChats', chatId));
+      }
+      await batch.commit();
+    }
+
+    if (messageDocs.length === 0) {
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'businessChats', chatId));
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `businessChats/${chatId}`);
   }
 }
 
@@ -524,32 +679,77 @@ export function subscribeBusinessInboxChats(
   );
 }
 
+export function subscribeUnifiedBusinessChatsForUser(
+  uid: string,
+  onChange: (threads: BusinessChatThread[]) => void
+): Unsubscribe {
+  if (!uid) {
+    onChange([]);
+    return () => {};
+  }
+  const byParticipant = new Map<string, BusinessChatThread>();
+  const byCustomer = new Map<string, BusinessChatThread>();
+
+  const emitMerged = () => {
+    const merged = new Map<string, BusinessChatThread>();
+    for (const [id, t] of byCustomer) merged.set(id, t);
+    for (const [id, t] of byParticipant) merged.set(id, t);
+    onChange(
+      Array.from(merged.values()).sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+    );
+  };
+
+  const unsubParticipant = onSnapshot(
+    query(
+      collection(db, 'businessChats'),
+      where('participantIds', 'array-contains', uid)
+    ),
+    (snap) => {
+      byParticipant.clear();
+      for (const d of snap.docs) {
+        const mapped = mapBusinessChatThread(d.id, d.data());
+        byParticipant.set(mapped.id, mapped);
+      }
+      emitMerged();
+    },
+    (err) => {
+      console.warn('Unable to subscribe participant businessChats:', err);
+      byParticipant.clear();
+      emitMerged();
+    }
+  );
+
+  const unsubCustomer = onSnapshot(
+    query(
+      collection(db, 'businessChats'),
+      where('customerUid', '==', uid)
+    ),
+    (snap) => {
+      byCustomer.clear();
+      for (const d of snap.docs) {
+        const mapped = mapBusinessChatThread(d.id, d.data());
+        byCustomer.set(mapped.id, mapped);
+      }
+      emitMerged();
+    },
+    (err) => {
+      console.warn('Unable to subscribe customer businessChats:', err);
+      byCustomer.clear();
+      emitMerged();
+    }
+  );
+
+  return () => {
+    unsubParticipant();
+    unsubCustomer();
+  };
+}
+
 export function subscribeCustomerBusinessInquiries(
   customerUid: string,
   onChange: (threads: BusinessChatThread[]) => void
 ): Unsubscribe {
-  if (!customerUid) {
-    onChange([]);
-    return () => {};
-  }
-  const q = query(
-    collection(db, 'businessChats'),
-    where('customerUid', '==', customerUid)
-  );
-  return onSnapshot(
-    q,
-    (snap) => {
-      onChange(
-        snap.docs
-          .map((d) => mapBusinessChatThread(d.id, d.data()))
-          .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
-      );
-    },
-    (err) => {
-      console.warn('Unable to subscribe customer businessChats:', err);
-      onChange([]);
-    }
-  );
+  return subscribeUnifiedBusinessChatsForUser(customerUid, onChange);
 }
 
 export function subscribeBusinessChatMessages(

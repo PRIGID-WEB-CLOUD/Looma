@@ -5,6 +5,7 @@ import { addEvent, getChannelCredentials, persistCredentials, encryptSecret, dec
 import { requireAdmin } from "../middleware/requireAdmin";
 import { db, twitterHashtagsTable, twitterAutoRulesTable, twitterTweetQueueTable, twitterContentTemplatesTable, twitterSchedulerSettingsTable } from "@workspace/db";
 import { and, desc, eq } from "drizzle-orm";
+import { escapeHtml, safeInlineJson } from "../services/payments/paymentSecurity";
 
 const router = Router();
 router.use("/twitter", (req, res, next) => {
@@ -517,19 +518,19 @@ router.get("/twitter/callback", async (req, res) => {
 
   if (oauthError) {
     console.error("[Twitter/X OAuth Callback Error]", oauthError);
-    return res.send(`
+    res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
+    return res.status(400).send(`
       <html>
         <body style="font-family: sans-serif; text-align: center; padding: 40px; color: #ba1a1a;">
           <h2>Authentication Failed</h2>
-          <p>${oauthError}</p>
-          <button onclick="window.close()" style="padding: 10px 20px; background: #000; color: #fff; border: none; border-radius: 6px; cursor: pointer;">Close Window</button>
+          <p>${escapeHtml(String(oauthError))}</p>
         </body>
       </html>
     `);
   }
 
   if (!code || !state) {
-    return res.status(400).send("Authorization code and state are required.");
+    return res.status(400).type("text/plain").send("Authorization code and state are required.");
   }
 
   try {
@@ -599,28 +600,38 @@ router.get("/twitter/callback", async (req, res) => {
 
     console.log("[Twitter/X OAuth Code Exchange Success] Credentials saved securely.");
 
+    let targetOrigin = "";
+    try {
+      targetOrigin = new URL(callbackUrl).origin;
+    } catch {
+      targetOrigin = "";
+    }
+
     return res.send(`
       <html>
         <body style="font-family: sans-serif; text-align: center; padding: 40px; background: #fafafa; color: #0b1c30;">
           <h2 style="font-family: serif; font-size: 24px; margin-bottom: 10px;">Connection Successful!</h2>
-          <p style="color: #7c839b; font-size: 14px; margin-bottom: 24px;">Your X (Twitter) account was successfully linked to Luxe Boutique.</p>
+          <p style="color: #7c839b; font-size: 14px; margin-bottom: 24px;">Your X (Twitter) account was successfully linked.</p>
           <script>
-            if (window.opener) {
-              window.opener.postMessage({ type: "TWITTER_OAUTH_SUCCESS" }, "*");
-            }
-            window.close();
+            (function () {
+              var origin = ${safeInlineJson(targetOrigin)};
+              if (window.opener && origin) {
+                window.opener.postMessage({ type: "TWITTER_OAUTH_SUCCESS" }, origin);
+              }
+              window.close();
+            })();
           </script>
         </body>
       </html>
     `);
   } catch (err) {
     console.error("[Twitter/X OAuth Exchange Exception]", err);
-    return res.send(`
+    res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
+    return res.status(400).send(`
       <html>
         <body style="font-family: sans-serif; text-align: center; padding: 40px; color: #ba1a1a;">
           <h2>Connection Failed</h2>
-          <p>${err instanceof Error ? err.message : String(err)}</p>
-          <button onclick="window.close()" style="padding: 10px 20px; background: #000; color: #fff; border: none; border-radius: 6px; cursor: pointer; margin-top: 20px;">Close Window</button>
+          <p>${escapeHtml(err instanceof Error ? err.message : "Authorization failed.")}</p>
         </body>
       </html>
     `);

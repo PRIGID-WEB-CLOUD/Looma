@@ -1,46 +1,41 @@
 import { Router, type Response } from "express";
 import { requireAdmin } from "../middleware/requireAdmin";
-import { db, appSettingsTable, storesTable, ordersTable } from "@workspace/db";
+import { db, appSettingsTable, ordersTable } from "@workspace/db";
 import { addEvent } from "./channels";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { randomUUID } from "crypto";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { encryptCredential, isEncryptedCredential } from "../services/credentialVault";
+import { verifyDhlWebhookSignature } from "../services/externalWebhookSecurity";
 
 const router = Router();
 
-// Public webhook for DHL express flight scans and parcel updates
+// Public webhook for DHL express flight scans and parcel updates (HMAC-verified, fail-closed)
 router.post("/shipping/dhl/webhook", async (req: TenantRequest, res: Response) => {
   try {
+    const rawBody = (req as unknown as { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
+    const sigHeader =
+      (req.get("x-dhl-signature") || req.get("x-webhook-signature") || "").trim() || undefined;
+    const verification = verifyDhlWebhookSignature(
+      rawBody,
+      sigHeader,
+      process.env.DHL_WEBHOOK_SECRET
+    );
+    if (!verification.valid) {
+      return res.status(401).json({
+        error: verification.reason || "Unauthorized DHL webhook signature.",
+        code: "INVALID_WEBHOOK_SIGNATURE",
+      });
+    }
+
     const payload = (req.body || {}) as Record<string, any>;
-    let storeId = req.storeId;
-
-    const candidateStoreRef =
-      (typeof req.query.storeId === "string" ? req.query.storeId : undefined) ||
-      (typeof req.headers["x-store-id"] === "string" ? req.headers["x-store-id"] : undefined) ||
-      (typeof payload.storeId === "string" ? payload.storeId : undefined);
-
-    if (!storeId && candidateStoreRef?.trim()) {
-      const [storeRow] = await db
-        .select({ id: storesTable.id })
-        .from(storesTable)
-        .where(eq(storesTable.id, candidateStoreRef.trim()))
-        .limit(1);
-      storeId = storeRow?.id;
-    }
-
-    if (!storeId && typeof payload.storeSlug === "string" && payload.storeSlug.trim()) {
-      const [storeRow] = await db
-        .select({ id: storesTable.id })
-        .from(storesTable)
-        .where(eq(storesTable.slug, payload.storeSlug.trim().toLowerCase()))
-        .limit(1);
-      storeId = storeRow?.id;
-    }
-
     const orderRef =
       (typeof payload.orderId === "string" ? payload.orderId : undefined) ||
       (typeof payload.orderReference === "string" ? payload.orderReference : undefined);
-    if (!storeId && orderRef?.trim()) {
+
+    // Derive store strictly from a real persisted order record (never trust unverified storeId/storeSlug)
+    let storeId: string | undefined;
+    if (orderRef?.trim()) {
       const [orderRow] = await db
         .select({ storeId: ordersTable.storeId })
         .from(ordersTable)
@@ -51,7 +46,7 @@ router.post("/shipping/dhl/webhook", async (req: TenantRequest, res: Response) =
 
     if (!storeId) {
       return res.status(400).json({
-        error: "Unable to map DHL webhook event to a store tenant.",
+        error: "Unable to map DHL webhook event to a verified order/store tenant.",
         code: "UNMAPPED_TENANT",
       });
     }
@@ -59,13 +54,13 @@ router.post("/shipping/dhl/webhook", async (req: TenantRequest, res: Response) =
     await addEvent(
       "dhl",
       "Scan Update",
-      `DHL Express event: ${payload?.eventCode || "transit_scan"}`,
+      `DHL Express event: ${String(payload?.eventCode || "transit_scan").slice(0, 80)}`,
       "sync",
       storeId
     );
     return res.json({ status: "ACKNOWLEDGED", storeId });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    return res.status(500).json({ error: "Failed to process DHL webhook." });
   }
 });
 
@@ -105,8 +100,11 @@ router.post("/shipping/dhl/config", async (req: TenantRequest, res: Response) =>
       ["dhl_signature_required", String(signatureRequired ?? true)],
     ];
 
-    if (apiSecret && apiSecret !== "●●●●●●●●") {
-      entries.push(["dhl_api_secret", apiSecret]);
+    if (apiSecret && typeof apiSecret === "string" && apiSecret !== "●●●●●●●●") {
+      const encryptedSecret = isEncryptedCredential(apiSecret)
+        ? apiSecret
+        : encryptCredential(apiSecret);
+      entries.push(["dhl_api_secret", encryptedSecret]);
     }
 
     for (const [key, value] of entries) {

@@ -109,12 +109,7 @@ export async function resolveTeamRole(
     return null;
   }
 
-  // Legacy fallback: BUSINESS_OWNER store creator without a teamMembersTable row
-  if (systemRole === "BUSINESS_OWNER") {
-    return "Owner";
-  }
-
-  // Fail closed when no active team membership exists for BUSINESS
+  // Fail closed when no active team membership exists (including BUSINESS_OWNER)
   return null;
 }
 
@@ -155,6 +150,14 @@ function matchesPrefix(path: string, prefix: string): boolean {
   return path === prefix || path.startsWith(`${prefix}/`);
 }
 
+export function resolveRouteAccessPath(baseUrl: string | undefined, reqPath: string | undefined): string {
+  const cleanBase = String(baseUrl || "").split("?")[0].replace(/\/+$/, "");
+  const cleanPath = String(reqPath || "/").split("?")[0];
+  const combined = `${cleanBase}${cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}`}`;
+  const withoutApi = combined.replace(/^\/api(?=\/|$)/i, "");
+  return (withoutApi || "/").toLowerCase();
+}
+
 export function evaluateTeamAccess(
   teamRole: TeamRole,
   method: string,
@@ -162,7 +165,7 @@ export function evaluateTeamAccess(
   systemRole?: UserRole
 ): { allowed: boolean; error?: string } {
   const upperMethod = (method || "GET").toUpperCase();
-  const normalizedPath = (reqPath || "/").split("?")[0].toLowerCase();
+  const normalizedPath = resolveRouteAccessPath("", reqPath);
   const isMutation = ["POST", "PUT", "DELETE", "PATCH"].includes(upperMethod);
 
   if (systemRole === "PLATFORM_ADMIN" || teamRole === "Owner") {
@@ -181,8 +184,17 @@ export function evaluateTeamAccess(
     };
   }
 
-  // Team, settings, and payment provider mutations are strictly Owner-only
-  const ownerOnlyWritePrefixes = ["/apikeys", "/settings", "/team", "/payments/providers"];
+  // Team, settings, payment provider, COD policy, outbox recovery, and refund mutations are strictly Owner-only
+  const ownerOnlyWritePrefixes = [
+    "/apikeys",
+    "/settings",
+    "/team",
+    "/payments/providers",
+    "/payments/refund",
+    "/payments/cod-policy",
+    "/payments/outbox",
+    "/payments/ledger",
+  ];
   if (isMutation && ownerOnlyWritePrefixes.some((p) => matchesPrefix(normalizedPath, p))) {
     return {
       allowed: false,
@@ -287,6 +299,18 @@ export async function requireAdmin(req: TenantRequest, res: Response, next: Next
     return res.status(403).json({ error: "Access Denied: You do not have permission for this store." });
   }
 
+  // Business Profile ownership binding check for BP-linked stores
+  if (
+    row.user.role !== "PLATFORM_ADMIN" &&
+    req.store?.businessProfileId &&
+    row.session.businessProfileId !== req.store.businessProfileId
+  ) {
+    return res.status(403).json({
+      error: "Access Denied: Verified Looma Business Profile session is required for this store.",
+      code: "BUSINESS_PROFILE_BINDING_REQUIRED",
+    });
+  }
+
   const systemRole = row.user.role as UserRole;
   if (systemRole !== "BUSINESS" && systemRole !== "BUSINESS_OWNER" && systemRole !== "PLATFORM_ADMIN") {
     return res.status(403).json({ error: "Business access required." });
@@ -308,7 +332,8 @@ export async function requireAdmin(req: TenantRequest, res: Response, next: Next
     uid: row.user.firebaseUid || row.user.id,
   };
 
-  const access = evaluateTeamAccess(teamRole, req.method, req.path, systemRole);
+  const fullAccessPath = resolveRouteAccessPath(req.baseUrl, req.path);
+  const access = evaluateTeamAccess(teamRole, req.method, fullAccessPath, systemRole);
   if (!access.allowed) {
     return res.status(403).json({ error: access.error });
   }
@@ -336,6 +361,17 @@ export async function requireSuperAdmin(req: TenantRequest, res: Response, next:
 
   if (row.user.role !== "PLATFORM_ADMIN" && storeId && row.session.storeId !== storeId) {
     return res.status(403).json({ error: "Access Denied: You do not have permission for this store." });
+  }
+
+  if (
+    row.user.role !== "PLATFORM_ADMIN" &&
+    req.store?.businessProfileId &&
+    row.session.businessProfileId !== req.store.businessProfileId
+  ) {
+    return res.status(403).json({
+      error: "Access Denied: Verified Looma Business Profile session is required for this store.",
+      code: "BUSINESS_PROFILE_BINDING_REQUIRED",
+    });
   }
 
   const systemRole = row.user.role as UserRole;

@@ -1,11 +1,13 @@
 import { Bell, Home, MessageSquare, ShoppingBag, User } from 'lucide-react';
 import type { TabId } from '../types/social';
+import { prefetchTab } from '../utils/routePrefetch';
 import { Avatar } from './Avatar';
 
 interface MobileBottomNavProps {
   activeTab: TabId;
   onSelectTab: (tab: TabId) => void;
   unreadNotifications: number;
+  unreadMessages?: number;
   activeAvatarUrl?: string;
   activeDisplayName?: string;
 }
@@ -14,6 +16,7 @@ export function MobileBottomNav({
   activeTab,
   onSelectTab,
   unreadNotifications,
+  unreadMessages = 0,
   activeAvatarUrl,
   activeDisplayName,
 }: MobileBottomNavProps) {
@@ -25,7 +28,12 @@ export function MobileBottomNav({
   }[] = [
     { id: 'feed', label: 'Feed', icon: Home },
     { id: 'marketplace', label: 'Market', icon: ShoppingBag },
-    { id: 'messages', label: 'Messages', icon: MessageSquare },
+    {
+      id: 'messages',
+      label: 'Messages',
+      icon: MessageSquare,
+      badge: unreadMessages,
+    },
     {
       id: 'notifications',
       label: 'Activity',
@@ -52,6 +60,9 @@ export function MobileBottomNav({
           <button
             key={item.id}
             type="button"
+            onTouchStart={() => prefetchTab(item.id)}
+            onMouseEnter={() => prefetchTab(item.id)}
+            onFocus={() => prefetchTab(item.id)}
             onClick={() => onSelectTab(item.id)}
             aria-current={active ? 'page' : undefined}
             aria-label={

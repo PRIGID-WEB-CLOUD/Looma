@@ -120,7 +120,14 @@ function evaluateCondition(row: any, cond: any): boolean {
 
     for (const chunk of chunks) {
       if (chunk === null || chunk === undefined) continue;
-      if (typeof chunk === "string" || typeof chunk === "number" || typeof chunk === "boolean" || chunk instanceof Date) {
+      if (Array.isArray(chunk)) {
+        for (const entry of chunk) {
+          const unwrapped =
+            entry && typeof entry === "object" && "value" in entry ? entry.value : entry;
+          rightList.push(unwrapped);
+        }
+        rightVal = rightList;
+      } else if (typeof chunk === "string" || typeof chunk === "number" || typeof chunk === "boolean" || chunk instanceof Date) {
         rightVal = chunk;
         rightList.push(chunk);
       } else if (chunk.name || chunk.key) {

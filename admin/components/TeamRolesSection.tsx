@@ -6,6 +6,7 @@ import type { UserProfile } from '../../src/types/social';
 import {
   ADMIN_EMAILS,
   ADMIN_ROLE_PERMISSIONS,
+  formatAdminRoleLabel,
   type AdminRoleEntry,
   type AdminRoleLevel,
 } from '../adminLogic';
@@ -39,7 +40,7 @@ export function TeamRolesSection({
     uid: '',
     email: '',
     displayName: '',
-    role: 'moderator',
+    role: 'staff',
   });
   const [selectedMemberUid, setSelectedMemberUid] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -68,9 +69,9 @@ export function TeamRolesSection({
     }
     setFeedback({
       type: 'ok',
-      text: `Assigned ${roleForm.role.replace('_', ' ')} permissions to ${roleForm.email}.`,
+      text: `Assigned ${formatAdminRoleLabel(roleForm.role)} permissions to ${roleForm.email}.`,
     });
-    setRoleForm({ uid: '', email: '', displayName: '', role: 'moderator' });
+    setRoleForm({ uid: '', email: '', displayName: '', role: 'staff' });
     setSelectedMemberUid('');
   };
 
@@ -91,10 +92,10 @@ export function TeamRolesSection({
       {/* Header */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-sm">
         <h1 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-          Team &amp; Administrator Roles
+          Team &amp; Staff Roles
         </h1>
         <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-1">
-          Manage workspace operators, bootstrap root allowlist accounts, and assign RBAC role permissions.
+          Manage workspace staff operators, bootstrap root allowlist accounts, and assign RBAC role permissions.
         </p>
       </div>
 
@@ -173,7 +174,7 @@ export function TeamRolesSection({
                           </span>
                           <VerifiedBadge size={14} />
                           <span className="font-mono text-[11px] uppercase font-bold px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300">
-                            {entry.role.replace('_', ' ')}
+                            {formatAdminRoleLabel(entry.role)}
                           </span>
                         </div>
                         <p className="text-xs font-mono text-slate-500 dark:text-slate-400 break-all sm:truncate">
@@ -293,9 +294,9 @@ export function TeamRolesSection({
               }
               className="w-full min-h-[42px] px-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-600"
             >
+              <option value="staff">Staff ({ADMIN_ROLE_PERMISSIONS.staff.length} scopes)</option>
               <option value="moderator">Moderator ({ADMIN_ROLE_PERMISSIONS.moderator.length} scopes)</option>
               <option value="analyst">Analyst ({ADMIN_ROLE_PERMISSIONS.analyst.length} scope)</option>
-              <option value="super_admin">Super Admin ({ADMIN_ROLE_PERMISSIONS.super_admin.length} scopes)</option>
             </select>
           </label>
 

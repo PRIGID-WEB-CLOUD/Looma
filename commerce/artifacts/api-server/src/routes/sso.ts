@@ -4,6 +4,7 @@ import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   appSettingsTable,
+  categoriesTable,
   commerceSsoCodesTable,
   commerceSyncOutboxTable,
   db,
@@ -18,6 +19,7 @@ import { processPendingOutbox, reconcileStoreOutbox } from "../services/firestor
 import { enqueueStoreOutboxSnapshot } from "../services/inventoryService";
 import { isRateLimited } from "./auth";
 import { buildAuxCookieOptions, buildSessionCookieOptions } from "../lib/cookieConfig";
+import { buildDefaultMotherCategoryRows } from "../lib/marketplaceCategories";
 
 const router = Router();
 const SSO_CODE_TTL_MS = 60 * 1000;
@@ -59,21 +61,52 @@ function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function verifyInternalSecret(req: Request, res: Response): boolean {
-  const configured = (process.env.COMMERCE_INTERNAL_SSO_SECRET || "").trim();
-  if (!configured) {
-    res.status(503).json({ error: "COMMERCE_INTERNAL_SSO_SECRET is not configured." });
+export function parseValidInternalSecrets(): string[] {
+  const rawPrimary = (process.env.COMMERCE_INTERNAL_SSO_SECRET || "").trim();
+  const rawPrevious = (process.env.COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET || "").trim();
+  const candidates: string[] = [];
+  for (const raw of [rawPrimary, rawPrevious]) {
+    if (!raw) continue;
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed && !candidates.includes(trimmed)) {
+        candidates.push(trimmed);
+      }
+    }
+  }
+  return candidates;
+}
+
+export function verifyInternalSecret(req: Request, res: Response): boolean {
+  const candidates = parseValidInternalSecrets();
+  if (candidates.length === 0) {
+    res.status(503).json({
+      code: "SSO_SECRET_NOT_CONFIGURED",
+      error: "COMMERCE_INTERNAL_SSO_SECRET is not configured.",
+    });
     return false;
   }
   const provided = (req.header("x-looma-internal-secret") || "").trim();
   if (!provided) {
-    res.status(401).json({ error: "Missing internal SSO authentication secret." });
+    res.status(401).json({
+      code: "MISSING_SSO_SECRET",
+      error: "Missing internal SSO authentication secret.",
+    });
     return false;
   }
   const left = Buffer.from(sha256Hex(provided), "hex");
-  const right = Buffer.from(sha256Hex(configured), "hex");
-  if (left.length !== right.length || !timingSafeEqual(left, right)) {
-    res.status(403).json({ error: "Invalid internal SSO authentication secret." });
+  let matched = false;
+  for (const candidate of candidates) {
+    const right = Buffer.from(sha256Hex(candidate), "hex");
+    if (left.length === right.length && timingSafeEqual(left, right)) {
+      matched = true;
+    }
+  }
+  if (!matched) {
+    res.status(403).json({
+      code: "INVALID_SSO_SECRET",
+      error: "Invalid internal SSO authentication secret.",
+    });
     return false;
   }
   return true;
@@ -286,6 +319,11 @@ router.post("/internal/stores/provision", async (req: Request, res: Response) =>
       if (category?.trim()) initialSettings.push({ id: randomUUID(), storeId, key: "brand_category", value: category.trim(), updatedAt: new Date() });
 
       await tx.insert(appSettingsTable).values(initialSettings);
+
+      await tx
+        .insert(categoriesTable)
+        .values(buildDefaultMotherCategoryRows(storeId))
+        .onConflictDoNothing();
 
       await tx.insert(commerceSyncOutboxTable).values({
         id: randomUUID(),
@@ -743,11 +781,52 @@ router.post("/internal/sync/reconcile/:storeId", async (req: Request, res: Respo
   if (!storeId) {
     return res.status(400).json({ error: "Store ID is required." });
   }
+  const accessToken =
+    (req.header("x-looma-firestore-token") || "").trim() ||
+    (typeof req.body?.accessToken === "string" ? req.body.accessToken.trim() : "") ||
+    undefined;
   try {
-    const result = await reconcileStoreOutbox(storeId);
+    const result = await reconcileStoreOutbox(storeId, { accessToken });
     return res.json({ ok: true, ...result });
   } catch (err: any) {
     return res.status(err?.statusCode || 500).json({ error: err?.message || "Failed to reconcile store outbox." });
+  }
+});
+
+router.post("/internal/sync/process", async (req: Request, res: Response) => {
+  if (!verifyInternalSecret(req, res)) return;
+  const storeId =
+    typeof req.body?.storeId === "string" && req.body.storeId.trim()
+      ? req.body.storeId.trim()
+      : undefined;
+  const limit =
+    typeof req.body?.limit === "number" && Number.isFinite(req.body.limit)
+      ? req.body.limit
+      : 100;
+  const resetAttempts = Boolean(req.body?.resetAttempts);
+  const accessToken =
+    (req.header("x-looma-firestore-token") || "").trim() ||
+    (typeof req.body?.accessToken === "string" ? req.body.accessToken.trim() : "") ||
+    undefined;
+  try {
+    if (resetAttempts) {
+      const conds = [isNull(commerceSyncOutboxTable.processedAt)];
+      if (storeId) {
+        conds.push(eq(commerceSyncOutboxTable.storeId, storeId));
+      }
+      await db
+        .update(commerceSyncOutboxTable)
+        .set({ attempts: 0, lastError: null })
+        .where(and(...conds));
+    }
+    const result = await processPendingOutbox({
+      storeId,
+      limit,
+      accessToken,
+    });
+    return res.json({ ok: true, ...result });
+  } catch (err: any) {
+    return res.status(err?.statusCode || 500).json({ error: err?.message || "Failed to process pending sync outbox." });
   }
 });
 

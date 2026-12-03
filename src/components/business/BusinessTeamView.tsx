@@ -92,7 +92,7 @@ export function BusinessTeamView({
       await updateBusinessMemberRole(membership, nextRole);
       await syncBusinessChatStaffParticipants(
         businessProfile.id,
-        membership.uid,
+        viewerUid,
         businessProfile.ownerUid
       ).catch(() => {});
       setStatus(
@@ -113,7 +113,7 @@ export function BusinessTeamView({
       });
       await syncBusinessChatStaffParticipants(
         businessProfile.id,
-        membership.uid,
+        viewerUid,
         businessProfile.ownerUid
       ).catch(() => {});
       setConfirmRemoveId(null);

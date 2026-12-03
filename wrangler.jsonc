@@ -37,9 +37,8 @@
   "vars": {
     "PUBLIC_APP_URL": "https://looma.prigidcollection.workers.dev",
     "ALLOWED_ORIGINS": "https://looma.prigidcollection.workers.dev,https://looma-admin.prigidcollection.workers.dev,https://looma-landing.prigidcollection.workers.dev,https://admin.prigidcollection.workers.dev",
-    "R2_BUCKET_NAME": "looma",
     "COMMERCE_API_URL": "https://looma-commerce-api.prigidcollection.workers.dev",
-    "COMMERCE_ADMIN_DASHBOARD_URL": "https://looma.prigidcollection.workers.dev/seller"
+    "R2_PUBLIC_URL": "https://pub-f1df1e2ec071447e8f0fe928c50936a3.r2.dev"
   },
   "observability": {
     "enabled": true

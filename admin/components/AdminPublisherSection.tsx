@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Clock, Link2, Megaphone, PlusCircle, Send, Sparkles, Trash2, Upload } from 'lucide-react';
 import {
   computeHashtagStats,
@@ -6,13 +6,14 @@ import {
   type AnnouncementSeverity,
 } from '../adminLogic';
 import type { Post, PostCategory, UserProfile } from '../../src/types/social';
-import { POST_CATEGORIES } from '../../src/utils/socialLogic';
+import { mergeCategoryNames } from '../../src/utils/socialLogic';
 import { VerifiedBadge } from '../../src/components/VerifiedBadge';
 
 interface AdminPublisherSectionProps {
   currentProfile: UserProfile;
   communityUsers?: UserProfile[];
   posts?: Post[];
+  categories?: string[];
   savedHashtags?: string[];
   dynamicHashtags?: string[];
   onCreateHashtag?: (
@@ -54,6 +55,7 @@ export function AdminPublisherSection({
   currentProfile,
   communityUsers = [],
   posts = [],
+  categories = [],
   savedHashtags = [],
   dynamicHashtags = [],
   onCreateHashtag,
@@ -64,10 +66,22 @@ export function AdminPublisherSection({
   onPublishAnnouncement,
 }: AdminPublisherSectionProps) {
   const [publisherTab, setPublisherTab] = useState<'post' | 'story' | 'announcement'>('post');
+  const categoryOptions = useMemo(
+    () => mergeCategoryNames(categories, ['General']),
+    [categories]
+  );
 
   // Post state
   const [postCaption, setPostCaption] = useState('');
-  const [postCategory, setPostCategory] = useState<PostCategory>('Architecture');
+  const [postCategory, setPostCategory] = useState<PostCategory>(
+    () => categoryOptions[0] || 'General'
+  );
+
+  useEffect(() => {
+    if (categoryOptions.length > 0 && !categoryOptions.includes(postCategory)) {
+      setPostCategory(categoryOptions[0]);
+    }
+  }, [categoryOptions, postCategory]);
   const [postImageUrl, setPostImageUrl] = useState(SAMPLE_IMAGE_PRESETS[0].url);
   const [postVideoUrl, setPostVideoUrl] = useState('');
   const [postLinkUrl, setPostLinkUrl] = useState('');
@@ -120,7 +134,7 @@ export function AdminPublisherSection({
     }
     setPostFeedback({
       type: 'ok',
-      text: 'Post published successfully to global feed with master admin blue tick!',
+      text: 'Post published successfully to global feed with verified staff badge!',
     });
     setPostCaption('');
     setPostVideoUrl('');
@@ -337,7 +351,7 @@ export function AdminPublisherSection({
                 onChange={(e) => setPostCategory(e.target.value as PostCategory)}
                 className="w-full min-h-[42px] px-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 text-slate-900 dark:text-white"
               >
-                {POST_CATEGORIES.map((cat) => (
+                {categoryOptions.map((cat) => (
                   <option key={cat} value={cat}>
                     {cat}
                   </option>
@@ -516,7 +530,7 @@ export function AdminPublisherSection({
                   </button>
                 ))
               ) : (
-                ['admin', 'community', 'moderator'].map((handle) => (
+                ['staff', 'community', 'moderator'].map((handle) => (
                   <button
                     key={handle}
                     type="button"

@@ -49,35 +49,51 @@ test('parseR2Config detects missing vars and builds Cloudflare R2 S3 endpoint wh
   assert.equal(ready.config?.publicUrl, 'https://cdn.looma.example.com');
   assert.equal(ready.publicUrlConfigured, true);
 
-  const cloudflareAliases = parseR2Config({
-    CLOUDFLARE_ACCOUNT_ID: ' "cf_acct_999" ',
-    CLOUDFLARE_ACCESS_KEY_ID: " 'cf_key_123' ",
-    CLOUDFLARE_SECRET_ACCESS_KEY: ' cf_secret_456 ',
-    CLOUDFLARE_R2_BUCKET_NAME: ' "looma" ',
-    CLOUDFLARE_R2_PUBLIC_DOMAIN: ' "https://pub-example.r2.dev/" ',
+  const quotedCanonical = parseR2Config({
+    R2_ACCOUNT_ID: ' "cf_acct_999" ',
+    R2_ACCESS_KEY_ID: " 'cf_key_123' ",
+    R2_SECRET_ACCESS_KEY: ' cf_secret_456 ',
+    R2_BUCKET_NAME: ' "looma" ',
+    R2_PUBLIC_URL: ' "https://pub-example.r2.dev/" ',
   });
-  assert.equal(cloudflareAliases.configured, true);
-  assert.deepEqual(cloudflareAliases.missing, []);
-  assert.equal(cloudflareAliases.config?.accountId, 'cf_acct_999');
-  assert.equal(cloudflareAliases.config?.accessKeyId, 'cf_key_123');
-  assert.equal(cloudflareAliases.config?.bucketName, 'looma');
-  assert.equal(cloudflareAliases.config?.endpoint, 'https://cf_acct_999.r2.cloudflarestorage.com');
-  assert.equal(cloudflareAliases.config?.publicUrl, 'https://pub-example.r2.dev');
-  assert.equal(cloudflareAliases.publicUrlConfigured, true);
+  assert.equal(quotedCanonical.configured, true);
+  assert.deepEqual(quotedCanonical.missing, []);
+  assert.equal(quotedCanonical.config?.accountId, 'cf_acct_999');
+  assert.equal(quotedCanonical.config?.accessKeyId, 'cf_key_123');
+  assert.equal(quotedCanonical.config?.bucketName, 'looma');
+  assert.equal(quotedCanonical.config?.endpoint, 'https://cf_acct_999.r2.cloudflarestorage.com');
+  assert.equal(quotedCanonical.config?.publicUrl, 'https://pub-example.r2.dev');
+  assert.equal(quotedCanonical.publicUrlConfigured, true);
 
   assert.equal(
     resolveConfiguredR2PublicUrl({
       R2_PUBLIC_URL: '   ',
-      CLOUDFLARE_R2_PUBLIC_DOMAIN: ' " https://pub-fallback.r2.dev/ " ',
     }),
-    'https://pub-fallback.r2.dev'
+    ''
   );
   assert.equal(
     resolveConfiguredR2PublicUrl({
       R2_PUBLIC_URL: ' "MY_R2_PUBLIC_URL" ',
-      CLOUDFLARE_R2_PUBLIC_DOMAIN: 'https://pub-fallback.r2.dev',
     }),
-    'https://pub-fallback.r2.dev'
+    ''
+  );
+  assert.equal(
+    resolveConfiguredR2PublicUrl({
+      R2_PUBLIC_URL: ' " https://pub-canonical.r2.dev/ " ',
+    }),
+    'https://pub-canonical.r2.dev'
+  );
+  assert.equal(
+    resolveConfiguredR2PublicUrl({
+      R2_PUBLIC_URL: 'pub-f1df1e2ec071447e8f0fe928c50936a3.r2.dev/',
+    }),
+    'https://pub-f1df1e2ec071447e8f0fe928c50936a3.r2.dev'
+  );
+  assert.equal(
+    resolveConfiguredR2PublicUrl({
+      R2_PUBLIC_URL: 'not-a-url',
+    }),
+    ''
   );
 });
 

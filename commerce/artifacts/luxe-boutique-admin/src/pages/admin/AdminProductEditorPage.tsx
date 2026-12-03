@@ -3,7 +3,7 @@ import { Link, useLocation, useSearch, useParams } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import AdminLayout from "./AdminLayout";
 
-type Category = { id: string; name: string };
+type Category = { id: string; name: string; parentId?: string | null; isSystemDefault?: boolean };
 type Variant = { id: string; name?: string; size?: string; color?: string; price?: number; sku?: string; stock?: number };
 type Product = {
   id: string; name: string; description: string; price: number;
@@ -1129,8 +1129,27 @@ export default function AdminProductEditorPage() {
                     ) : (
                       <select
                         className="w-full bg-[#f8f9ff] border border-[#c6c6cd] rounded-lg focus:border-black px-4 py-2 font-[Manrope] outline-none"
-                        value={form.categoryId} onChange={e => setForm(f => ({ ...f, categoryId: e.target.value }))}>
-                        {categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                        value={form.categoryId}
+                        onChange={e => setForm(f => ({ ...f, categoryId: e.target.value }))}
+                      >
+                        {categories
+                          .filter(c => !c.parentId)
+                          .flatMap(parent => {
+                            const children = categories
+                              .filter(sub => sub.parentId === parent.id)
+                              .sort((a, b) => a.name.localeCompare(b.name));
+                            return [
+                              <option key={parent.id} value={parent.id}>
+                                {parent.name}
+                              </option>,
+                              ...children.map(sub => (
+                                <option key={sub.id} value={sub.id}>
+                                  {"\u00A0\u00A0↳ "}
+                                  {sub.name}
+                                </option>
+                              )),
+                            ];
+                          })}
                       </select>
                     )}
                   </div>

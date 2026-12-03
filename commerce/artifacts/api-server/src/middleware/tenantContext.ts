@@ -1,5 +1,5 @@
 import { type Request, type Response, type NextFunction } from "express";
-import { db, storesTable, sessionsTable, usersTable, paymentTransactionsTable } from "@workspace/db";
+import { db, storesTable, sessionsTable, usersTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { extractTenantFromHost, validateTenantSlug, type TenantHostInfo } from "@workspace/tenant-routing";
 import { logger } from "../lib/logger";
@@ -96,13 +96,14 @@ function isSellerAdminPath(checkPath: string): boolean {
     checkPath.startsWith("/api/payments/providers") ||
     checkPath.startsWith("/api/payments/audit-logs") ||
     checkPath.startsWith("/api/payments/transactions") ||
+    checkPath.startsWith("/api/payments/ledger") ||
     checkPath.startsWith("/api/payments/refund")
   );
 }
 
 /**
  * Middleware to resolve and enforce strict tenant isolation for all requests.
- * Rejects cross-tenant header/query overrides on admin paths and never falls back to a default store.
+ * Rejects cross-tenant header/query overrides on admin & host-bound routes and never falls back to a default store.
  */
 export async function tenantResolver(req: TenantRequest, res: Response, next: NextFunction) {
   const checkPath = req.path.startsWith("/api") ? req.path : `/api${req.path}`;
@@ -121,6 +122,7 @@ export async function tenantResolver(req: TenantRequest, res: Response, next: Ne
     checkPath === "/api/shipping/dhl/webhook" ||
     checkPath === "/api/channels/meta/callback" ||
     checkPath === "/api/auth/facebook/callback" ||
+    checkPath === "/api/auth/google/callback" ||
     checkPath === "/api/twitter/callback" ||
     checkPath === "/api/payments/oauth/callback"
   ) {
@@ -195,35 +197,7 @@ export async function tenantResolver(req: TenantRequest, res: Response, next: Ne
       return next();
     }
 
-    // 3. Explicit X-Store-Id or ?storeId= on non-admin or platform-admin calls
-    if (!storeRecord && storeIdHeader) {
-      const [found] = await db.select().from(storesTable).where(eq(storesTable.id, storeIdHeader)).limit(1);
-      storeRecord = found;
-    }
-
-    // 4. Explicit Publishable Key header/query
-    if (!storeRecord && pubKeyHeader) {
-      const [found] = await db
-        .select()
-        .from(storesTable)
-        .where(eq(storesTable.publishableKey, pubKeyHeader))
-        .limit(1);
-      storeRecord = found;
-    }
-
-    // 5. Query slug (?store=slug) or hostname subdomain slug
-    const candidateSlug =
-      querySlug && validateTenantSlug(querySlug)
-        ? querySlug.toLowerCase()
-        : tenantInfo.type === "subdomain" && tenantInfo.slug && validateTenantSlug(tenantInfo.slug)
-          ? tenantInfo.slug.toLowerCase()
-          : undefined;
-    if (!storeRecord && candidateSlug) {
-      const [found] = await db.select().from(storesTable).where(eq(storesTable.slug, candidateSlug)).limit(1);
-      storeRecord = found;
-    }
-
-    // 6. Custom domain resolution
+    // 3. Host-bound storefront resolution takes precedence over client headers on public routes
     if (!storeRecord && tenantInfo.type === "custom_domain" && tenantInfo.domain) {
       const domainToMatch = tenantInfo.domain.toLowerCase().replace(/^www\./, "");
       const [directMatch] = await db
@@ -240,6 +214,86 @@ export async function tenantResolver(req: TenantRequest, res: Response, next: Ne
           .limit(1);
         storeRecord = rawMatch;
       }
+      if (storeRecord && storeIdHeader && storeIdHeader !== storeRecord.id && sessionRole !== "PLATFORM_ADMIN") {
+        return res.status(403).json({
+          error: "Forbidden: Store header conflicts with storefront domain.",
+          code: "TENANT_HOST_MISMATCH",
+        });
+      }
+    }
+
+    if (!storeRecord && tenantInfo.type === "subdomain" && tenantInfo.slug && validateTenantSlug(tenantInfo.slug)) {
+      const [found] = await db.select().from(storesTable)
+        .where(eq(storesTable.slug, tenantInfo.slug.toLowerCase()))
+        .limit(1);
+      storeRecord = found;
+      if (storeRecord && storeIdHeader && storeIdHeader !== storeRecord.id && sessionRole !== "PLATFORM_ADMIN") {
+        return res.status(403).json({
+          error: "Forbidden: Store header conflicts with storefront subdomain.",
+          code: "TENANT_HOST_MISMATCH",
+        });
+      }
+    }
+
+    // 4. Explicit X-Store-Id or ?storeId= on neutral hosts — fail closed if unknown (never fall through)
+    if (!storeRecord && storeIdHeader) {
+      let [found] = await db.select().from(storesTable).where(eq(storesTable.id, storeIdHeader)).limit(1);
+      if (!found && !adminPath) {
+        const [byBusinessProfile] = await db
+          .select()
+          .from(storesTable)
+          .where(eq(storesTable.businessProfileId, storeIdHeader))
+          .limit(1);
+        found = byBusinessProfile;
+      }
+      if (!found && !adminPath && validateTenantSlug(storeIdHeader)) {
+        const [bySlug] = await db
+          .select()
+          .from(storesTable)
+          .where(eq(storesTable.slug, storeIdHeader.toLowerCase()))
+          .limit(1);
+        found = bySlug;
+      }
+      if (!found) {
+        return res.status(404).json({
+          error: "Tenant Not Found",
+          code: "TENANT_RESOLUTION_FAILED",
+          message: "The specified store identifier does not exist.",
+        });
+      }
+      storeRecord = found;
+    }
+
+    // 5. Explicit Publishable Key header/query
+    if (!storeRecord && pubKeyHeader) {
+      const [found] = await db
+        .select()
+        .from(storesTable)
+        .where(eq(storesTable.publishableKey, pubKeyHeader))
+        .limit(1);
+      if (!found) {
+        return res.status(404).json({
+          error: "Tenant Not Found",
+          code: "TENANT_RESOLUTION_FAILED",
+          message: "The specified publishable key is invalid.",
+        });
+      }
+      storeRecord = found;
+    }
+
+    // 6. Query slug (?store=slug) on neutral hosts
+    if (!storeRecord && querySlug && validateTenantSlug(querySlug)) {
+      const [found] = await db.select().from(storesTable)
+        .where(eq(storesTable.slug, querySlug.toLowerCase()))
+        .limit(1);
+      if (!found) {
+        return res.status(404).json({
+          error: "Tenant Not Found",
+          code: "TENANT_RESOLUTION_FAILED",
+          message: "The specified store slug does not exist.",
+        });
+      }
+      storeRecord = found;
     }
 
     // 7. Authenticated admin session fallback on neutral API hosts when no explicit storefront tenant was specified
@@ -250,21 +304,6 @@ export async function tenantResolver(req: TenantRequest, res: Response, next: Ne
     ) {
       const [found] = await db.select().from(storesTable).where(eq(storesTable.id, sessionBoundStoreId)).limit(1);
       storeRecord = found;
-    }
-
-    if (!storeRecord && checkPath.startsWith("/api/payments/verify/")) {
-      const verifyRef = checkPath.replace(/^\/api\/payments\/verify\//, "").split("/")[0]?.trim();
-      if (verifyRef) {
-        const [txRow] = await db
-          .select({ storeId: paymentTransactionsTable.storeId })
-          .from(paymentTransactionsTable)
-          .where(eq(paymentTransactionsTable.reference, decodeURIComponent(verifyRef)))
-          .limit(1);
-        if (txRow?.storeId) {
-          const [found] = await db.select().from(storesTable).where(eq(storesTable.id, txRow.storeId)).limit(1);
-          storeRecord = found;
-        }
-      }
     }
 
     if (!storeRecord) {

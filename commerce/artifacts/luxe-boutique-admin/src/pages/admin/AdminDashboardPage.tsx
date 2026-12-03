@@ -442,14 +442,25 @@ function AdminPanel({ stats }: { stats: Stats }) {
 export default function AdminDashboardPage() {
   const { user } = useAuth();
 
-  const { data: stats, isLoading } = useQuery<Stats>({
-    queryKey: ["admin-stats"],
+  const {
+    data: stats,
+    isLoading,
+    isFetching,
+    error,
+    refetch,
+  } = useQuery<Stats>({
+    queryKey: ["admin-stats", user?.id ?? null, user?.storeId ?? null],
+    enabled: Boolean(user),
+    retry: 1,
     queryFn: async () => {
       const res = await fetch("/api/admin/stats", {
         credentials: "include",
         headers: getAdminAuthHeaders(),
       });
-      if (!res.ok) throw new Error("Failed to load stats");
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({} as { error?: string }));
+        throw new Error(body.error || `Failed to load stats (HTTP ${res.status})`);
+      }
       return res.json();
     },
     staleTime: 30_000,
@@ -483,13 +494,23 @@ export default function AdminDashboardPage() {
           </Link>
         </section>
 
-        {isLoading ? (
+        {isLoading || !user ? (
           <div className="flex items-center justify-center h-64">
             <div className="text-[#7c839b] font-[Manrope] text-sm">Loading dashboard…</div>
           </div>
         ) : !stats ? (
-          <div className="flex items-center justify-center h-64">
-            <div className="text-red-500 font-[Manrope] text-sm">Failed to load stats. Please refresh.</div>
+          <div className="flex flex-col items-center justify-center gap-3 h-64 text-center">
+            <div className="text-red-500 font-[Manrope] text-sm">
+              {error instanceof Error ? error.message : "Failed to load stats. Please refresh."}
+            </div>
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              disabled={isFetching}
+              className="px-4 py-2 bg-black text-white text-xs font-[Manrope] font-bold tracking-widest uppercase hover:bg-[#006c49] transition-colors disabled:opacity-50"
+            >
+              {isFetching ? "Refreshing…" : "Refresh"}
+            </button>
           </div>
         ) : isSuperAdmin ? (
           <SuperAdminPanel stats={stats} isPlatformAdmin={isPlatformAdmin} />

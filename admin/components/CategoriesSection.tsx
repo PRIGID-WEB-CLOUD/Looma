@@ -37,37 +37,25 @@ export function CategoriesSection({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  // Combine system default categories with custom Firestore categories
+  // All categories are created and managed by Looma staff in Firestore
   const allCategoryCards = useMemo(() => {
     const postCounts = new Map<string, number>();
     for (const p of posts) {
-      const cat = p.category || 'Journal';
-      postCounts.set(cat, (postCounts.get(cat) || 0) + 1);
+      const cat = p.category || '';
+      if (cat) {
+        postCounts.set(cat, (postCounts.get(cat) || 0) + 1);
+      }
     }
 
-    const systemItems = POST_CATEGORIES.map((catName) => ({
-      id: `sys_${catName.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
-      name: catName,
-      description: `Default Looma community editorial channel for ${catName.toLowerCase()} discussions and inspiration.`,
-      isSystem: true,
-      postCount: postCounts.get(catName) || 0,
-    }));
-
-    const customItems = categories.map((cat) => ({
+    return categories.map((cat) => ({
       id: cat.id,
       name: cat.name,
-      description: cat.description || 'Custom administrator configured category.',
+      description: cat.description || 'Staff-created community topic category.',
       isSystem: false,
       postCount: postCounts.get(cat.name) || 0,
       createdAtMs: cat.createdAtMs,
       createdBy: cat.createdBy,
     }));
-
-    // Avoid duplicates if a custom category matches a system category
-    const systemNames = new Set(systemItems.map((s) => s.name.toLowerCase()));
-    const filteredCustom = customItems.filter((c) => !systemNames.has(c.name.toLowerCase()));
-
-    return [...systemItems, ...filteredCustom];
   }, [categories, posts]);
 
   const filtered = useMemo(() => {
@@ -170,7 +158,7 @@ export function CategoriesSection({
       )}
 
       {/* Metric Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
           <p className="text-xs font-mono uppercase text-slate-500 dark:text-slate-400">Total Topics</p>
           <p className="text-2xl font-bold font-display text-slate-900 dark:text-white mt-1 tabular-nums">
@@ -182,17 +170,7 @@ export function CategoriesSection({
         </div>
 
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <p className="text-xs font-mono uppercase text-slate-500 dark:text-slate-400">System Defaults</p>
-          <p className="text-2xl font-bold font-display text-blue-600 dark:text-blue-400 mt-1 tabular-nums">
-            {POST_CATEGORIES.length}
-          </p>
-          <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 inline-block">
-            Protected core pillars
-          </span>
-        </div>
-
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4">
-          <p className="text-xs font-mono uppercase text-slate-500 dark:text-slate-400">Custom Admin</p>
+          <p className="text-xs font-mono uppercase text-slate-500 dark:text-slate-400">Staff Created</p>
           <p className="text-2xl font-bold font-display text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums">
             {customCount}
           </p>
@@ -238,15 +216,9 @@ export function CategoriesSection({
                   <span className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 font-bold text-xs">
                     {cat.name}
                   </span>
-                  {cat.isSystem ? (
-                    <span className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-800 text-[10px] font-mono font-medium text-slate-500 dark:text-slate-400">
-                      System Core
-                    </span>
-                  ) : (
-                    <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[10px] font-mono font-semibold text-emerald-700 dark:text-emerald-300">
-                      Custom Admin
-                    </span>
-                  )}
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[10px] font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                    Staff Category
+                  </span>
                 </div>
                 <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed line-clamp-3">
                   {cat.description}
@@ -259,18 +231,16 @@ export function CategoriesSection({
                   posts ({pct}%)
                 </div>
 
-                {!cat.isSystem && (
-                  <button
-                    type="button"
-                    onClick={() => handleDelete(cat)}
-                    disabled={deletingId === cat.id}
-                    aria-label={`Delete category ${cat.name}`}
-                    className="min-h-[32px] px-2.5 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                    <span>{deletingId === cat.id ? 'Deleting...' : 'Delete'}</span>
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => handleDelete(cat)}
+                  disabled={deletingId === cat.id}
+                  aria-label={`Delete category ${cat.name}`}
+                  className="min-h-[32px] px-2.5 rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>{deletingId === cat.id ? 'Deleting...' : 'Delete'}</span>
+                </button>
               </div>
             </div>
           );
@@ -280,9 +250,13 @@ export function CategoriesSection({
       {filtered.length === 0 && (
         <div className="rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 p-8 text-center space-y-2">
           <Layers className="w-8 h-8 mx-auto text-slate-400" />
-          <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">No categories found</p>
+          <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">
+            {allCategoryCards.length === 0 ? 'No categories created yet' : 'No categories found'}
+          </p>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            No category matches "{search}". Create a new category to expand your taxonomy.
+            {allCategoryCards.length === 0
+              ? 'Click "Create Category" above to add social media post categories for the community.'
+              : `No category matches "${search}". Create a new category to expand your taxonomy.`}
           </p>
         </div>
       )}

@@ -1,6 +1,6 @@
 import { Router, type Response } from "express";
-import { createHash, randomBytes, randomUUID } from "crypto";
-import { db, usersTable, sessionsTable, authRateLimitsTable, appSettingsTable } from "@workspace/db";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "crypto";
+import { db, storesTable, usersTable, sessionsTable, authRateLimitsTable, appSettingsTable } from "@workspace/db";
 import { eq, and, inArray, sql } from "drizzle-orm";
 import { SESSION_COOKIE, extractToken, getSessionUser, requireAdmin } from "../middleware/requireAdmin";
 import { validate } from "../middleware/validate";
@@ -12,11 +12,63 @@ import { verifyFirebaseIdToken } from "../services/firebaseAuth";
 import { buildClearCookieOptions, buildSessionCookieOptions } from "../lib/cookieConfig";
 
 const router = Router();
-const PASSWORD_SCHEMA = z.string().min(8).max(128);
-const emailSchema = z.string().trim().toLowerCase().email();
+const GOOGLE_OAUTH_STATE_COOKIE = "luxe_google_oauth_state";
+const GOOGLE_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 
 function digest(value: string) {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function getOAuthStateSecret(): string {
+  return (
+    process.env.SESSION_SECRET ||
+    process.env.CREDENTIAL_ENCRYPTION_KEY ||
+    process.env.COMMERCE_INTERNAL_SSO_SECRET ||
+    "dev_google_oauth_state_secret"
+  );
+}
+
+function signGoogleOAuthState(payload: { storeId: string; returnUrl: string; nonce: string; exp: number }): string {
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = createHmac("sha256", getOAuthStateSecret()).update(encoded).digest("base64url");
+  return `${encoded}.${sig}`;
+}
+
+function verifyGoogleOAuthState(
+  token: string,
+  expectedNonce: string | undefined
+): { storeId: string; returnUrl: string } | null {
+  if (!token || !expectedNonce) return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = createHmac("sha256", getOAuthStateSecret()).update(encoded).digest("base64url");
+  const left = Buffer.from(sig, "utf8");
+  const right = Buffer.from(expectedSig, "utf8");
+  if (left.length !== right.length || !timingSafeEqual(left, right)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8")) as {
+      storeId?: string;
+      returnUrl?: string;
+      nonce?: string;
+      exp?: number;
+    };
+    if (!parsed.storeId || !parsed.nonce || !parsed.exp) return null;
+    if (Date.now() > parsed.exp) return null;
+    if (parsed.nonce !== expectedNonce) return null;
+    return { storeId: parsed.storeId, returnUrl: parsed.returnUrl || "/account" };
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeRelativeReturnPath(raw: string | undefined): string {
+  if (!raw || typeof raw !== "string") return "/account";
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || /[\r\n\0\\]/.test(trimmed)) {
+    return "/account";
+  }
+  return trimmed;
 }
 
 export async function isRateLimited(key: string, limit: number, windowMs: number) {
@@ -75,7 +127,6 @@ async function clearSession(req: TenantRequest, res: Response) {
   res.clearCookie(SESSION_COOKIE, buildClearCookieOptions(req));
 }
 
-const registerSchema = z.object({ name: z.string().trim().min(1).max(120), email: emailSchema, password: PASSWORD_SCHEMA });
 router.get("/auth/me", async (req: TenantRequest, res: Response) => {
   const user = await getSessionUser(req, req.storeId);
   if (!user) return res.status(401).json({ error: "Not authenticated" });
@@ -149,6 +200,15 @@ router.post("/auth/firebase", validate(firebaseAuthSchema), async (req: TenantRe
   }
   
   const isAdminUser = ["BUSINESS", "BUSINESS_OWNER", "PLATFORM_ADMIN"].includes((user.role || "").toUpperCase());
+  // For Business-Profile-linked stores, merchant admin sessions MUST originate from verified Looma SSO
+  // (never via storefront /auth/firebase), ensuring Business Profile revocation takes immediate effect.
+  if (isAdminUser && user.role !== "PLATFORM_ADMIN" && req.store?.businessProfileId) {
+    return res.status(403).json({
+      error: "Merchant administration sessions for this store must sign in via Looma Business Profile SSO.",
+      code: "LOOMA_SSO_REQUIRED",
+    });
+  }
+
   await setSession(req, res, user.id, storeId, { isAdminSession: isAdminUser });
   const { passwordHash: _, ...safe } = user;
   return res.json(safe);
@@ -215,9 +275,8 @@ router.post("/auth/reset-password", async (_req: TenantRequest, res: Response) =
 
 router.get("/auth/google", async (req: TenantRequest, res: Response) => {
   const storeId = req.storeId!;
-  const returnUrl = (req.query.returnUrl as string) || "";
-  
-  // 1. Fetch Google Client Credentials (Database per-tenant first, Env fallback)
+  const returnUrl = sanitizeRelativeReturnPath(req.query.returnUrl as string | undefined);
+
   const [dbClientId] = await db.select()
     .from(appSettingsTable)
     .where(and(eq(appSettingsTable.storeId, storeId), eq(appSettingsTable.key, "google_client_id")))
@@ -228,12 +287,17 @@ router.get("/auth/google", async (req: TenantRequest, res: Response) => {
     return res.redirect("/?auth_error=google_not_configured");
   }
 
-  // 2. Build redirect details
   const redirectUri = `${req.protocol}://${req.get("host")}/api/auth/google/callback`;
-  
-  // Bundle storeId and returnUrl in the state so we can restore context in callback
-  const statePayload = Buffer.from(JSON.stringify({ storeId, returnUrl })).toString("base64url");
-  
+  const nonce = randomBytes(24).toString("base64url");
+  const statePayload = signGoogleOAuthState({
+    storeId,
+    returnUrl,
+    nonce,
+    exp: Date.now() + GOOGLE_OAUTH_STATE_TTL_MS,
+  });
+
+  res.cookie(GOOGLE_OAUTH_STATE_COOKIE, nonce, buildSessionCookieOptions(req, GOOGLE_OAUTH_STATE_TTL_MS));
+
   const googleAuthUrl = new URL("https://accounts.google.com/o/oauth2/v2/auth");
   googleAuthUrl.searchParams.set("client_id", clientId);
   googleAuthUrl.searchParams.set("redirect_uri", redirectUri);
@@ -247,23 +311,30 @@ router.get("/auth/google", async (req: TenantRequest, res: Response) => {
 
 router.get("/auth/google/callback", async (req: TenantRequest, res: Response) => {
   const { code, state } = req.query as { code?: string; state?: string };
+  const cookieNonce = req.cookies?.[GOOGLE_OAUTH_STATE_COOKIE] as string | undefined;
+  res.clearCookie(GOOGLE_OAUTH_STATE_COOKIE, buildClearCookieOptions(req));
+
   if (!code || !state) {
     return res.redirect("/?auth_error=invalid_callback_params");
   }
 
   try {
-    // 1. Decode the state parameter
-    const stateJson = JSON.parse(Buffer.from(state, "base64url").toString("utf8"));
-    const { storeId, returnUrl } = stateJson as { storeId: string; returnUrl: string };
-    if (!storeId) {
-      return res.redirect("/?auth_error=invalid_store_context");
+    const verifiedState = verifyGoogleOAuthState(state, cookieNonce);
+    if (!verifiedState) {
+      return res.redirect("/?auth_error=invalid_oauth_state");
     }
 
-    // 2. Get Google Client Credentials (DB per-tenant first, env fallback)
+    const { storeId, returnUrl } = verifiedState;
+
+    const [storeRecord] = await db.select().from(storesTable).where(eq(storesTable.id, storeId)).limit(1);
+    if (!storeRecord || storeRecord.status === "suspended" || storeRecord.publishStatus === "SUSPENDED") {
+      return res.redirect("/?auth_error=store_unavailable");
+    }
+
     const rows = await db.select()
       .from(appSettingsTable)
       .where(and(eq(appSettingsTable.storeId, storeId), inArray(appSettingsTable.key, ["google_client_id", "google_client_secret"])));
-    const config = Object.fromEntries(rows.map(r => [r.key, r.value]));
+    const config = Object.fromEntries(rows.map((r) => [r.key, r.value]));
 
     const clientId = config.google_client_id || process.env.GOOGLE_CLIENT_ID;
     let clientSecret: string | undefined;
@@ -279,7 +350,6 @@ router.get("/auth/google/callback", async (req: TenantRequest, res: Response) =>
       return res.redirect("/?auth_error=google_credentials_missing");
     }
 
-    // 3. Exchange code for access_token
     const redirectUri = `${req.protocol}://${req.get("host")}/api/auth/google/callback`;
     const tokenResponse = await fetch("https://oauth2.googleapis.com/token", {
       method: "POST",
@@ -301,7 +371,6 @@ router.get("/auth/google/callback", async (req: TenantRequest, res: Response) =>
 
     const tokenData = await tokenResponse.json() as { access_token: string };
 
-    // 4. Fetch userinfo using access_token
     const userinfoResponse = await fetch("https://www.googleapis.com/oauth2/v2/userinfo", {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
     });
@@ -310,10 +379,20 @@ router.get("/auth/google/callback", async (req: TenantRequest, res: Response) =>
       return res.redirect("/?auth_error=userinfo_fetch_failed");
     }
 
-    const profile = await userinfoResponse.json() as { id: string; email: string; name: string; picture?: string };
+    const profile = await userinfoResponse.json() as {
+      id: string;
+      email: string;
+      verified_email?: boolean;
+      name: string;
+      picture?: string;
+    };
+
+    if (!profile.email || profile.verified_email !== true) {
+      return res.redirect("/?auth_error=email_not_verified");
+    }
+
     const email = profile.email.trim().toLowerCase();
 
-    // 5. Look up or create user in usersTable
     let [user] = await db.select()
       .from(usersTable)
       .where(and(sql`lower(${usersTable.email}) = ${email}`, eq(usersTable.storeId, storeId)))
@@ -332,7 +411,6 @@ router.get("/auth/google/callback", async (req: TenantRequest, res: Response) =>
       }).returning();
       user = newUser;
 
-      // Send Welcome Email asynchronously
       Promise.all([getStoreUrl(storeId), loadBrandingCache(storeId)]).then(([storeUrl]) => {
         const storeName = getBranding(storeId).store_name;
         sendEmail({
@@ -340,14 +418,17 @@ router.get("/auth/google/callback", async (req: TenantRequest, res: Response) =>
           ...buildWelcomeEmail({ name: user.name, email: user.email, storeUrl, storeId, storeName }),
           storeId
         }).catch(() => {});
-      }).catch(err => console.error("Failed to send welcome email for oauth user:", err));
+      }).catch((err) => console.error("Failed to send welcome email for oauth user:", err));
     }
 
-    // 6. Establish Session and Redirect Back
-    await setSession(req, res, user.id, storeId);
-    
-    // Construct safe return URL
-    const destination = returnUrl || "/account";
+    const isAdminUser = ["BUSINESS", "BUSINESS_OWNER", "PLATFORM_ADMIN"].includes((user.role || "").toUpperCase());
+    if (isAdminUser && user.role !== "PLATFORM_ADMIN" && storeRecord.businessProfileId) {
+      return res.redirect("/?auth_error=looma_sso_required");
+    }
+
+    await setSession(req, res, user.id, storeId, { isAdminSession: isAdminUser });
+
+    const destination = sanitizeRelativeReturnPath(returnUrl);
     return res.redirect(destination);
   } catch (err: any) {
     console.error("[Google OAuth Callback] Error:", err?.message || err);

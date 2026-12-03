@@ -18,12 +18,7 @@ import {
   doc,
   enableNetwork,
   getDocFromServer,
-  getFirestore,
   initializeFirestore,
-  memoryLocalCache,
-  persistentLocalCache,
-  persistentMultipleTabManager,
-  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
@@ -33,35 +28,16 @@ import {
 
 const app = initializeApp(firebaseConfig);
 
-function createFirestoreInstance(): Firestore {
-  try {
-    return initializeFirestore(
-      app,
-      {
-        experimentalForceLongPolling: true,
-        localCache: persistentLocalCache({
-          tabManager: persistentMultipleTabManager(),
-        }),
-      },
-      firebaseConfig.firestoreDatabaseId
-    );
-  } catch {
-    try {
-      return initializeFirestore(
-        app,
-        {
-          experimentalForceLongPolling: true,
-          localCache: memoryLocalCache(),
-        },
-        firebaseConfig.firestoreDatabaseId
-      );
-    } catch {
-      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
-    }
-  }
-}
-
-export const db = createFirestoreInstance();
+export const db = initializeFirestore(
+  app,
+  {
+    experimentalForceLongPolling: true,
+    experimentalLongPollingOptions: {
+      timeoutSeconds: 20,
+    },
+  },
+  firebaseConfig.firestoreDatabaseId
+);
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
@@ -122,44 +98,56 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
+let inFlightConnectionTest: Promise<boolean> | null = null;
+
 export async function testFirestoreConnection(): Promise<boolean> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     return false;
+  }
+
+  if (inFlightConnectionTest) {
+    return inFlightConnectionTest;
   }
 
   const probe = async () => {
     await getDocFromServer(doc(db, 'test', 'connection'));
   };
 
-  try {
-    await probe();
-    return true;
-  } catch (error) {
-    if (isFirebaseConfigurationError(error)) {
-      console.error('Please check your Firebase configuration.', error);
-      return false;
-    }
-    if (!isTransientFirestoreError(error)) {
-      return true;
-    }
-
-    // Retry once after ensuring Firestore network is active
+  inFlightConnectionTest = (async () => {
     try {
-      await enableNetwork(db).catch(() => {});
-      await new Promise((resolve) => setTimeout(resolve, 600));
       await probe();
       return true;
-    } catch (retryError) {
-      if (isFirebaseConfigurationError(retryError)) {
-        console.error('Please check your Firebase configuration.', retryError);
+    } catch (error) {
+      if (isFirebaseConfigurationError(error)) {
+        console.error('Please check your Firebase configuration.', error);
         return false;
       }
-      if (!isTransientFirestoreError(retryError)) {
+      if (!isTransientFirestoreError(error)) {
         return true;
       }
-      return false;
+
+      // Retry once after ensuring Firestore network is active
+      try {
+        await enableNetwork(db).catch(() => {});
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        await probe();
+        return true;
+      } catch (retryError) {
+        if (isFirebaseConfigurationError(retryError)) {
+          console.error('Please check your Firebase configuration.', retryError);
+          return false;
+        }
+        if (!isTransientFirestoreError(retryError)) {
+          return true;
+        }
+        return false;
+      }
+    } finally {
+      inFlightConnectionTest = null;
     }
-  }
+  })();
+
+  return inFlightConnectionTest;
 }
 
 export async function signInWithGoogle(): Promise<User> {

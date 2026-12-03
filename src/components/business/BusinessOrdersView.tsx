@@ -32,6 +32,7 @@ const ORDER_STATUSES: OrderStatus[] = [
   'SHIPPED',
   'DELIVERED',
   'CANCELLED',
+  'REFUNDED',
 ];
 
 const PAYMENT_STATUSES: PaymentStatus[] = ['pending', 'paid', 'refunded'];

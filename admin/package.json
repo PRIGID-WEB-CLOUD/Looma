@@ -9,7 +9,7 @@
     "build:admin": "vite build",
     "preview": "vite preview",
     "lint": "tsc --noEmit",
-    "deploy": "npm run build && npx wrangler deploy"
+    "deploy": "npm --prefix .. run deploy:admin"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1168.0",

@@ -4,6 +4,7 @@ import { Avatar } from '../../src/components/Avatar';
 import type { UserProfile } from '../../src/types/social';
 import {
   ADMIN_ROLE_PERMISSIONS,
+  formatAdminRoleLabel,
   type AdminMemberFilter,
   type AdminRoleEntry,
   type AdminRoleLevel,
@@ -72,7 +73,7 @@ export function MembersRolesSection({
     uid: '',
     email: '',
     displayName: '',
-    role: 'moderator',
+    role: 'staff',
   });
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [busyUid, setBusyUid] = useState<string | null>(null);
@@ -127,9 +128,9 @@ export function MembersRolesSection({
     }
     setFeedback({
       type: 'ok',
-      text: `Assigned ${roleForm.role.replace('_', ' ')} permissions to ${roleForm.email}.`,
+      text: `Assigned ${formatAdminRoleLabel(roleForm.role)} permissions to ${roleForm.email}.`,
     });
-    setRoleForm({ uid: '', email: '', displayName: '', role: 'moderator' });
+    setRoleForm({ uid: '', email: '', displayName: '', role: 'staff' });
   };
 
   const handleRevoke = async (uid: string, email: string) => {
@@ -376,7 +377,7 @@ export function MembersRolesSection({
                               : 'text-slate-500 dark:text-slate-400'
                           }`}
                         >
-                          {roleEntry ? roleEntry.role.replace('_', ' ') : 'MEMBER'}
+                          {roleEntry ? formatAdminRoleLabel(roleEntry.role) : 'MEMBER'}
                         </span>
                       </td>
 
@@ -496,7 +497,7 @@ export function MembersRolesSection({
             <div className="flex items-center gap-2">
               <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
               <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
-                Administrator Roles &amp; Permissions
+                Staff Roles &amp; Permissions
               </h2>
             </div>
             <span className="font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
@@ -519,7 +520,7 @@ export function MembersRolesSection({
                         {isSelf ? ' (You)' : ''}
                       </span>
                       <span className="font-mono text-[11px] uppercase font-semibold text-blue-600 dark:text-blue-400">
-                        {entry.role.replace('_', ' ')}
+                        {formatAdminRoleLabel(entry.role)}
                       </span>
                     </div>
                     <p className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
@@ -609,9 +610,9 @@ export function MembersRolesSection({
               }
               className="w-full min-h-[38px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600"
             >
+              <option value="staff">Staff ({ADMIN_ROLE_PERMISSIONS.staff.length} scopes)</option>
               <option value="moderator">Moderator ({ADMIN_ROLE_PERMISSIONS.moderator.length} scopes)</option>
               <option value="analyst">Analyst ({ADMIN_ROLE_PERMISSIONS.analyst.length} scope)</option>
-              <option value="super_admin">Super Admin ({ADMIN_ROLE_PERMISSIONS.super_admin.length} scopes)</option>
             </select>
           </label>
 

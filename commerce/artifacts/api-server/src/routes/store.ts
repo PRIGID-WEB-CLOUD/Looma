@@ -1,9 +1,9 @@
 import { Router, type Request, type Response } from "express";
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "crypto";
+import { randomBytes, randomUUID } from "crypto";
 import {
   db, productsTable, categoriesTable, ordersTable, productVariantsTable,
   mediaItemsTable, blogPostsTable, couponsTable, usersTable, teamMembersTable, sessionsTable,
-  paymentTransactionsTable, orderItemsTable, appSettingsTable, providerPluginsTable,
+  paymentTransactionsTable, orderItemsTable, appSettingsTable,
   messagesTable, showroomLocationsTable, storesTable,
   type AddressSnapshot, type OrderItem,
 } from "@workspace/db";
@@ -14,7 +14,6 @@ import { getSessionUser, requireAdmin } from "../middleware/requireAdmin";
 import { validate } from "../middleware/validate";
 import { z } from "zod";
 import { eventBus } from "../lib/eventBus";
-import { decryptCredential } from "../services/credentialVault";
 import { cartPricing } from "./ecommerce";
 import { sendEmail, buildOrderConfirmationEmail, buildOrderStatusUpdateEmail, getStoreUrl, loadBrandingCache } from "../services/mailer";
 import { checkAndEmitLowStock } from "./low-stock";
@@ -26,9 +25,15 @@ import {
 } from "../services/whatsappService";
 import { enqueueOutboxEvent, processPendingOutbox } from "../services/firestoreSyncWorker";
 import { enqueueProductOutboxSnapshot, restoreOrderInventoryTx } from "../services/inventoryService";
+import { paymentService } from "../services/payments";
 import { type TenantRequest } from "../middleware/tenantContext";
 import { isHttpsRequest } from "../lib/cookieConfig";
 import { countryCodeToCallingCode, resolveOrderCustomerPhone } from "../lib/notifications";
+import {
+  ensureDefaultMotherCategoriesForStore,
+  isDefaultMotherCategory,
+  slugifyCategoryName,
+} from "../lib/marketplaceCategories";
 
 const router = Router();
 const CART_COOKIE = "luxe_cart";
@@ -661,75 +666,6 @@ function addressSnapshot(value: string | Record<string, string>): CheckoutAddres
   );
 }
 
-async function paymentSetting(key: string, storeId: string) {
-  const [row] = await db.select({ value: appSettingsTable.value })
-    .from(appSettingsTable)
-    .where(and(eq(appSettingsTable.storeId, storeId), eq(appSettingsTable.key, key)))
-    .limit(1);
-  return row?.value ? decryptCredential(row.value) : null;
-}
-
-async function findUsableCouponForCheckout(code: string, subtotal: number, storeId: string) {
-  const [coupon] = await db.select().from(couponsTable)
-    .where(and(eq(couponsTable.storeId, storeId), eq(couponsTable.code, code.trim().toUpperCase())))
-    .limit(1);
-  if (!coupon || !coupon.active || (coupon.expiresAt && coupon.expiresAt <= new Date())) {
-    return { error: "Coupon code not found or expired." } as const;
-  }
-  if (coupon.maxUses != null && coupon.usedCount >= coupon.maxUses) {
-    return { error: "Coupon usage limit reached." } as const;
-  }
-  if (subtotal < Number(coupon.minOrderAmount)) {
-    return { error: `Minimum order amount is ${coupon.minOrderAmount}.` } as const;
-  }
-  const discount = coupon.discountType === "PERCENTAGE"
-    ? Math.min(subtotal, Math.floor((subtotal * Number(coupon.discountValue)) / 100))
-    : Math.min(subtotal, Number(coupon.discountValue));
-  return { coupon, discount } as const;
-}
-
-async function paystackSecret(storeId: string) {
-  const configured = await paymentSetting("paystack_secret_key", storeId);
-  if (configured) return configured;
-  const [provider] = await db.select().from(providerPluginsTable)
-    .where(and(eq(providerPluginsTable.storeId, storeId), eq(providerPluginsTable.name, "paystack")))
-    .limit(1);
-  return provider?.apiKey ? decryptCredential(provider.apiKey) : null;
-}
-
-async function paystackCurrency(storeId: string) {
-  const configured = await paymentSetting("store_currency", storeId);
-  return configured && ["GHS", "NGN", "USD", "ZAR", "KES"].includes(configured.toUpperCase())
-    ? configured.toUpperCase()
-    : "USD";
-}
-
-async function paystackRequest(path: string, storeId: string, init: RequestInit = {}) {
-  const secret = await paystackSecret(storeId);
-  if (!secret) throw Object.assign(new Error("Paystack is not configured. Add a Paystack secret key in admin settings."), { statusCode: 503 });
-  const response = await fetch(`https://api.paystack.co${path}`, {
-    ...init,
-    headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json", ...(init.headers ?? {}) },
-    signal: AbortSignal.timeout(15_000),
-  });
-  const body = await response.json().catch(() => ({})) as { status?: boolean; message?: string; data?: Record<string, unknown> };
-  if (!response.ok || body.status !== true) {
-    throw Object.assign(new Error(body.message || "Paystack request failed."), { statusCode: 502 });
-  }
-  return body.data ?? {};
-}
-
-function validPaystackSignature(rawBody: string, received: string, secret: string) {
-  const expected = createHmac("sha512", secret).update(rawBody).digest("hex");
-  const left = Buffer.from(expected, "hex");
-  const right = Buffer.from(received, "hex");
-  return left.length === right.length && timingSafeEqual(left, right);
-}
-
-function paymentReference(data: Record<string, unknown>) {
-  return typeof data.reference === "string" ? data.reference : null;
-}
-
 async function tryAutoForwardToEprolo(order: typeof ordersTable.$inferSelect) {
   if (order.paymentStatus !== "PAID") return;
   const cfg = await getEproloConfig(order.storeId);
@@ -769,151 +705,20 @@ async function tryAutoForwardToEprolo(order: typeof ordersTable.$inferSelect) {
   }
 }
 
-export async function finalizePaidTransaction(reference: string, gatewayData: Record<string, unknown>, expectedStoreId?: string) {
-  const order = await db.transaction(async (tx) => {
-    const [transaction] = await tx.select().from(paymentTransactionsTable)
-      .where(expectedStoreId
-        ? and(eq(paymentTransactionsTable.reference, reference), eq(paymentTransactionsTable.storeId, expectedStoreId))
-        : eq(paymentTransactionsTable.reference, reference))
-      .limit(1);
-    if (!transaction) throw Object.assign(new Error("Payment transaction not found."), { statusCode: 404 });
-    const storeId = transaction.storeId;
-    if (!storeId) throw Object.assign(new Error("Payment transaction missing store context."), { statusCode: 400 });
-    if (transaction.status === "failed") throw Object.assign(new Error("This payment transaction has failed."), { statusCode: 409 });
-    if (transaction.orderId) {
-      const [existingOrder] = await tx.select().from(ordersTable)
-        .where(and(eq(ordersTable.id, transaction.orderId), eq(ordersTable.storeId, storeId)))
-        .limit(1);
-      if (existingOrder) return existingOrder;
-    }
-    if (gatewayData.status !== "success") {
-      await tx.update(paymentTransactionsTable).set({ status: "failed", updatedAt: new Date() })
-        .where(and(eq(paymentTransactionsTable.id, transaction.id), eq(paymentTransactionsTable.storeId, storeId)));
-      throw Object.assign(new Error("Payment was not successful."), { statusCode: 402 });
-    }
-    if (Number(gatewayData.amount) !== transaction.amount) {
-      throw Object.assign(new Error("Payment amount does not match the checkout total."), { statusCode: 400 });
-    }
-
-    const metadata = transaction.metadata as PendingCheckout;
-    const authoritativeItems: OrderItem[] = [];
-    let subtotal = 0;
-    for (const item of metadata.items) {
-      const [product] = await tx.select().from(productsTable)
-        .where(and(eq(productsTable.id, item.productId), eq(productsTable.storeId, storeId), eq(productsTable.status, "ACTIVE")))
-        .limit(1);
-      if (!product) throw Object.assign(new Error(`Product ${item.productId} is no longer available.`), { statusCode: 409 });
-      const stockCondition = or(eq(productsTable.trackQuantity, false), gte(productsTable.stock, item.quantity));
-      const [reserved] = await tx.update(productsTable)
-        .set({ stock: product.trackQuantity ? sql`${productsTable.stock} - ${item.quantity}` : sql`${productsTable.stock}` })
-        .where(and(eq(productsTable.id, product.id), eq(productsTable.storeId, storeId), stockCondition))
-        .returning();
-      if (!reserved) throw Object.assign(new Error(`${product.name} is out of stock or has insufficient stock.`), { statusCode: 409 });
-      subtotal += item.price * item.quantity;
-      authoritativeItems.push({ productId: product.id, name: product.name, qty: item.quantity, price: item.price });
-    }
-
-    let discount = 0;
-    if (metadata.couponCode) {
-      const [coupon] = await tx.select().from(couponsTable)
-        .where(and(eq(couponsTable.storeId, storeId), eq(couponsTable.code, metadata.couponCode.toUpperCase())))
-        .limit(1);
-      if (!coupon || !coupon.active || (coupon.expiresAt && coupon.expiresAt <= new Date()) ||
-          (coupon.maxUses != null && coupon.usedCount >= coupon.maxUses) ||
-          subtotal < Number(coupon.minOrderAmount)) {
-        throw Object.assign(new Error("The paid checkout coupon is no longer valid; payment requires manual review."), { statusCode: 409 });
-      }
-      discount = coupon.discountType === "PERCENTAGE"
-        ? Math.min(subtotal, Math.floor((subtotal * Number(coupon.discountValue)) / 100))
-        : Math.min(subtotal, Number(coupon.discountValue));
-      const [redeemed] = await tx.update(couponsTable)
-        .set({ usedCount: sql`${couponsTable.usedCount} + 1`, updatedAt: new Date() })
-        .where(and(
-          eq(couponsTable.id, coupon.id),
-          eq(couponsTable.storeId, storeId),
-          eq(couponsTable.active, true),
-          or(isNull(couponsTable.expiresAt), gt(couponsTable.expiresAt, new Date())),
-          or(isNull(couponsTable.maxUses), lt(couponsTable.usedCount, coupon.maxUses))
-        )).returning();
-      if (!redeemed) throw Object.assign(new Error("The paid checkout coupon is no longer available; payment requires manual review."), { statusCode: 409 });
-    }
-
-    const shippingFee = Math.max(0, Number((metadata as any).shippingFee || 0));
-    const expectedAmount = Math.max(0, Math.round((subtotal + shippingFee - discount) * 100));
-    if (expectedAmount !== transaction.amount) {
-      throw Object.assign(new Error("The catalog total changed after payment; payment requires manual review."), { statusCode: 409 });
-    }
-    const [storeRecord] = await tx.select().from(storesTable).where(eq(storesTable.id, storeId)).limit(1);
-    const businessProfileId = (metadata as any).businessProfileId || storeRecord?.businessProfileId || null;
-    const buyerFirebaseUid = typeof (metadata as any).buyerFirebaseUid === "string" ? (metadata as any).buyerFirebaseUid : null;
-    const orderNote = typeof (metadata as any).note === "string" ? (metadata as any).note : "";
-
-    const [created] = await tx.insert(ordersTable).values({
-      id: randomUUID(),
-      storeId,
-      businessProfileId,
-      buyerFirebaseUid,
-      customerName: metadata.customerName,
-      customerId: metadata.customerId,
-      customerEmail: metadata.customerEmail,
-      total: Math.max(0, subtotal + shippingFee - discount),
-      shippingCents: Math.round(shippingFee * 100),
-      paymentMethod: "card",
-      note: orderNote,
-      status: "PROCESSING",
-      paymentStatus: "PAID",
-      paymentProvider: transaction.provider,
-      paymentReference: transaction.reference,
-      paidAt: new Date(),
-      items: authoritativeItems,
-      shippingAddress: metadata.shippingAddress,
-      billingAddress: metadata.billingAddress,
-    }).returning();
-    await tx.insert(orderItemsTable).values(authoritativeItems.map((item) => ({
-      id: randomUUID(),
-      storeId,
-      orderId: created.id,
-      productId: item.productId,
-      variantId: item.variantId ?? null,
-      sku: item.sku ?? "",
-      productName: item.name,
-      unitPrice: item.price,
-      quantity: item.qty,
-      total: item.price * item.qty,
-      eproloVariantId: item.eproloVariantId ?? null,
-    })));
-    await tx.update(paymentTransactionsTable).set({
-      status: "paid", orderId: created.id, verifiedAt: new Date(), updatedAt: new Date(),
-    }).where(and(eq(paymentTransactionsTable.id, transaction.id), eq(paymentTransactionsTable.storeId, storeId)));
-
-    for (const item of authoritativeItems) {
-      await enqueueProductOutboxSnapshot(item.productId, storeId, "PRODUCT_STOCK_UPDATED", tx as any);
-    }
-    await enqueueOutboxEvent({
-      aggregateType: "ORDER",
-      aggregateId: created.id,
-      storeId,
-      eventType: "ORDER_CREATED",
-      payload: {
-        id: created.id,
-        businessProfileId,
-        buyerFirebaseUid,
-        customerName: created.customerName,
-        total: created.total,
-        status: created.status,
-        paymentStatus: created.paymentStatus,
-      },
-    }, tx as any);
-
-    return created;
+function dispatchOrderConfirmationSideEffects(order: typeof ordersTable.$inferSelect) {
+  eventBus.publish({
+    type: "new_order",
+    storeId: order.storeId,
+    payload: {
+      id: order.id,
+      storeId: order.storeId,
+      customerName: order.customerName,
+      customerEmail: order.customerEmail,
+      total: order.total,
+      status: order.status,
+      createdAt: new Date(order.createdAt).toISOString(),
+    },
   });
-
-  processPendingOutbox({ storeId: order.storeId }).catch(() => {});
-
-  eventBus.publish({ type: "new_order", storeId: order.storeId, payload: {
-    id: order.id, storeId: order.storeId, customerName: order.customerName, customerEmail: order.customerEmail,
-    total: order.total, status: order.status, createdAt: new Date(order.createdAt).toISOString(),
-  }});
   void tryAutoForwardToEprolo(order);
 
   // Dispatch order confirmation email & WhatsApp notification asynchronously
@@ -949,26 +754,72 @@ export async function finalizePaidTransaction(reference: string, gatewayData: Re
       sendWhatsAppNotification(customerPhone.e164, waText, order.storeId).catch(() => {});
     }
   }).catch(() => {});
+}
 
+export async function finalizePaidTransaction(reference: string, gatewayData: Record<string, unknown>, expectedStoreId?: string) {
+  const [transaction] = await db.select().from(paymentTransactionsTable)
+    .where(expectedStoreId
+      ? and(eq(paymentTransactionsTable.reference, reference), eq(paymentTransactionsTable.storeId, expectedStoreId))
+      : eq(paymentTransactionsTable.reference, reference))
+    .limit(1);
+  if (!transaction) throw Object.assign(new Error("Payment transaction not found."), { statusCode: 404 });
+  const storeId = transaction.storeId;
+  if (!storeId) throw Object.assign(new Error("Payment transaction missing store context."), { statusCode: 400 });
+  if (transaction.status === "failed") throw Object.assign(new Error("This payment transaction has failed."), { statusCode: 409 });
+
+  if (gatewayData.status !== "success" && gatewayData.status !== "paid") {
+    await db.update(paymentTransactionsTable).set({ status: "failed", updatedAt: new Date() })
+      .where(and(eq(paymentTransactionsTable.id, transaction.id), eq(paymentTransactionsTable.storeId, storeId)));
+    throw Object.assign(new Error("Payment was not successful."), { statusCode: 402 });
+  }
+  const expectedAmount = transaction.expectedSettlementAmount ?? transaction.amount;
+  if (Number(gatewayData.amount) !== expectedAmount) {
+    throw Object.assign(new Error("Payment amount does not match the checkout total."), { statusCode: 400 });
+  }
+  if (typeof gatewayData.currency === "string" && gatewayData.currency.trim()) {
+    const expectedCurrency = (transaction.expectedSettlementCurrency || transaction.currency || "USD").toUpperCase();
+    if (gatewayData.currency.trim().toUpperCase() !== expectedCurrency) {
+      throw Object.assign(new Error("Payment currency does not match the checkout currency."), { statusCode: 400 });
+    }
+  }
+
+  if (transaction.status !== "paid") {
+    await db.update(paymentTransactionsTable).set({
+      status: "paid",
+      verifiedAt: transaction.verifiedAt || new Date(),
+      updatedAt: new Date(),
+    }).where(and(eq(paymentTransactionsTable.id, transaction.id), eq(paymentTransactionsTable.storeId, storeId)));
+  }
+
+  // Delegate to authoritative PaymentService finalizer (row-locking, inventory reservation,
+  // coupon enforcement, and immutable financial_ledger_entries recording).
+  const { order, alreadyFinalized } = await paymentService.finalizePaidTransaction(storeId, reference);
+  if (!alreadyFinalized) {
+    dispatchOrderConfirmationSideEffects(order);
+  }
   return order;
 }
 
-// Payment endpoints are unified and handled via paymentsRouter (/api/payments/*)
-
-async function verifyPaystackReference(reference: string, storeId: string) {
-  return paystackRequest(`/transaction/verify/${encodeURIComponent(reference)}`, storeId);
-}
-
-// Order creation is payment-gated. Legacy clients may call this after redirect;
-// the payment reference is verified again and the idempotent finalizer is used.
+// Payment endpoints are unified and handled via paymentsRouter (/api/payments/*).
+// Order creation is strictly payment-gated through PaymentService verification & ledger finalization.
 router.post("/orders", async (req: TenantRequest, res: Response) => {
   const storeId = req.storeId!;
   const parsed = checkoutSchema.safeParse(req.body);
   if (!parsed.success || !parsed.data.paystackRef) {
     return res.status(402).json({ error: "Complete payment before creating an order." });
   }
-  const data = await verifyPaystackReference(parsed.data.paystackRef, storeId);
-  const order = await finalizePaidTransaction(parsed.data.paystackRef, data, storeId);
+  const reference = parsed.data.paystackRef;
+  const verification = await paymentService.verifyCheckout({
+    storeId,
+    reference,
+  });
+  if (!verification.success) {
+    return res.status(402).json({ error: "Payment verification was unsuccessful." });
+  }
+  const { order, alreadyFinalized } = await paymentService.finalizePaidTransaction(storeId, reference);
+  if (!alreadyFinalized) {
+    dispatchOrderConfirmationSideEffects(order);
+  }
   return res.status(200).json(order);
 });
 
@@ -1178,51 +1029,278 @@ router.put("/orders", requireAdmin, async (req: TenantRequest, res) => {
 
 router.get("/categories", async (req: TenantRequest, res: Response) => {
   const storeId = req.storeId!;
-  const rows = await db.select().from(categoriesTable)
-    .where(eq(categoriesTable.storeId, storeId))
-    .orderBy(categoriesTable.name);
-  const withCount = await Promise.all(rows.map(async (c) => {
-    const [{ count }] = await db.select({ count: sql<number>`count(*)::int` })
+  await ensureDefaultMotherCategoriesForStore(storeId);
+
+  const [rows, countRows] = await Promise.all([
+    db
+      .select()
+      .from(categoriesTable)
+      .where(eq(categoriesTable.storeId, storeId)),
+    db
+      .select({
+        categoryId: productsTable.categoryId,
+        count: sql<number>`count(*)::int`,
+      })
       .from(productsTable)
-      .where(and(eq(productsTable.categoryId, c.id), eq(productsTable.storeId, storeId)));
-    return { ...c, productCount: count ?? 0 };
-  }));
-  return res.json(withCount);
+      .where(eq(productsTable.storeId, storeId))
+      .groupBy(productsTable.categoryId),
+  ]);
+
+  const countByCatId = new Map<string, number>();
+  for (const row of countRows) {
+    if (row.categoryId) {
+      countByCatId.set(row.categoryId, Number(row.count || 0));
+    }
+  }
+
+  const enriched = rows
+    .map((c) => {
+      const systemDefault = isDefaultMotherCategory(c);
+      return {
+        ...c,
+        parentId: c.parentId ?? null,
+        isSystemDefault: systemDefault,
+        sortOrder: Number(c.sortOrder ?? 0),
+        productCount: countByCatId.get(c.id) ?? 0,
+      };
+    })
+    .sort((a, b) => {
+      if (a.isSystemDefault !== b.isSystemDefault) {
+        return a.isSystemDefault ? -1 : 1;
+      }
+      if (a.sortOrder !== b.sortOrder) {
+        return a.sortOrder - b.sortOrder;
+      }
+      return a.name.localeCompare(b.name);
+    });
+
+  return res.json(enriched);
 });
 
 router.post("/categories", requireAdmin, async (req: TenantRequest, res: Response) => {
   const storeId = req.storeId!;
-  const { name, description } = req.body as { name: string; description: string };
-  const slug = name.toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9-]/g, "");
-  const [cat] = await db.insert(categoriesTable).values({ 
-    id: randomUUID(), 
-    storeId,
-    name, 
-    slug, 
-    description: description ?? "" 
-  }).returning();
-  return res.status(201).json({ ...cat, productCount: 0 });
+  await ensureDefaultMotherCategoriesForStore(storeId);
+
+  const body = (req.body || {}) as {
+    name?: string;
+    description?: string;
+    parentId?: string | null;
+  };
+  const cleanName = typeof body.name === "string" ? body.name.trim() : "";
+  if (!cleanName) {
+    return res.status(400).json({ error: "Category name is required." });
+  }
+  const cleanDescription =
+    typeof body.description === "string" ? body.description.trim() : "";
+  const rawParentId =
+    typeof body.parentId === "string" && body.parentId.trim()
+      ? body.parentId.trim()
+      : null;
+
+  let parentCategory: typeof categoriesTable.$inferSelect | null = null;
+  if (rawParentId) {
+    const [parent] = await db
+      .select()
+      .from(categoriesTable)
+      .where(and(eq(categoriesTable.id, rawParentId), eq(categoriesTable.storeId, storeId)))
+      .limit(1);
+    if (!parent) {
+      return res.status(400).json({ error: "Selected parent category was not found." });
+    }
+    if (parent.parentId) {
+      return res.status(400).json({
+        error: "Subcategories can only be created under top-level mother categories.",
+      });
+    }
+    parentCategory = parent;
+  }
+
+  const existingStoreCats = await db
+    .select({ id: categoriesTable.id, slug: categoriesTable.slug, parentId: categoriesTable.parentId })
+    .from(categoriesTable)
+    .where(eq(categoriesTable.storeId, storeId));
+  const usedSlugs = new Set(existingStoreCats.map((c) => c.slug.toLowerCase()));
+
+  const baseSlug = slugifyCategoryName(cleanName) || "category";
+  let finalSlug = baseSlug;
+
+  if (parentCategory) {
+    if (usedSlugs.has(finalSlug)) {
+      finalSlug = `${parentCategory.slug}-${baseSlug}`;
+    }
+    let suffix = 2;
+    while (usedSlugs.has(finalSlug)) {
+      finalSlug = `${parentCategory.slug}-${baseSlug}-${suffix}`;
+      suffix += 1;
+    }
+  } else if (usedSlugs.has(finalSlug)) {
+    return res.status(409).json({
+      error: "A category with this name already exists. Create a subcategory under a mother category instead.",
+    });
+  }
+
+  const [cat] = await db
+    .insert(categoriesTable)
+    .values({
+      id: randomUUID(),
+      storeId,
+      parentId: parentCategory ? parentCategory.id : null,
+      name: cleanName,
+      slug: finalSlug,
+      description: cleanDescription,
+      isSystemDefault: false,
+      sortOrder: 100,
+    })
+    .returning();
+
+  return res.status(201).json({
+    ...cat,
+    parentId: cat.parentId ?? null,
+    isSystemDefault: false,
+    productCount: 0,
+  });
 });
 
 router.put("/categories/:id", requireAdmin, async (req: TenantRequest, res: Response) => {
   const categoryId = req.params.id as string;
   const storeId = req.storeId!;
-  const allowed = ["name", "description"];
+
+  const [existing] = await db
+    .select()
+    .from(categoriesTable)
+    .where(and(eq(categoriesTable.id, categoryId), eq(categoriesTable.storeId, storeId)))
+    .limit(1);
+
+  if (!existing) {
+    return res.status(404).json({ error: "Category not found" });
+  }
+
+  if (isDefaultMotherCategory(existing)) {
+    return res.status(403).json({
+      error: "Default marketplace mother categories cannot be edited or deleted. Create subcategories under them instead.",
+    });
+  }
+
+  const body = (req.body || {}) as {
+    name?: string;
+    description?: string;
+    parentId?: string | null;
+  };
   const updates: Record<string, unknown> = {};
-  for (const k of allowed) if (k in req.body) updates[k] = req.body[k];
-  if (req.body.name) updates["slug"] = String(req.body.name).toLowerCase().replace(/\s+/g, "-").replace(/[^a-z0-9-]/g, "");
-  const rows = await db.update(categoriesTable)
+
+  if (typeof body.description === "string") {
+    updates.description = body.description.trim();
+  }
+
+  let nextParent: typeof categoriesTable.$inferSelect | null = null;
+  if ("parentId" in body) {
+    const rawParentId =
+      typeof body.parentId === "string" && body.parentId.trim()
+        ? body.parentId.trim()
+        : null;
+    if (rawParentId === categoryId) {
+      return res.status(400).json({ error: "A category cannot be its own parent." });
+    }
+    if (rawParentId) {
+      const [parent] = await db
+        .select()
+        .from(categoriesTable)
+        .where(and(eq(categoriesTable.id, rawParentId), eq(categoriesTable.storeId, storeId)))
+        .limit(1);
+      if (!parent) {
+        return res.status(400).json({ error: "Selected parent category was not found." });
+      }
+      if (parent.parentId) {
+        return res.status(400).json({
+          error: "Subcategories can only be placed under top-level mother categories.",
+        });
+      }
+      nextParent = parent;
+    }
+    updates.parentId = rawParentId;
+  } else if (existing.parentId) {
+    const [parent] = await db
+      .select()
+      .from(categoriesTable)
+      .where(and(eq(categoriesTable.id, existing.parentId), eq(categoriesTable.storeId, storeId)))
+      .limit(1);
+    nextParent = parent || null;
+  }
+
+  if (typeof body.name === "string") {
+    const cleanName = body.name.trim();
+    if (!cleanName) {
+      return res.status(400).json({ error: "Category name cannot be empty." });
+    }
+    updates.name = cleanName;
+    const baseSlug = slugifyCategoryName(cleanName) || "category";
+    const otherCats = await db
+      .select({ id: categoriesTable.id, slug: categoriesTable.slug })
+      .from(categoriesTable)
+      .where(and(eq(categoriesTable.storeId, storeId), ne(categoriesTable.id, categoryId)));
+    const usedSlugs = new Set(otherCats.map((c) => c.slug.toLowerCase()));
+
+    let finalSlug = baseSlug;
+    if (nextParent) {
+      if (usedSlugs.has(finalSlug)) {
+        finalSlug = `${nextParent.slug}-${baseSlug}`;
+      }
+      let suffix = 2;
+      while (usedSlugs.has(finalSlug)) {
+        finalSlug = `${nextParent.slug}-${baseSlug}-${suffix}`;
+        suffix += 1;
+      }
+    } else if (usedSlugs.has(finalSlug)) {
+      return res.status(409).json({
+        error: "Another category with this name already exists.",
+      });
+    }
+    updates.slug = finalSlug;
+  }
+
+  if (Object.keys(updates).length === 0) {
+    return res.json(existing);
+  }
+
+  const [updated] = await db
+    .update(categoriesTable)
     .set(updates)
     .where(and(eq(categoriesTable.id, categoryId), eq(categoriesTable.storeId, storeId)))
     .returning();
-  if (!rows[0]) return res.status(404).json({ error: "Category not found" });
-  return res.json(rows[0]);
+
+  if (!updated) return res.status(404).json({ error: "Category not found" });
+  return res.json(updated);
 });
 
 router.delete("/categories/:id", requireAdmin, async (req: TenantRequest, res: Response) => {
   const categoryId = req.params.id as string;
   const storeId = req.storeId!;
-  await db.delete(categoriesTable).where(and(eq(categoriesTable.id, categoryId), eq(categoriesTable.storeId, storeId)));
+
+  const [existing] = await db
+    .select()
+    .from(categoriesTable)
+    .where(and(eq(categoriesTable.id, categoryId), eq(categoriesTable.storeId, storeId)))
+    .limit(1);
+
+  if (!existing) {
+    return res.status(404).json({ error: "Category not found" });
+  }
+
+  if (isDefaultMotherCategory(existing)) {
+    return res.status(403).json({
+      error: "Default marketplace mother categories cannot be deleted. You can create subcategories under them instead.",
+    });
+  }
+
+  await db
+    .update(categoriesTable)
+    .set({ parentId: null })
+    .where(and(eq(categoriesTable.storeId, storeId), eq(categoriesTable.parentId, categoryId)));
+
+  await db
+    .delete(categoriesTable)
+    .where(and(eq(categoriesTable.id, categoryId), eq(categoriesTable.storeId, storeId)));
+
   return res.json({ ok: true });
 });
 
@@ -1515,6 +1593,12 @@ router.get("/team", requireAdmin, async (req: TenantRequest, res: Response) => {
 });
 
 router.post("/team/invite", requireAdmin, async (req: TenantRequest, res: Response) => {
+  if (req.store?.businessProfileId) {
+    return res.status(403).json({
+      error: "Team membership for Looma Business Profile stores is managed exclusively through Looma Business Profile settings.",
+      code: "MANAGED_BY_LOOMA_BUSINESS_PROFILE",
+    });
+  }
   const storeId = req.storeId!;
   const quota = await checkTeamQuota(storeId, req.store);
   if (!quota.allowed) {
@@ -1693,7 +1777,15 @@ router.delete("/team/:id", requireAdmin, async (req: TenantRequest, res: Respons
 
   if (deleted) {
     if (deleted.role.toLowerCase() !== "owner") {
-      await db.delete(usersTable).where(and(eq(usersTable.storeId, storeId), eq(usersTable.email, deleted.email)));
+      const [targetUser] = await db.select().from(usersTable)
+        .where(and(eq(usersTable.storeId, storeId), eq(usersTable.email, deleted.email)))
+        .limit(1);
+      if (targetUser) {
+        await db.update(sessionsTable)
+          .set({ revokedAt: new Date() })
+          .where(and(eq(sessionsTable.storeId, storeId), eq(sessionsTable.userId, targetUser.id)));
+        await db.delete(usersTable).where(and(eq(usersTable.storeId, storeId), eq(usersTable.id, targetUser.id)));
+      }
     }
     return res.json({ ok: true });
   }
@@ -1705,6 +1797,9 @@ router.delete("/team/:id", requireAdmin, async (req: TenantRequest, res: Respons
   if (adminUser.role === "BUSINESS_OWNER") {
     return res.status(400).json({ error: "Store owner cannot be removed." });
   }
+  await db.update(sessionsTable)
+    .set({ revokedAt: new Date() })
+    .where(and(eq(sessionsTable.storeId, storeId), eq(sessionsTable.userId, adminUser.id)));
   await db.delete(usersTable).where(and(eq(usersTable.id, memberId), eq(usersTable.storeId, storeId)));
   return res.json({ ok: true });
 });
@@ -1738,6 +1833,12 @@ router.get("/team/accept", async (req: TenantRequest, res: Response) => {
 });
 
 router.post("/team/accept", async (req: TenantRequest, res: Response) => {
+  if (req.store?.businessProfileId) {
+    return res.status(403).json({
+      error: "Team invitations for Looma Business Profile stores must be accepted through Looma.",
+      code: "MANAGED_BY_LOOMA_BUSINESS_PROFILE",
+    });
+  }
   const { token, name } = req.body as { token?: string; name?: string };
   if (!token) return res.status(400).json({ error: "token is required" });
   const cleanName = name?.trim() || "";
@@ -1873,25 +1974,32 @@ router.delete("/orders/bulk", requireAdmin, async (req: TenantRequest, res: Resp
   }
 });
 
+const bulkOrderUpdateSchema = z.object({
+  ids: z.array(z.string().trim().min(1).max(160)).min(1).max(200),
+  status: z.enum(["PENDING", "PROCESSING", "SHIPPED", "DELIVERED", "CANCELLED", "REFUNDED"]).optional(),
+  paymentStatus: z.enum(["PENDING", "PAID", "FAILED", "REFUNDED"]).optional(),
+});
+
 router.put("/orders/bulk", requireAdmin, async (req: TenantRequest, res: Response) => {
-  const { ids, status, paymentStatus } = req.body as { ids?: string[], status?: string, paymentStatus?: string };
-  const storeId = req.storeId!;
-  if (!ids || !Array.isArray(ids) || ids.length === 0) {
-    return res.status(400).json({ error: "No order IDs provided" });
+  const parsed = bulkOrderUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid bulk order update payload.", details: parsed.error.flatten() });
   }
+  const { ids, status, paymentStatus } = parsed.data;
+  const storeId = req.storeId!;
   const updates: Record<string, string> = {};
   if (status) updates.status = status;
   if (paymentStatus) updates.paymentStatus = paymentStatus;
-  
+
   if (Object.keys(updates).length === 0) {
     return res.status(400).json({ error: "No status provided to update" });
   }
-  
+
   try {
     await db.update(ordersTable).set(updates).where(and(inArray(ordersTable.id, ids), eq(ordersTable.storeId, storeId)));
     return res.json({ success: true, message: `Updated ${ids.length} orders` });
   } catch (err) {
-    return res.status(500).json({ error: String(err) });
+    return res.status(500).json({ error: "Failed to update orders." });
   }
 });
 

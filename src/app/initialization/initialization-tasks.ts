@@ -9,6 +9,7 @@ import {
   loadRuntimeInitializationConfig,
   type InitializationConfig,
 } from './initialization-config';
+import { getActiveProfileHeaders } from '../../services/activeProfileHeaders';
 import { AppInitializationError } from './initialization-errors';
 
 export interface InitializationAdapters {
@@ -133,7 +134,10 @@ async function probeJsonEndpoint(
     const res = await fetch(url, {
       method: 'GET',
       signal,
-      headers: { Accept: 'application/json' },
+      headers: {
+        Accept: 'application/json',
+        ...getActiveProfileHeaders(),
+      },
     });
     if (!res.ok) return null;
     const data = (await res.json()) as unknown;

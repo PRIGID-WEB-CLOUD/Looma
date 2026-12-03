@@ -21,6 +21,7 @@ import {
   handleFirestoreError,
   OperationType,
 } from './firebase';
+import { getActiveProfileHeaders } from './activeProfileHeaders';
 import type {
   BusinessInvite,
   BusinessMembership,
@@ -255,6 +256,11 @@ export async function createBusinessProfile(input: {
       });
     });
 
+    await updateDoc(doc(db, 'users', input.ownerUid), {
+      accountType: 'business',
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+
     const now = Date.now();
     return {
       id: bpId,
@@ -393,6 +399,7 @@ export async function syncCommerceStoreProfile(bpId: string): Promise<{ ok: bool
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
+      ...getActiveProfileHeaders(),
     },
   });
   if (!res.ok) {
@@ -688,6 +695,61 @@ export async function markAllBusinessNotificationsRead(
   }
 }
 
+export async function deleteBusinessNotification(
+  bpId: string,
+  notificationId: string
+): Promise<void> {
+  if (!bpId || !notificationId) return;
+  try {
+    await deleteDoc(doc(db, 'businessProfiles', bpId, 'notifications', notificationId));
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      OperationType.DELETE,
+      `businessProfiles/${bpId}/notifications/${notificationId}`
+    );
+  }
+}
+
+export async function deleteSelectedBusinessNotifications(
+  bpId: string,
+  notificationIds: string[]
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(notificationIds.filter(Boolean)));
+  if (!bpId || uniqueIds.length === 0) return;
+  try {
+    for (let i = 0; i < uniqueIds.length; i += 450) {
+      const chunk = uniqueIds.slice(i, i + 450);
+      const batch = writeBatch(db);
+      for (const id of chunk) {
+        batch.delete(doc(db, 'businessProfiles', bpId, 'notifications', id));
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `businessProfiles/${bpId}/notifications`);
+  }
+}
+
+export async function clearAllBusinessNotifications(bpId: string): Promise<void> {
+  if (!bpId) return;
+  try {
+    const snap = await getDocs(collection(db, 'businessProfiles', bpId, 'notifications'));
+    if (snap.empty) return;
+    const refs = snap.docs.map((d) => d.ref);
+    for (let i = 0; i < refs.length; i += 450) {
+      const chunk = refs.slice(i, i + 450);
+      const batch = writeBatch(db);
+      for (const ref of chunk) {
+        batch.delete(ref);
+      }
+      await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `businessProfiles/${bpId}/notifications`);
+  }
+}
+
 export function subscribeBusinessMembers(
   bpId: string,
   onChange: (members: BusinessMembership[]) => void
@@ -823,6 +885,10 @@ export async function acceptBusinessInvite(params: {
       updatedAt: serverTimestamp(),
     });
     await updateDoc(inviteRef, { status: 'ACCEPTED' });
+    await updateDoc(doc(db, 'users', uid), {
+      accountType: 'business',
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `businessMemberships/${membershipId}`);
   }
@@ -852,6 +918,7 @@ export async function updateBusinessMemberRole(
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
+          ...getActiveProfileHeaders(),
         },
         body: JSON.stringify({
           businessProfileId: membership.businessProfileId,
@@ -888,6 +955,7 @@ export async function removeBusinessMember(
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${token}`,
+            ...getActiveProfileHeaders(),
           },
           body: JSON.stringify({
             businessProfileId,
@@ -919,6 +987,7 @@ export async function provisionCommerceStoreForBusiness(
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
+      ...getActiveProfileHeaders(),
     },
   });
   const data = (await res.json().catch(() => ({}))) as {
@@ -927,7 +996,7 @@ export async function provisionCommerceStoreForBusiness(
     error?: string;
   };
   if (!res.ok || !data.storeId) {
-    throw new Error(data.error || 'Unable to provision merchant store.');
+    throw new Error(data.error || `Failed to provision Commerce store (HTTP ${res.status}).`);
   }
   return {
     storeId: data.storeId,
@@ -942,6 +1011,7 @@ export async function launchCommerceDashboardSso(businessProfileId: string): Pro
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
+      ...getActiveProfileHeaders(),
     },
     body: JSON.stringify({ businessProfileId }),
   });
@@ -950,7 +1020,7 @@ export async function launchCommerceDashboardSso(businessProfileId: string): Pro
     error?: string;
   };
   if (!res.ok || !data.redirectUrl) {
-    throw new Error(data.error || 'Unable to authorize Commerce Portal session.');
+    throw new Error(data.error || `Unable to authorize Seller Portal session (HTTP ${res.status}).`);
   }
   window.location.assign(data.redirectUrl);
 }

@@ -202,9 +202,11 @@ export function BusinessSettingsView({
       }
       await launchCommerceDashboardSso(businessProfile.id);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Unable to authorize Seller Portal.'
-      );
+      console.warn('[BusinessSettingsView] Failed to open portal via SSO, redirecting directly to /seller/:', err);
+      if (typeof window !== 'undefined') {
+        window.location.assign(`/seller/?businessProfileId=${encodeURIComponent(businessProfile.id)}`);
+      }
+    } finally {
       setPortalBusy(false);
     }
   };

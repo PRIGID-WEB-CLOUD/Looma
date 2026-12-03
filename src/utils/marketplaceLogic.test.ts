@@ -10,20 +10,50 @@ import {
   ALL_MARKETPLACE_CATEGORIES,
   MARKETPLACE_INBOX_FILTERS,
   TOP_MARKETPLACE_CATEGORIES,
+  addProductToMarketplaceBag,
+  applyBuyerOrderCancelled,
+  buildSingleProductBuyNowBag,
   calculateMarketplaceShippingCents,
+  canBuyerCancelOrder,
+  canBuyerDeleteOrder,
+  computeMarketplaceCheckoutTotalCents,
+  computeMarketplaceCouponDiscountCents,
+  createCheckoutAttemptKey,
   filterMarketplaceProducts,
+  filterVisibleBuyerOrders,
   formatListingTimestamp,
+  getBagQuantityMap,
+  getMarketplaceBagStorageKey,
+  getProductBagQuantity,
   getSuggestedStorefronts,
+  isPaidOnlineOrderRequiringRefund,
   mergeMarketplaceOrders,
   mergeMarketplaceProducts,
   mergeMarketplaceStores,
+  readMarketplaceBag,
+  removeMarketplaceOrderById,
   removeRecentSearch,
   resolveListingImages,
   resolveMarketplaceInboxEntries,
   resolveSellerSummary,
+  sanitizeBuyerOrderErrorMessage,
+  selectHeroShowcaseProducts,
   toggleStringListItem,
   upsertRecentSearch,
+  writeMarketplaceBag,
 } from './marketplaceLogic';
+import {
+  DEFAULT_MARKETPLACE_MOTHER_CATEGORIES,
+  isDefaultMotherCategory,
+  slugifyCategoryName,
+} from '../../commerce/artifacts/api-server/src/lib/marketplaceCategoriesData';
+import {
+  buildGoogleMapsPlaceUrl,
+  buildStorefrontMapSearchQuery,
+  buildStorefrontMapSummaries,
+  extractAddressComponentsFromPlace,
+  isGoogleMapsQuotaError,
+} from './marketplaceMapsLogic';
 
 const BASE_USER: UserProfile = {
   uid: 'user_1',
@@ -588,5 +618,434 @@ test('resolveMarketplaceInboxEntries includes seller orders linked via ownedBusi
   assert.equal(entries.length, 1);
   assert.equal(entries[0].order?.id, 'ord_bp_1');
 });
+
+test('computeMarketplaceCouponDiscountCents and computeMarketplaceCheckoutTotalCents compute safe clamped discounts', () => {
+  // No coupon or empty subtotal -> zero discount
+  assert.equal(computeMarketplaceCouponDiscountCents(20000, null), 0);
+  assert.equal(
+    computeMarketplaceCouponDiscountCents(0, {
+      type: 'PERCENTAGE',
+      value: 10,
+      discountCents: 500,
+    }),
+    0
+  );
+
+  // Uses authoritative server discountCents when provided, clamped to subtotal
+  assert.equal(
+    computeMarketplaceCouponDiscountCents(20000, {
+      type: 'PERCENTAGE',
+      value: 25,
+      discountCents: 5000,
+    }),
+    5000
+  );
+  assert.equal(
+    computeMarketplaceCouponDiscountCents(1000, {
+      type: 'FIXED',
+      value: 50,
+      discountCents: 5000,
+    }),
+    1000
+  );
+
+  // Falls back cleanly when discountCents is omitted
+  assert.equal(
+    computeMarketplaceCouponDiscountCents(20000, {
+      type: 'PERCENTAGE',
+      value: 15,
+    }),
+    3000
+  );
+  assert.equal(
+    computeMarketplaceCouponDiscountCents(20000, {
+      type: 'FIXED',
+      value: 25,
+    }),
+    2500
+  );
+
+  // Total calculation preserves shipping and never goes negative
+  assert.equal(computeMarketplaceCheckoutTotalCents(20000, 1500, 5000), 16500);
+  assert.equal(computeMarketplaceCheckoutTotalCents(20000, 0, 25000), 0);
+  assert.equal(computeMarketplaceCheckoutTotalCents(20000, 1500, 20000), 1500);
+});
+
+test('selectHeroShowcaseProducts selects active, in-stock, featured products with unique images', () => {
+  const sample: MarketplaceProduct[] = [
+    {
+      ...PRODUCTS[0],
+      id: 'p_sold_out',
+      imageUrl: 'https://cdn.example.com/soldout.jpg',
+      stock: 0,
+      featured: true,
+      updatedAtMs: 5000,
+    },
+    {
+      ...PRODUCTS[0],
+      id: 'p_no_img',
+      imageUrl: '',
+      stock: 5,
+      featured: true,
+      updatedAtMs: 6000,
+    },
+    {
+      ...PRODUCTS[0],
+      id: 'p_regular',
+      imageUrl: 'https://cdn.example.com/reg.jpg',
+      stock: 4,
+      featured: false,
+      updatedAtMs: 7000,
+    },
+    {
+      ...PRODUCTS[0],
+      id: 'p_featured',
+      imageUrl: 'https://cdn.example.com/feat.jpg',
+      stock: 3,
+      featured: true,
+      updatedAtMs: 4000,
+    },
+    {
+      ...PRODUCTS[0],
+      id: 'p_dup_img',
+      imageUrl: 'https://cdn.example.com/feat.jpg',
+      stock: 3,
+      featured: true,
+      updatedAtMs: 8000,
+    },
+    {
+      ...PRODUCTS[0],
+      id: 'p_draft',
+      status: 'DRAFT',
+      imageUrl: 'https://cdn.example.com/draft.jpg',
+      stock: 10,
+      featured: true,
+      updatedAtMs: 9000,
+    },
+  ];
+
+  const picked = selectHeroShowcaseProducts(sample, {
+    maxItems: 5,
+    excludeIds: ['p_sold_out'],
+  });
+  assert.deepEqual(
+    picked.map((p) => p.id),
+    ['p_dup_img', 'p_regular']
+  );
+});
+
+test('mergeMarketplaceOrders deduplicates matching paymentReference across distinct IDs and handles empty IDs safely', () => {
+  const baseOrder: MarketplaceOrder = {
+    id: 'fs_ord_1',
+    buyerUid: 'buyer_1',
+    buyerName: 'Ada',
+    buyerEmail: 'ada@example.com',
+    storeId: 'store_a',
+    storeName: 'XTRA MARKET',
+    storeOwnerUid: 'user_1',
+    storeBusinessProfileId: 'bp_1',
+    items: [{ productId: 'p1', title: 'Jerseys', priceCents: 15000, quantity: 1, imageUrl: '' }],
+    subtotalCents: 15000,
+    shippingCents: 500,
+    totalCents: 15500,
+    currency: 'GHS',
+    paymentMethod: 'card',
+    paymentStatus: 'pending',
+    paymentReference: 'pay_ref_999',
+    status: 'PENDING',
+    shippingName: 'Ada',
+    shippingPhone: '0240000000',
+    shippingAddress: '10 Oxford St',
+    shippingCity: 'Accra',
+    note: '',
+    createdAtMs: 1000,
+    updatedAtMs: 1000,
+  };
+
+  const mergedByRef = mergeMarketplaceOrders(
+    [
+      {
+        ...baseOrder,
+        id: 'upstream_ord_777',
+        paymentStatus: 'paid',
+        status: 'CONFIRMED',
+        updatedAtMs: 5000,
+      },
+    ],
+    [baseOrder]
+  );
+  assert.equal(mergedByRef.length, 1);
+  assert.equal(mergedByRef[0].id, 'upstream_ord_777');
+  assert.equal(mergedByRef[0].paymentStatus, 'paid');
+  assert.equal(mergedByRef[0].storeBusinessProfileId, 'bp_1');
+
+  // Multiple orders with empty IDs but distinct timestamps stay separate rather than collapsing onto ""
+  const emptyIdMerged = mergeMarketplaceOrders(
+    [
+      { ...baseOrder, id: '', paymentReference: '', createdAtMs: 2000 },
+      { ...baseOrder, id: '', paymentReference: '', createdAtMs: 3000 },
+    ],
+    []
+  );
+  assert.equal(emptyIdMerged.length, 2);
+});
+
+test('buildSingleProductBuyNowBag builds a strict 1-product cart capped at stock and createCheckoutAttemptKey returns valid unique IDs', () => {
+  const single = buildSingleProductBuyNowBag(PRODUCTS[0], 3);
+  assert.equal(single.length, 1);
+  assert.equal(single[0].productId, 'p1');
+  assert.equal(single[0].quantity, 3);
+
+  const clamped = buildSingleProductBuyNowBag(PRODUCTS[1], 99);
+  assert.equal(clamped.length, 1);
+  assert.equal(clamped[0].quantity, 3); // capped at max stock
+
+  const outOfStock = buildSingleProductBuyNowBag({ ...PRODUCTS[0], stock: 0 }, 1);
+  assert.deepEqual(outOfStock, []);
+
+  const k1 = createCheckoutAttemptKey('ord');
+  const k2 = createCheckoutAttemptKey('ord');
+  assert.notEqual(k1, k2);
+  assert.match(k1, /^ord_[a-zA-Z0-9_-]{6,64}$/);
+  assert.match(k2, /^ord_[a-zA-Z0-9_-]{6,64}$/);
+});
+
+test('buyer order cancel and delete helpers enforce status rules and update lists cleanly', () => {
+  const makeOrder = (id: string, status: MarketplaceOrder['status']): MarketplaceOrder => ({
+    id,
+    buyerUid: 'buyer_1',
+    buyerName: 'Ada',
+    buyerEmail: 'ada@example.com',
+    storeId: 'store_a',
+    storeName: 'Atelier',
+    storeOwnerUid: 'seller_1',
+    items: [{ productId: 'p1', title: 'Watch', priceCents: 1000, quantity: 1, imageUrl: '' }],
+    subtotalCents: 1000,
+    shippingCents: 0,
+    totalCents: 1000,
+    currency: 'USD',
+    paymentMethod: 'cod',
+    paymentStatus: 'pending',
+    status,
+    shippingName: 'Ada',
+    shippingPhone: '0240000000',
+    shippingAddress: '10 Main St',
+    shippingCity: 'Accra',
+    note: '',
+    createdAtMs: 1000,
+    updatedAtMs: 1000,
+  });
+
+  assert.equal(canBuyerCancelOrder(makeOrder('o1', 'PENDING')), true);
+  assert.equal(canBuyerCancelOrder(makeOrder('o2', 'CONFIRMED')), true);
+  assert.equal(canBuyerCancelOrder(makeOrder('o3', 'SHIPPED')), false);
+  assert.equal(canBuyerCancelOrder(makeOrder('o4', 'DELIVERED')), false);
+  assert.equal(canBuyerCancelOrder(makeOrder('o5', 'CANCELLED')), false);
+
+  // Only cancelled, refunded, or delivered orders may be deleted by buyers
+  assert.equal(canBuyerDeleteOrder(makeOrder('o1', 'PENDING')), false);
+  assert.equal(canBuyerDeleteOrder(makeOrder('o2', 'CONFIRMED')), false);
+  assert.equal(canBuyerDeleteOrder(makeOrder('o3', 'SHIPPED')), false);
+  assert.equal(canBuyerDeleteOrder(makeOrder('o4', 'DELIVERED')), true);
+  assert.equal(canBuyerDeleteOrder(makeOrder('o5', 'CANCELLED')), true);
+  assert.equal(canBuyerDeleteOrder(makeOrder('o6', 'REFUNDED')), true);
+  assert.equal(
+    canBuyerDeleteOrder({
+      ...makeOrder('o7', 'CONFIRMED'),
+      paymentStatus: 'refunded',
+    }),
+    true
+  );
+
+  // Paid online CONFIRMED order hides Delete order while keeping Request refund
+  const paidConfirmedOnline: MarketplaceOrder = {
+    ...makeOrder('o8', 'CONFIRMED'),
+    paymentMethod: 'card',
+    paymentStatus: 'paid',
+    paymentProvider: 'loomapay',
+  };
+  assert.equal(canBuyerDeleteOrder(paidConfirmedOnline), false);
+  assert.equal(isPaidOnlineOrderRequiringRefund(paidConfirmedOnline), true);
+
+  // Error sanitizer blocks raw SQL, query params, and Firebase UID leaks
+  assert.equal(
+    sanitizeBuyerOrderErrorMessage(
+      'Failed query: delete from "orders" where ("orders"."id" = $1 and "orders"."buyer_firebase_uid" = $2)\nparams: ord_1,uid_secret_123'
+    ),
+    "Couldn't delete this order"
+  );
+  assert.equal(
+    sanitizeBuyerOrderErrorMessage(
+      'update or delete on table "orders" violates foreign key constraint "financial_ledger_entries_order_id_fkey"'
+    ),
+    "Couldn't delete this order"
+  );
+  assert.equal(
+    sanitizeBuyerOrderErrorMessage(
+      'Only cancelled, refunded, or delivered orders can be deleted.'
+    ),
+    'Only cancelled, refunded, or delivered orders can be deleted.'
+  );
+
+  const orders = [makeOrder('o1', 'PENDING'), makeOrder('o2', 'SHIPPED')];
+  const cancelled = applyBuyerOrderCancelled(orders, 'o1', 9000);
+  assert.equal(cancelled[0].status, 'CANCELLED');
+  assert.equal(cancelled[0].updatedAtMs, 9000);
+  assert.equal(cancelled[1].status, 'SHIPPED');
+
+  const removed = removeMarketplaceOrderById(cancelled, 'o1');
+  assert.deepEqual(
+    removed.map((o) => o.id),
+    ['o2']
+  );
+
+  const filtered = filterVisibleBuyerOrders(
+    [makeOrder('o1', 'PENDING'), makeOrder('o2', 'CONFIRMED'), makeOrder('o3', 'DELIVERED')],
+    { cancelledOrderIds: ['o2'], deletedOrderIds: ['o3'] }
+  );
+  assert.equal(filtered.length, 2);
+  assert.equal(filtered[1].status, 'CANCELLED');
+});
+
+test('Google Maps pure helpers extract place components, detect quota errors, and build storefront map queries', () => {
+  const parsed = extractAddressComponentsFromPlace({
+    formattedAddress: '14 Independence Ave, Accra, Ghana',
+    location: { lat: () => 5.556, lng: () => -0.196 },
+    addressComponents: [
+      { longText: '14', shortText: '14', types: ['street_number'] },
+      { longText: 'Independence Ave', shortText: 'Independence Ave', types: ['route'] },
+      { longText: 'Accra', shortText: 'Accra', types: ['locality'] },
+      { longText: 'Greater Accra Region', shortText: 'Greater Accra', types: ['administrative_area_level_1'] },
+      { longText: 'GA-183', shortText: 'GA-183', types: ['postal_code'] },
+      { longText: 'Ghana', shortText: 'GH', types: ['country'] },
+    ],
+  });
+  assert.equal(parsed.streetAddress, '14 Independence Ave');
+  assert.equal(parsed.city, 'Accra');
+  assert.equal(parsed.state, 'Greater Accra Region');
+  assert.equal(parsed.postalCode, 'GA-183');
+  assert.equal(parsed.countryCode, 'GH');
+  assert.equal(parsed.countryName, 'Ghana');
+  assert.equal(parsed.lat, 5.556);
+  assert.equal(parsed.lng, -0.196);
+
+  assert.equal(isGoogleMapsQuotaError({ status: 429 }), true);
+  assert.equal(isGoogleMapsQuotaError(new Error('RESOURCE_EXHAUSTED quota reached')), true);
+  assert.equal(isGoogleMapsQuotaError(new Error('ZERO_RESULTS')), false);
+  assert.equal(isGoogleMapsQuotaError(null), false);
+
+  assert.deepEqual(
+    buildStorefrontMapSearchQuery({ location: 'Accra', country: 'Ghana', countryCode: 'GH' }),
+    { query: 'Accra, Ghana', cacheKey: 'accra, ghana' }
+  );
+  assert.equal(buildStorefrontMapSearchQuery({ location: 'Global Atelier' }), null);
+  assert.equal(buildStorefrontMapSearchQuery({}), null);
+
+  assert.match(
+    buildGoogleMapsPlaceUrl({ query: 'Accra, Ghana' }),
+    /^https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=/
+  );
+
+  const summaries = buildStorefrontMapSummaries(
+    [
+      { ...STORE_A, location: 'Accra', countryCode: 'GH', publishStatus: 'PUBLISHED' },
+      { ...STORE_B, id: 'draft_store', location: 'Accra', publishStatus: 'DRAFT' },
+    ],
+    PRODUCTS
+  );
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].store.id, STORE_A.id);
+});
+
+test('addProductToMarketplaceBag and bag quantity helpers track added products, clamp stock, switch stores, and compute quantity maps', () => {
+  // Adding first product
+  const first = addProductToMarketplaceBag([], PRODUCTS[0], 2);
+  assert.equal(first.switchedStore, false);
+  assert.equal(first.items.length, 1);
+  assert.equal(first.items[0].productId, 'p1');
+  assert.equal(first.items[0].quantity, 2);
+  assert.equal(getProductBagQuantity(first.items, 'p1'), 2);
+  assert.equal(getProductBagQuantity(first.items, 'p2'), 0);
+
+  // Adding same product increments quantity and clamps to stock (stock = 8)
+  const incremented = addProductToMarketplaceBag(first.items, PRODUCTS[0], 10);
+  assert.equal(incremented.switchedStore, false);
+  assert.equal(incremented.items.length, 1);
+  assert.equal(incremented.items[0].quantity, 8);
+  assert.deepEqual(getBagQuantityMap(incremented.items), { p1: 8 });
+
+  // Variants on same product keep separate bag lines while summing total product bag quantity
+  const variantAdd = addProductToMarketplaceBag(incremented.items, PRODUCTS[0], 1, {
+    variantId: 'var_xl',
+    variantLabel: 'XL',
+  });
+  assert.equal(variantAdd.switchedStore, false);
+  assert.equal(variantAdd.items.length, 2);
+  assert.equal(getProductBagQuantity(variantAdd.items, 'p1'), 9);
+  assert.deepEqual(getBagQuantityMap(variantAdd.items), { p1: 9 });
+
+  // Adding out-of-stock product makes no change
+  const soldOut = addProductToMarketplaceBag(
+    variantAdd.items,
+    { ...PRODUCTS[0], stock: 0 },
+    1
+  );
+  assert.equal(soldOut.items.length, 2);
+
+  // Adding product from a different store switches bag to that store
+  const switched = addProductToMarketplaceBag(variantAdd.items, PRODUCTS[1], 1);
+  assert.equal(switched.switchedStore, true);
+  assert.equal(switched.items.length, 1);
+  assert.equal(switched.items[0].productId, 'p2');
+  assert.deepEqual(getBagQuantityMap(switched.items), { p2: 1 });
+
+  // Storage key and safe Node-env read/write
+  assert.equal(getMarketplaceBagStorageKey('uid_42'), 'looma_marketplace_bag_v2_uid_42');
+  assert.equal(getMarketplaceBagStorageKey(''), 'looma_marketplace_bag_v2_guest');
+  assert.deepEqual(readMarketplaceBag('uid_42'), []);
+  writeMarketplaceBag('uid_42', switched.items);
+});
+
+test('Seller Studio default mother categories stay 1-to-1 synced with Marketplace 24 categories and protect mother categories only', () => {
+  assert.equal(ALL_MARKETPLACE_CATEGORIES.length, 24);
+  assert.equal(DEFAULT_MARKETPLACE_MOTHER_CATEGORIES.length, 24);
+
+  assert.deepEqual(
+    DEFAULT_MARKETPLACE_MOTHER_CATEGORIES.map((c) => c.name),
+    ALL_MARKETPLACE_CATEGORIES.map((c) => c.name)
+  );
+
+  // Every slug is unique, non-empty, and matches slugifyCategoryName(name)
+  const slugs = new Set<string>();
+  for (const cat of DEFAULT_MARKETPLACE_MOTHER_CATEGORIES) {
+    assert.ok(cat.slug.length > 0);
+    assert.equal(cat.slug, slugifyCategoryName(cat.name));
+    assert.equal(slugs.has(cat.slug), false, `Duplicate slug: ${cat.slug}`);
+    slugs.add(cat.slug);
+  }
+
+  // Protection check: default mother categories are protected; seller subcategories and custom categories are not
+  assert.equal(
+    isDefaultMotherCategory({ slug: 'apparel', parentId: null, isSystemDefault: true }),
+    true
+  );
+  assert.equal(
+    isDefaultMotherCategory({ slug: 'mens-clothing-shoes', parentId: null, isSystemDefault: false }),
+    true
+  );
+  assert.equal(
+    isDefaultMotherCategory({ slug: 'apparel', parentId: 'mother_1', isSystemDefault: false }),
+    false
+  );
+  assert.equal(
+    isDefaultMotherCategory({ slug: 'baseball-caps', parentId: 'mother_1', isSystemDefault: false }),
+    false
+  );
+  assert.equal(
+    isDefaultMotherCategory({ slug: 'cap', parentId: null, isSystemDefault: false }),
+    false
+  );
+});
+
 
 

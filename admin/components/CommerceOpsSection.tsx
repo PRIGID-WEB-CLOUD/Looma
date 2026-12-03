@@ -197,7 +197,7 @@ export function CommerceOpsSection({
       const status = await fetchCommerceProxyStatus();
       setProxyStatus(status);
       if (status.upstreamConfigured) {
-        const statsRes = await fetchUpstreamAdminStats(status.defaultStoreId || undefined);
+        const statsRes = await fetchUpstreamAdminStats();
         if (statsRes.ok && statsRes.data) {
           setUpstreamStats(statsRes.data);
         } else {
@@ -272,7 +272,7 @@ export function CommerceOpsSection({
     setStoreOwnerUid(currentProfile.uid || memberOptions[0]?.uid || '');
     setStoreCategory('Timepieces');
     setStoreCurrency('USD');
-    setStoreExternalId(proxyStatus?.defaultStoreId || '');
+    setStoreExternalId('');
     setStoreBannerUrl(MARKETPLACE_STUDIO_ASSETS.heroShowcase);
     setStorePublishStatus('PUBLISHED');
     setStoreVerified(true);
@@ -704,15 +704,15 @@ export function CommerceOpsSection({
                 </p>
                 <div className="grid grid-cols-2 gap-2 pt-1 font-mono text-[11px]">
                   <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
-                    <span className="text-slate-400 block">Default Tenant ID</span>
+                    <span className="text-slate-400 block">Tenant Routing</span>
                     <span className="font-semibold text-slate-900 dark:text-white mt-0.5 block">
-                      {proxyStatus?.defaultStoreId || 'store-001 (default)'}
+                      Per-request Store ID
                     </span>
                   </div>
                   <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3">
-                    <span className="text-slate-400 block">Publishable Key</span>
+                    <span className="text-slate-400 block">Seller SSO</span>
                     <span className="font-semibold text-slate-900 dark:text-white mt-0.5 block">
-                      {proxyStatus?.hasPublishableKey ? 'Configured' : 'Not set'}
+                      {proxyStatus?.ssoConfigured ? 'Configured' : 'Not set'}
                     </span>
                   </div>
                 </div>
@@ -764,7 +764,7 @@ export function CommerceOpsSection({
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                       {upstreamError ||
-                        'Set COMMERCE_API_URL, COMMERCE_PUBLISHABLE_KEY, and COMMERCE_ADMIN_DASHBOARD_URL in environment secrets to mirror an external Looma Commerce API server.'}
+                        'Set COMMERCE_API_URL and COMMERCE_INTERNAL_SSO_SECRET in environment settings to mirror an external Looma Commerce API server.'}
                     </p>
                   </div>
                 )}

@@ -38,6 +38,8 @@ import {
   updateAuthUserProfile,
 } from '../services/firebase';
 import { deleteUploadedMedia } from '../services/storage';
+import { getActiveProfileHeaderContext } from '../services/activeProfileHeaders';
+import { shouldDeliverRealtimeNotificationInMode } from '../utils/profileIsolation';
 import {
   emitBusinessNotification,
   subscribeAllActiveBusinessProfiles,
@@ -55,6 +57,14 @@ import {
   buildFallbackUserProfile,
   isTransientFirestoreError,
 } from '../utils/firebaseResilience';
+import {
+  applyOptimisticCommentCount,
+  applyOptimisticLikeCount,
+} from '../utils/performanceLogic';
+import {
+  canDeletePersonalChatMessage,
+  computePersonalThreadPreviewAfterMessageDelete,
+} from '../utils/unifiedMessaging';
 import {
   DEFAULT_COMMUNITY_GUIDELINES,
   DEFAULT_FEATURE_FLAGS,
@@ -161,6 +171,7 @@ import {
   reconcileCallSessionWithRemoteStatus,
   shouldPeerJoinActivateCall,
 } from '../utils/callsLogic';
+import { getAutostartSeedBusinesses } from '../services/localAutostartBusiness';
 import { extractStorageKeyFromUrl } from '../utils/storageLogic';
 import {
   createTermsConsentRecord,
@@ -310,17 +321,9 @@ export function useSocialStore() {
 
   const [profile, setProfile] = useState<UserProfile>(() => {
     const stored = readStorage<UserProfile | null>(STORAGE_KEYS.PROFILE, null);
-    const storedSettings = readStorage<UserPrivateSettings | null>(
-      STORAGE_KEYS.SETTINGS,
-      null
-    );
-    const isAdminFromStored = Boolean(
-      storedSettings?.email && isAllowlistedAdminEmail(storedSettings.email)
-    );
     if (stored && stored.uid !== 'guest_local_user') {
       return {
         ...stored,
-        ...(isAdminFromStored ? { isVerified: true } : {}),
         ...(autostart ? { onboardingCompleted: true } : {}),
       };
     }
@@ -935,6 +938,7 @@ export function useSocialStore() {
   );
 
   const threadsRef = useRef<ChatThread[]>(threads);
+  const messagesByChatRef = useRef<Record<string, ChatMessage[]>>(messagesByChat);
   const communityUsersRef = useRef<UserProfile[]>(communityUsers);
   const allKnownChatUsersRef = useRef<UserProfile[]>(allKnownChatUsers);
   const attemptedChatUserFetchRef = useRef<Set<string>>(new Set());
@@ -970,6 +974,10 @@ export function useSocialStore() {
   useEffect(() => {
     threadsRef.current = threads;
   }, [threads]);
+
+  useEffect(() => {
+    messagesByChatRef.current = messagesByChat;
+  }, [messagesByChat]);
 
   useEffect(() => {
     communityUsersRef.current = communityUsers;
@@ -1046,6 +1054,21 @@ export function useSocialStore() {
   const showToast = useCallback(
     (notif: AppNotification) => {
       if (notif.read) return;
+      const activeHeaderCtx = getActiveProfileHeaderContext();
+      const activeMode =
+        activeHeaderCtx?.profileType === 'business' ? 'business' : 'normal';
+      if (
+        !shouldDeliverRealtimeNotificationInMode({
+          platformMode: activeMode,
+          activeBusinessProfileId:
+            activeHeaderCtx?.profileType === 'business'
+              ? activeHeaderCtx.profileId
+              : null,
+          eventScope: 'personal',
+        })
+      ) {
+        return;
+      }
       if (notif.id && !notif.id.startsWith('push_test')) {
         if (seenToastIdsRef.current.has(notif.id)) return;
         seenToastIdsRef.current.add(notif.id);
@@ -1128,6 +1151,14 @@ export function useSocialStore() {
         | { type: 'post:new'; post: Post }
         | { type: 'story:new'; story: StoryItem }
         | { type: 'chat:message'; threadId: string; message: ChatMessage }
+        | {
+            type: 'chat:message_deleted';
+            threadId: string;
+            messageId: string;
+            lastMessageText: string;
+            lastMessageSenderId: string;
+            updatedAtMs: number;
+          }
         | { type: 'chat:typing'; status: ChatTypingStatus }
         | { type: 'chat:read'; receipt: ChatReadReceipt }
         | { type: 'chat:thread_created'; thread: ChatThread }
@@ -1218,6 +1249,27 @@ export function useSocialStore() {
             dedupeKey: `msg:${payload.message.id}`,
           });
         }
+      } else if (payload.type === 'chat:message_deleted') {
+        setMessagesByChat((prev) => ({
+          ...prev,
+          [payload.threadId]: (prev[payload.threadId] || []).filter(
+            (m) => m.id !== payload.messageId
+          ),
+        }));
+        setRawThreads((prev) =>
+          prev
+            .map((t) =>
+              t.id === payload.threadId
+                ? {
+                    ...t,
+                    lastMessageText: payload.lastMessageText,
+                    lastMessageSenderId: payload.lastMessageSenderId,
+                    updatedAtMs: payload.updatedAtMs,
+                  }
+                : t
+            )
+            .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+        );
       } else if (payload.type === 'chat:typing') {
         setTypingByChat((prev) => {
           const list = (prev[payload.status.chatId] || []).filter(
@@ -1311,7 +1363,6 @@ export function useSocialStore() {
           const resolvedAvatar = normalizeAssetUrl(
             typeof d.avatarUrl === 'string' ? d.avatarUrl : user.photoURL || ''
           );
-          const isAdminUser = isAllowlistedAdminEmail(user.email);
           hydratedProfile = {
             uid: d.uid || user.uid,
             displayName: resolvedDisplayName,
@@ -1322,7 +1373,7 @@ export function useSocialStore() {
             interests: Array.isArray(d.interests) ? d.interests : [],
             followersCount: Number(d.followersCount || 0),
             followingCount: Number(d.followingCount || 0),
-            isVerified: Boolean(d.isVerified || isAdminUser),
+            isVerified: Boolean(d.isVerified),
             onboardingCompleted: Boolean(d.onboardingCompleted),
             accountType: d.accountType === 'business' ? 'business' : 'personal',
             businessCategory:
@@ -1339,21 +1390,18 @@ export function useSocialStore() {
           if (
             resolvedDisplayName !== d.displayName ||
             typeof d.avatarUrl !== 'string' ||
-            resolvedAvatar !== d.avatarUrl ||
-            (isAdminUser && !d.isVerified)
+            resolvedAvatar !== d.avatarUrl
           ) {
             updateDoc(userRef, {
               displayName: resolvedDisplayName,
               avatarUrl: resolvedAvatar,
-              ...(isAdminUser ? { isVerified: true } : {}),
               updatedAt: serverTimestamp(),
             }).catch(() => {});
           }
         } else if (snap && !snap.exists()) {
-          const isAdminUser = isAllowlistedAdminEmail(user.email);
           const newProfile: UserProfile = {
             ...fallbackProfile,
-            isVerified: Boolean(fallbackProfile.isVerified || isAdminUser),
+            isVerified: false,
             createdAtMs: Date.now(),
             updatedAtMs: Date.now(),
           };
@@ -1368,7 +1416,7 @@ export function useSocialStore() {
             interests: newProfile.interests,
             followersCount: 0,
             followingCount: 0,
-            isVerified: newProfile.isVerified,
+            isVerified: false,
             onboardingCompleted: newProfile.onboardingCompleted,
             accountType:
               newProfile.accountType === 'business' ? 'business' : 'personal',
@@ -1493,7 +1541,6 @@ export function useSocialStore() {
         if (snap.metadata.fromCache) return;
         if (snap.exists()) {
           const d = snap.data();
-          const isAdminUser = isAllowlistedAdminEmail(firebaseUser.email);
           const synced: UserProfile = {
             uid: d.uid || firebaseUser.uid,
             displayName: d.displayName || profileRef.current.displayName,
@@ -1508,7 +1555,7 @@ export function useSocialStore() {
             interests: Array.isArray(d.interests) ? d.interests : [],
             followersCount: Number(d.followersCount || 0),
             followingCount: Number(d.followingCount || 0),
-            isVerified: Boolean(d.isVerified || isAdminUser),
+            isVerified: Boolean(d.isVerified),
             onboardingCompleted: Boolean(d.onboardingCompleted),
             accountType: d.accountType === 'business' ? 'business' : 'personal',
             businessCategory:
@@ -1524,15 +1571,8 @@ export function useSocialStore() {
           };
           setProfile(synced);
           writeStorage(STORAGE_KEYS.PROFILE, synced);
-          if (isAdminUser && !d.isVerified) {
-            updateDoc(userDocRef, {
-              isVerified: true,
-              updatedAt: serverTimestamp(),
-            }).catch(() => {});
-          }
         } else {
           const seed = profileRef.current;
-          const isAdminUser = isAllowlistedAdminEmail(firebaseUser.email);
           setDoc(userDocRef, {
             uid: firebaseUser.uid,
             displayName: seed.displayName,
@@ -1543,7 +1583,7 @@ export function useSocialStore() {
             interests: seed.interests.slice(0, 8),
             followersCount: 0,
             followingCount: 0,
-            isVerified: Boolean(seed.isVerified || isAdminUser),
+            isVerified: false,
             onboardingCompleted: seed.onboardingCompleted,
             accountType: seed.accountType === 'business' ? 'business' : 'personal',
             businessCategory: (seed.businessCategory || '').trim().slice(0, 60),
@@ -1572,10 +1612,6 @@ export function useSocialStore() {
       (snapshot) => {
         const mapped: Post[] = snapshot.docs.map((docSnap) => {
           const d = docSnap.data();
-          const isAuthorAdmin = Boolean(
-            (d.authorEmail && isAllowlistedAdminEmail(d.authorEmail)) ||
-            (firebaseUser?.email && isAllowlistedAdminEmail(firebaseUser.email) && d.authorId === firebaseUser.uid)
-          );
           return {
             id: d.id || docSnap.id,
             authorId: d.authorId,
@@ -1598,11 +1634,11 @@ export function useSocialStore() {
             authorName: d.authorName,
             authorHandle: d.authorHandle,
             authorAvatar: normalizeAssetUrl(d.authorAvatar || ''),
-            authorVerified: Boolean(d.authorVerified || (d.authorType !== 'business' && isAuthorAdmin)),
+            authorVerified: Boolean(d.authorVerified),
             caption: d.caption || '',
             imageUrl: normalizeAssetUrl(d.imageUrl || ''),
-            videoUrl: d.videoUrl || '',
-            audioUrl: d.audioUrl || '',
+            videoUrl: normalizeAssetUrl(d.videoUrl || ''),
+            audioUrl: normalizeAssetUrl(d.audioUrl || ''),
             linkUrl: d.linkUrl || '',
             mediaTitle: sanitizeMediaTitle(
               typeof d.mediaTitle === 'string' ? d.mediaTitle : ''
@@ -1781,7 +1817,6 @@ export function useSocialStore() {
         const remoteMembers: UserProfile[] = snapshot.docs
           .map((docSnap): UserProfile => {
             const d = docSnap.data();
-            const isAdmin = Boolean(d.email && isAllowlistedAdminEmail(d.email));
             return {
               uid: d.uid || docSnap.id,
               displayName: d.displayName || 'Looma Member',
@@ -1792,7 +1827,7 @@ export function useSocialStore() {
               interests: Array.isArray(d.interests) ? d.interests : [],
               followersCount: Number(d.followersCount || 0),
               followingCount: Number(d.followingCount || 0),
-              isVerified: Boolean(d.isVerified || isAdmin),
+              isVerified: Boolean(d.isVerified),
               onboardingCompleted: Boolean(d.onboardingCompleted),
               accountType: d.accountType === 'business' ? 'business' : 'personal',
               businessCategory:
@@ -2104,7 +2139,7 @@ export function useSocialStore() {
                   : 'all',
             active: Boolean(d.active),
             authorUid: String(d.authorUid || ''),
-            authorName: String(d.authorName || 'Admin'),
+            authorName: String(d.authorName || 'Looma Staff'),
             createdAtMs: timestampToMs(d.createdAtMs ?? d.createdAt),
             updatedAtMs: timestampToMs(d.updatedAtMs ?? d.updatedAt),
           };
@@ -2233,13 +2268,17 @@ export function useSocialStore() {
 
   // Subscribe to all active Business Profiles so live identity overlays stay fresh across feeds, comments, and search
   useEffect(() => {
+    if (autostart && !firebaseUser) {
+      setAllActiveBusinesses(getAutostartSeedBusinesses(profileRef.current));
+      return;
+    }
     const unsubBusinesses = subscribeAllActiveBusinessProfiles((list) => {
       setAllActiveBusinesses(list);
     });
     return () => {
       unsubBusinesses();
     };
-  }, []);
+  }, [autostart, firebaseUser]);
 
   // Public adminConfig subscriptions (readable before sign-in per firestore.rules)
   useEffect(() => {
@@ -2480,10 +2519,8 @@ export function useSocialStore() {
           const loadedComments: PostComment[] = commentsSnap.docs
             .map((docSnap) => {
               const d = docSnap.data();
-              const isCommentAdmin = Boolean(
-                (d.authorEmail && isAllowlistedAdminEmail(d.authorEmail)) ||
-                (d.authorId === profile.uid && profile.isVerified) ||
-                (firebaseUser?.email && isAllowlistedAdminEmail(firebaseUser.email) && d.authorId === firebaseUser.uid)
+              const isOwnVerified = Boolean(
+                d.authorId === profile.uid && profile.isVerified
               );
               return {
                 id: String(d.id || docSnap.id),
@@ -2502,7 +2539,7 @@ export function useSocialStore() {
                 authorName: String(d.authorName || ''),
                 authorHandle: String(d.authorHandle || ''),
                 authorAvatar: String(d.authorAvatar || ''),
-                authorVerified: Boolean(d.authorVerified || isCommentAdmin),
+                authorVerified: Boolean(d.authorVerified || isOwnVerified),
                 text: String(d.text || ''),
                 likesCount: Number(d.likesCount || 0),
                 edited: Boolean(d.edited),
@@ -3136,9 +3173,7 @@ export function useSocialStore() {
                 interests: next.interests,
                 followersCount: next.followersCount,
                 followingCount: next.followingCount,
-                isVerified: Boolean(
-                  next.isVerified || isAllowlistedAdminEmail(firebaseUser.email)
-                ),
+                isVerified: Boolean(next.isVerified),
                 onboardingCompleted: next.onboardingCompleted,
                 accountType:
                   next.accountType === 'business' ? 'business' : 'personal',
@@ -3351,10 +3386,7 @@ export function useSocialStore() {
       const biz = extra?.businessAuthor;
       const isAuthorAdminVerified = biz
         ? Boolean(biz.verified)
-        : Boolean(
-            (firebaseUser?.email && isAllowlistedAdminEmail(firebaseUser.email)) ||
-            profile.isVerified
-          );
+        : Boolean(profile.isVerified);
 
       const newPost: Post = {
         id: postId,
@@ -3586,6 +3618,9 @@ export function useSocialStore() {
 
       const isRemotePost = remotePosts.some((rp) => rp.id === post.id);
       if (firebaseUser && isRemotePost) {
+        setRemotePosts((prev) =>
+          applyOptimisticLikeCount(prev, post.id, nextLiked)
+        );
         const batch = writeBatch(db);
         const likeRef = doc(db, 'posts', post.id, 'likes', firebaseUser.uid);
         const postRef = doc(db, 'posts', post.id);
@@ -3627,18 +3662,14 @@ export function useSocialStore() {
                 : [...prev, post.id]
               : prev.filter((id) => id !== post.id)
           );
+          setRemotePosts((prev) =>
+            applyOptimisticLikeCount(prev, post.id, alreadyLiked)
+          );
           handleFirestoreError(err, OperationType.WRITE, `posts/${post.id}`);
         }
       } else {
         setLocalPosts((prev) =>
-          prev.map((p) =>
-            p.id === post.id
-              ? {
-                  ...p,
-                  likesCount: Math.max(0, p.likesCount + (nextLiked ? 1 : -1)),
-                }
-              : p
-          )
+          applyOptimisticLikeCount(prev, post.id, nextLiked)
         );
       }
     },
@@ -3701,10 +3732,7 @@ export function useSocialStore() {
       const parentCommentId = options?.parentCommentId?.trim() || undefined;
       const isCommentAuthorVerified = biz
         ? Boolean(biz.verified)
-        : Boolean(
-            (firebaseUser?.email && isAllowlistedAdminEmail(firebaseUser.email)) ||
-            profile.isVerified
-          );
+        : Boolean(profile.isVerified);
 
       const newComment: PostComment = {
         id: commentId,
@@ -3731,6 +3759,9 @@ export function useSocialStore() {
 
       const isRemotePost = remotePosts.some((rp) => rp.id === post.id);
       if (firebaseUser && isRemotePost) {
+        setRemotePosts((prev) =>
+          applyOptimisticCommentCount(prev, post.id, 1)
+        );
         const batch = writeBatch(db);
         batch.set(doc(db, 'posts', post.id, 'comments', commentId), {
           id: commentId,
@@ -3760,6 +3791,9 @@ export function useSocialStore() {
             ...prev,
             [post.id]: (prev[post.id] || []).filter((c) => c.id !== commentId),
           }));
+          setRemotePosts((prev) =>
+            applyOptimisticCommentCount(prev, post.id, -1)
+          );
           handleFirestoreError(
             err,
             OperationType.WRITE,
@@ -3768,11 +3802,7 @@ export function useSocialStore() {
         }
       } else {
         setLocalPosts((prev) =>
-          prev.map((p) =>
-            p.id === post.id
-              ? { ...p, commentsCount: p.commentsCount + 1 }
-              : p
-          )
+          applyOptimisticCommentCount(prev, post.id, 1)
         );
       }
 
@@ -4400,6 +4430,91 @@ export function useSocialStore() {
       });
     },
     [firebaseUser, profile, requireAuthorized]
+  );
+
+  const deleteChatMessage = useCallback(
+    async (thread: ChatThread, message: ChatMessage) => {
+      requireAuthorized();
+      if (!canDeletePersonalChatMessage(thread, message, profile.uid)) {
+        throw new Error('You do not have permission to delete this message.');
+      }
+
+      const prevMessages = messagesByChatRef.current[thread.id] || [];
+      const remaining = prevMessages.filter((m) => m.id !== message.id);
+      const nextPreview = computePersonalThreadPreviewAfterMessageDelete(
+        remaining,
+        profile.uid
+      );
+      const now = Date.now();
+      const prevThreadState = {
+        lastMessageText: thread.lastMessageText,
+        lastMessageSenderId: thread.lastMessageSenderId,
+        updatedAtMs: thread.updatedAtMs,
+      };
+
+      setMessagesByChat((prev) => ({
+        ...prev,
+        [thread.id]: (prev[thread.id] || []).filter((m) => m.id !== message.id),
+      }));
+      setRawThreads((prev) =>
+        prev
+          .map((t) =>
+            t.id === thread.id
+              ? {
+                  ...t,
+                  lastMessageText: nextPreview.lastMessageText,
+                  lastMessageSenderId: nextPreview.lastMessageSenderId,
+                  updatedAtMs: now,
+                }
+              : t
+          )
+          .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+      );
+
+      if (firebaseUser) {
+        try {
+          const threadRef = doc(db, 'chats', thread.id);
+          const threadSnap = await readDocResilient(threadRef);
+          const batch = writeBatch(db);
+          batch.delete(doc(db, 'chats', thread.id, 'messages', message.id));
+          if (threadSnap && threadSnap.exists()) {
+            batch.update(threadRef, {
+              lastMessageText: nextPreview.lastMessageText,
+              lastMessageSenderId: nextPreview.lastMessageSenderId,
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await batch.commit();
+        } catch (err) {
+          setMessagesByChat((prev) => ({
+            ...prev,
+            [thread.id]: prevMessages,
+          }));
+          setRawThreads((prev) =>
+            prev
+              .map((t) =>
+                t.id === thread.id ? { ...t, ...prevThreadState } : t
+              )
+              .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+          );
+          handleFirestoreError(
+            err,
+            OperationType.DELETE,
+            `chats/${thread.id}/messages/${message.id}`
+          );
+        }
+      }
+
+      broadcastRef.current?.postMessage({
+        type: 'chat:message_deleted',
+        threadId: thread.id,
+        messageId: message.id,
+        lastMessageText: nextPreview.lastMessageText,
+        lastMessageSenderId: nextPreview.lastMessageSenderId,
+        updatedAtMs: now,
+      });
+    },
+    [firebaseUser, profile.uid, requireAuthorized]
   );
 
   const startDirectThread = useCallback(
@@ -5081,10 +5196,7 @@ export function useSocialStore() {
       const isBusiness = Boolean(businessAuthor);
       const isAuthorVerified = isBusiness
         ? Boolean(businessAuthor!.verified)
-        : Boolean(
-            (firebaseUser?.email && isAllowlistedAdminEmail(firebaseUser.email)) ||
-              profile.isVerified
-          );
+        : Boolean(profile.isVerified);
       const newStory: StoryItem = {
         id: storyId,
         authorId: isBusiness ? businessAuthor!.id : profile.uid,
@@ -5904,7 +6016,7 @@ export function useSocialStore() {
   );
 
   const categories = useMemo(
-    () => mergeCategoryNames(customCategoryNames, POST_CATEGORIES),
+    () => mergeCategoryNames(customCategoryNames, []),
     [customCategoryNames]
   );
 
@@ -5997,6 +6109,7 @@ export function useSocialStore() {
     readReceiptsByChat,
     subscribeChatMessages,
     sendChatMessage,
+    deleteChatMessage,
     setTypingStatus,
     markThreadRead,
     startDirectThread,

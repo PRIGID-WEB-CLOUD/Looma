@@ -15,7 +15,7 @@ import {
   buildNestedCommentTree,
   type CommentSortOrder,
 } from '../utils/identityResolver';
-import { formatRelativeTime } from '../utils/socialLogic';
+import { formatRelativeTime, normalizeAssetUrl } from '../utils/socialLogic';
 import { Avatar } from './Avatar';
 import { RichText } from './RichText';
 import { VerifiedBadge } from './VerifiedBadge';
@@ -26,6 +26,7 @@ interface CommentThreadViewProps {
   currentProfile: UserProfile;
   platformMode: PlatformMode;
   activeBusinessProfile: BusinessProfile | null;
+  canCommentAsBusiness?: boolean;
   onBack: () => void;
   onSubscribeComments: (postId: string) => () => void;
   onAddComment: (
@@ -54,6 +55,7 @@ export function CommentThreadView({
   currentProfile,
   platformMode,
   activeBusinessProfile,
+  canCommentAsBusiness = Boolean(platformMode === 'business' && activeBusinessProfile),
   onBack,
   onSubscribeComments,
   onAddComment,
@@ -75,6 +77,7 @@ export function CommentThreadView({
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [preferPersonalComment, setPreferPersonalComment] = useState(false);
 
   useEffect(() => {
     if (!post?.id) return;
@@ -86,10 +89,13 @@ export function CommentThreadView({
     [comments, sortOrder]
   );
 
-  const actingBusiness =
-    platformMode === 'business' && activeBusinessProfile
+  const eligibleBusiness =
+    canCommentAsBusiness && platformMode === 'business' && activeBusinessProfile
       ? activeBusinessProfile
       : null;
+
+  const actingBusiness =
+    eligibleBusiness && !preferPersonalComment ? eligibleBusiness : null;
 
   const canModifyComment = (cmt: PostComment): boolean => {
     if (cmt.authorId === currentProfile.uid || cmt.actorUid === currentProfile.uid) {
@@ -414,7 +420,7 @@ export function CommentThreadView({
 
         {post.imageUrl && (
           <img
-            src={post.imageUrl}
+            src={normalizeAssetUrl(post.imageUrl)}
             alt="Post attachment thumbnail"
             className="w-16 h-16 rounded-2xl object-cover shrink-0 border border-slate-200 dark:border-slate-800"
           />
@@ -435,7 +441,7 @@ export function CommentThreadView({
         onSubmit={handleSubmitComment}
         className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3"
       >
-        <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span>
             Commenting as{' '}
             <strong className="text-slate-900 dark:text-white">
@@ -444,7 +450,41 @@ export function CommentThreadView({
                 : `${currentProfile.displayName} (@${currentProfile.handle})`}
             </strong>
           </span>
-          <span className="tabular-nums">{comments.length} comments</span>
+          <div className="flex items-center gap-2">
+            {eligibleBusiness && (
+              <div
+                role="group"
+                aria-label="Comment identity"
+                className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+              >
+                <button
+                  type="button"
+                  aria-pressed={!preferPersonalComment}
+                  onClick={() => setPreferPersonalComment(false)}
+                  className={`px-2 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
+                    !preferPersonalComment
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Business
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={preferPersonalComment}
+                  onClick={() => setPreferPersonalComment(true)}
+                  className={`px-2 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
+                    preferPersonalComment
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Personal
+                </button>
+              </div>
+            )}
+            <span className="tabular-nums">{comments.length} comments</span>
+          </div>
         </div>
 
         {replyTo && (

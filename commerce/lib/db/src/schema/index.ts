@@ -1,4 +1,4 @@
-import { pgTable, text, timestamp, integer, boolean, jsonb, numeric, check, uniqueIndex, index } from "drizzle-orm/pg-core";
+import { pgTable, text, timestamp, integer, boolean, jsonb, numeric, check, uniqueIndex, index, foreignKey } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
@@ -44,6 +44,7 @@ export const usersTable = pgTable("users", {
 }, (table) => [
   check("users_role_check", sql`${table.role} in ('CUSTOMER', 'BUSINESS', 'BUSINESS_OWNER', 'PLATFORM_ADMIN')`),
   uniqueIndex("users_store_email_idx").on(table.storeId, table.email),
+  uniqueIndex("users_store_id_id_uidx").on(table.storeId, table.id),
 ]);
 
 export const insertUserSchema = createInsertSchema(usersTable).omit({ createdAt: true });
@@ -89,6 +90,11 @@ export const sessionsTable = pgTable("sessions", {
   index("sessions_store_id_idx").on(table.storeId),
   index("sessions_user_id_idx").on(table.userId),
   index("sessions_expires_at_idx").on(table.expiresAt),
+  foreignKey({
+    columns: [table.storeId, table.userId],
+    foreignColumns: [usersTable.storeId, usersTable.id],
+    name: "sessions_store_user_fk",
+  }).onDelete("cascade"),
 ]);
 
 export type Session = typeof sessionsTable.$inferSelect;
@@ -96,12 +102,15 @@ export type Session = typeof sessionsTable.$inferSelect;
 // ── Categories ────────────────────────────────────────────────────────────────
 
 export const categoriesTable = pgTable("categories", {
-  id:          text("id").primaryKey(),
-  storeId:     text("store_id").notNull().references(() => storesTable.id, { onDelete: "cascade" }),
-  name:        text("name").notNull(),
-  slug:        text("slug").notNull(),
-  description: text("description").notNull().default(""),
-  createdAt:   timestamp("created_at").notNull().defaultNow(),
+  id:              text("id").primaryKey(),
+  storeId:         text("store_id").notNull().references(() => storesTable.id, { onDelete: "cascade" }),
+  parentId:        text("parent_id"),
+  name:            text("name").notNull(),
+  slug:            text("slug").notNull(),
+  description:     text("description").notNull().default(""),
+  isSystemDefault: boolean("is_system_default").notNull().default(false),
+  sortOrder:       integer("sort_order").notNull().default(0),
+  createdAt:       timestamp("created_at").notNull().defaultNow(),
 }, (table) => [
   uniqueIndex("categories_store_slug_idx").on(table.storeId, table.slug),
 ]);
@@ -131,7 +140,9 @@ export const productsTable = pgTable("products", {
   createdAt:     timestamp("created_at").notNull().defaultNow(),
 }, (table) => [
   check("products_status_check", sql`${table.status} in ('ACTIVE', 'DRAFT', 'ARCHIVED')`),
+  check("products_stock_non_negative_check", sql`${table.stock} >= 0`),
   index("products_store_id_idx").on(table.storeId),
+  uniqueIndex("products_store_id_id_uidx").on(table.storeId, table.id),
 ]);
 
 export type Product = typeof productsTable.$inferSelect;
@@ -170,14 +181,17 @@ export const ordersTable = pgTable("orders", {
   items:                jsonb("items").notNull().$type<OrderItem[]>().default([]),
   shippingAddress:      jsonb("shipping_address").$type<AddressSnapshot>(),
   billingAddress:       jsonb("billing_address").$type<AddressSnapshot>(),
+  deletedByBuyerAt:     timestamp("deleted_by_buyer_at"),
   createdAt:            timestamp("created_at").notNull().defaultNow(),
 }, (table) => [
   check("orders_status_check", sql`${table.status} in ('PENDING', 'PROCESSING', 'SHIPPED', 'DELIVERED', 'CANCELLED', 'REFUNDED')`),
   check("orders_payment_status_check", sql`${table.paymentStatus} in ('PENDING', 'PAID', 'FAILED', 'REFUNDED')`),
-  uniqueIndex("orders_payment_reference_idx").on(table.paymentReference),
+  uniqueIndex("orders_store_id_id_uidx").on(table.storeId, table.id),
+  uniqueIndex("orders_store_payment_reference_uidx").on(table.storeId, table.paymentReference),
   index("orders_customer_email_idx").on(table.customerEmail),
   index("orders_status_created_at_idx").on(table.status, table.createdAt),
   index("orders_store_id_idx").on(table.storeId),
+  index("orders_buyer_deleted_idx").on(table.buyerFirebaseUid, table.deletedByBuyerAt),
 ]);
 
 export type Order = typeof ordersTable.$inferSelect;
@@ -227,9 +241,16 @@ export const productVariantsTable = pgTable("product_variants", {
   eproloVariantId: text("eprolo_variant_id"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
 }, (table) => [
+  check("product_variants_stock_non_negative_check", sql`${table.stock} >= 0`),
   index("product_variants_store_id_idx").on(table.storeId),
   index("product_variants_product_id_idx").on(table.productId),
   index("product_variants_sku_idx").on(table.sku),
+  uniqueIndex("product_variants_store_id_id_uidx").on(table.storeId, table.id),
+  foreignKey({
+    columns: [table.storeId, table.productId],
+    foreignColumns: [productsTable.storeId, productsTable.id],
+    name: "product_variants_store_product_fk",
+  }).onDelete("cascade"),
 ]);
 
 export const reviewsTable = pgTable("reviews", {
@@ -288,6 +309,7 @@ export const couponsTable = pgTable("coupons", {
   createdAt:      timestamp("created_at").notNull().defaultNow(),
   updatedAt:      timestamp("updated_at").notNull().defaultNow(),
 }, (table) => [
+  check("coupons_usage_bounds_check", sql`${table.usedCount} >= 0 and (${table.maxUses} is null or ${table.usedCount} <= ${table.maxUses})`),
   uniqueIndex("coupons_store_code_idx").on(table.storeId, table.code),
   index("coupons_active_expires_at_idx").on(table.active, table.expiresAt),
 ]);
@@ -648,6 +670,9 @@ export const paymentProviderConnectionsTable = pgTable("payment_provider_connect
   index("payment_conn_store_id_idx").on(table.storeId),
   index("payment_conn_store_provider_idx").on(table.storeId, table.provider),
   uniqueIndex("payment_conn_store_provider_account_idx").on(table.storeId, table.provider, table.accountId),
+  uniqueIndex("payment_conn_active_store_provider_uidx")
+    .on(table.storeId, table.provider)
+    .where(sql`${table.isActive} = true and ${table.status} = 'CONNECTED'`),
 ]);
 
 export const paymentProviderConnections = paymentProviderConnectionsTable;
@@ -672,35 +697,46 @@ export const paymentOAuthStates = paymentOAuthStatesTable;
 export type PaymentOAuthState = typeof paymentOAuthStatesTable.$inferSelect;
 
 export const paymentTransactionsTable = pgTable("payment_transactions", {
-  id:                    text("id").primaryKey(),
-  storeId:               text("store_id").notNull().references(() => storesTable.id, { onDelete: "cascade" }),
-  orderId:               text("order_id").references(() => ordersTable.id, { onDelete: "set null" }),
-  sessionId:             text("session_id").notNull(),
-  reference:             text("reference").notNull().unique(),
-  provider:              text("provider").notNull(),
-  providerTransactionId: text("provider_transaction_id"),
-  providerReference:     text("provider_reference"),
-  status:                text("status").notNull().default("pending"), // pending | processing | paid | failed | refunded | partially_refunded
-  amount:                integer("amount").notNull(),
-  currency:              text("currency").notNull().default("USD"),
-  email:                 text("email").notNull(),
-  callbackUrl:           text("callback_url"),
-  metadata:              jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
-  rawResponse:           jsonb("raw_response").$type<Record<string, unknown>>(),
-  errorMessage:          text("error_message"),
-  createdAt:             timestamp("created_at").notNull().defaultNow(),
-  verifiedAt:            timestamp("verified_at"),
-  updatedAt:             timestamp("updated_at").notNull().defaultNow(),
+  id:                         text("id").primaryKey(),
+  storeId:                    text("store_id").notNull().references(() => storesTable.id, { onDelete: "cascade" }),
+  orderId:                    text("order_id").references(() => ordersTable.id, { onDelete: "set null" }),
+  connectionId:               text("connection_id").references(() => paymentProviderConnectionsTable.id, { onDelete: "set null" }),
+  providerAccountId:          text("provider_account_id"),
+  sessionId:                  text("session_id").notNull(),
+  reference:                  text("reference").notNull().unique(),
+  provider:                   text("provider").notNull(),
+  providerTransactionId:      text("provider_transaction_id"),
+  providerReference:          text("provider_reference"),
+  status:                     text("status").notNull().default("pending"), // pending | processing | paid | failed | refunded | partially_refunded
+  amount:                     integer("amount").notNull(),
+  currency:                   text("currency").notNull().default("USD"),
+  expectedSettlementAmount:   integer("expected_settlement_amount"),
+  expectedSettlementCurrency: text("expected_settlement_currency"),
+  email:                      text("email").notNull(),
+  callbackUrl:                text("callback_url"),
+  metadata:                   jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+  rawResponse:                jsonb("raw_response").$type<Record<string, unknown>>(),
+  errorMessage:               text("error_message"),
+  createdAt:                  timestamp("created_at").notNull().defaultNow(),
+  verifiedAt:                 timestamp("verified_at"),
+  updatedAt:                  timestamp("updated_at").notNull().defaultNow(),
 }, (table) => [
   index("payment_tx_store_id_idx").on(table.storeId),
   index("payment_tx_reference_idx").on(table.reference),
   index("payment_tx_order_id_idx").on(table.orderId),
+  uniqueIndex("payment_tx_store_id_id_uidx").on(table.storeId, table.id),
+  uniqueIndex("payment_tx_store_reference_uidx").on(table.storeId, table.reference),
+  foreignKey({
+    columns: [table.storeId, table.orderId],
+    foreignColumns: [ordersTable.storeId, ordersTable.id],
+    name: "payment_tx_store_order_fk",
+  }).onDelete("set null"),
 ]);
 
 export const paymentRefundsTable = pgTable("payment_refunds", {
   id:               text("id").primaryKey(),
   storeId:          text("store_id").notNull().references(() => storesTable.id, { onDelete: "cascade" }),
-  transactionId:    text("transaction_id").notNull(),
+  transactionId:    text("transaction_id").notNull().references(() => paymentTransactionsTable.id, { onDelete: "restrict" }),
   orderId:          text("order_id").references(() => ordersTable.id, { onDelete: "set null" }),
   providerRefundId: text("provider_refund_id"),
   amount:           integer("amount").notNull(),
@@ -712,6 +748,16 @@ export const paymentRefundsTable = pgTable("payment_refunds", {
 }, (table) => [
   index("payment_refunds_store_id_idx").on(table.storeId),
   index("payment_refunds_tx_id_idx").on(table.transactionId),
+  foreignKey({
+    columns: [table.storeId, table.transactionId],
+    foreignColumns: [paymentTransactionsTable.storeId, paymentTransactionsTable.id],
+    name: "payment_refunds_store_tx_fk",
+  }).onDelete("restrict"),
+  foreignKey({
+    columns: [table.storeId, table.orderId],
+    foreignColumns: [ordersTable.storeId, ordersTable.id],
+    name: "payment_refunds_store_order_fk",
+  }).onDelete("set null"),
 ]);
 
 export const paymentRefunds = paymentRefundsTable;
@@ -725,11 +771,12 @@ export const paymentWebhookEventsTable = pgTable("payment_webhook_events", {
   eventType: text("event_type").notNull(),
   signature: text("signature"),
   payload:   jsonb("payload").$type<Record<string, unknown>>().notNull(),
-  status:    text("status").notNull().default("PROCESSED"), // RECEIVED | PROCESSED | IGNORED | FAILED
+  status:    text("status").notNull().default("RECEIVED"), // RECEIVED | PROCESSING | PROCESSED | IGNORED | FAILED
   error:     text("error"),
   createdAt: timestamp("created_at").notNull().defaultNow(),
+  updatedAt: timestamp("updated_at").notNull().defaultNow(),
 }, (table) => [
-  index("payment_webhook_provider_event_idx").on(table.provider, table.eventId),
+  uniqueIndex("payment_webhook_store_provider_event_uidx").on(table.storeId, table.provider, table.eventId),
 ]);
 
 export const paymentWebhookEvents = paymentWebhookEventsTable;
@@ -769,7 +816,59 @@ export const orderItemsTable = pgTable("order_items", {
 }, (table) => [
   index("order_items_store_order_idx").on(table.storeId, table.orderId),
   index("order_items_product_id_idx").on(table.productId),
+  foreignKey({
+    columns: [table.storeId, table.orderId],
+    foreignColumns: [ordersTable.storeId, ordersTable.id],
+    name: "order_items_store_order_fk",
+  }).onDelete("cascade"),
+  foreignKey({
+    columns: [table.storeId, table.productId],
+    foreignColumns: [productsTable.storeId, productsTable.id],
+    name: "order_items_store_product_fk",
+  }).onDelete("restrict"),
 ]);
+
+// ── Immutable Multi-Tenant Financial Ledger ───────────────────────────────────
+
+export const financialLedgerEntriesTable = pgTable("financial_ledger_entries", {
+  id:                    text("id").primaryKey(),
+  storeId:               text("store_id").notNull().references(() => storesTable.id, { onDelete: "restrict" }),
+  businessProfileId:     text("business_profile_id"),
+  orderId:               text("order_id").references(() => ordersTable.id, { onDelete: "restrict" }),
+  transactionId:         text("transaction_id").references(() => paymentTransactionsTable.id, { onDelete: "restrict" }),
+  provider:              text("provider").notNull(),
+  providerReference:     text("provider_reference").notNull(),
+  entryType:             text("entry_type").notNull(), // PAYMENT_CAPTURED | REFUND_ISSUED | COMMISSION_RECORDED | FEE_RECORDED | ADJUSTMENT | REVERSAL
+  idempotencyKey:        text("idempotency_key").notNull(),
+  grossAmount:           integer("gross_amount").notNull().default(0), // minor units
+  loomaCommissionAmount: integer("looma_commission_amount").notNull().default(0),
+  providerFeeAmount:     integer("provider_fee_amount").notNull().default(0),
+  refundAmount:          integer("refund_amount").notNull().default(0),
+  vendorPayableAmount:   integer("vendor_payable_amount").notNull().default(0),
+  settlementAmount:      integer("settlement_amount").notNull().default(0),
+  currency:              text("currency").notNull().default("USD"),
+  settlementStatus:      text("settlement_status").notNull().default("PENDING"), // PENDING | CONFIRMED | NOT_APPLICABLE
+  reconciliationStatus:  text("reconciliation_status").notNull().default("UNRECONCILED"), // UNRECONCILED | RECONCILED | DISCREPANCY
+  reversalOfEntryId:     text("reversal_of_entry_id"),
+  metadata:              jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+  createdAt:             timestamp("created_at").notNull().defaultNow(),
+}, (table) => [
+  check("financial_ledger_entry_type_check", sql`${table.entryType} in ('PAYMENT_CAPTURED', 'REFUND_ISSUED', 'COMMISSION_RECORDED', 'FEE_RECORDED', 'ADJUSTMENT', 'REVERSAL')`),
+  check("financial_ledger_settlement_status_check", sql`${table.settlementStatus} in ('PENDING', 'CONFIRMED', 'NOT_APPLICABLE')`),
+  check("financial_ledger_reconciliation_status_check", sql`${table.reconciliationStatus} in ('UNRECONCILED', 'RECONCILED', 'DISCREPANCY')`),
+  uniqueIndex("financial_ledger_store_idempotency_uidx").on(table.storeId, table.idempotencyKey),
+  index("financial_ledger_store_created_idx").on(table.storeId, table.createdAt),
+  index("financial_ledger_tx_idx").on(table.transactionId),
+  index("financial_ledger_order_idx").on(table.orderId),
+  foreignKey({
+    columns: [table.storeId, table.transactionId],
+    foreignColumns: [paymentTransactionsTable.storeId, paymentTransactionsTable.id],
+    name: "financial_ledger_store_tx_fk",
+  }).onDelete("restrict"),
+]);
+
+export const financialLedgerEntries = financialLedgerEntriesTable;
+export type FinancialLedgerEntry = typeof financialLedgerEntriesTable.$inferSelect;
 
 // ── Omnichannel CRM Messages ──────────────────────────────────────────────────
 

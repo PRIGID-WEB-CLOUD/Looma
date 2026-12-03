@@ -9,6 +9,7 @@ import { logger } from "./lib/logger";
 import { createHttpLogger } from "./lib/httpLogger";
 import { uploadsDir } from "./routes/upload";
 import { readUploadedObject, saveUploadedObject } from "./lib/objectStorage";
+import { buildSafeUploadResponseHeaders } from "./lib/uploadSecurity";
 import { isCloudflareWorkerRuntime } from "./lib/runtime";
 import { tenantResolver } from "./middleware/tenantContext";
 import { db, storesTable } from "@workspace/db";
@@ -130,12 +131,15 @@ app.use(express.json({
 }));
 app.use(express.urlencoded({ extended: false, limit: "64kb", parameterLimit: 100 }));
 
-// Static / R2 serving for media and product image uploads
+// Static / R2 serving for media and product image uploads (sandboxed against Stored XSS)
 app.get(/^\/api\/uploads\/(.+)$/, async (req, res, next) => {
   try {
     const found = await readUploadedObject(req.path);
     if (found) {
-      res.setHeader("Content-Type", found.contentType);
+      const safeHeaders = buildSafeUploadResponseHeaders(found.contentType);
+      for (const [k, v] of Object.entries(safeHeaders)) {
+        res.setHeader(k, v);
+      }
       res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
       return res.status(200).send(found.body);
     }
@@ -145,7 +149,25 @@ app.get(/^\/api\/uploads\/(.+)$/, async (req, res, next) => {
   return next();
 });
 if (!isCloudflareWorkerRuntime()) {
-  app.use("/api/uploads", express.static(uploadsDir));
+  app.use(
+    "/api/uploads",
+    express.static(uploadsDir, {
+      setHeaders: (res, filePath) => {
+        const ext = path.extname(filePath).toLowerCase();
+        const rawType =
+          ext === ".png" ? "image/png" :
+          ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" :
+          ext === ".webp" ? "image/webp" :
+          ext === ".gif" ? "image/gif" :
+          ext === ".avif" ? "image/avif" :
+          "application/octet-stream";
+        const safeHeaders = buildSafeUploadResponseHeaders(rawType);
+        for (const [k, v] of Object.entries(safeHeaders)) {
+          res.setHeader(k, v);
+        }
+      },
+    })
+  );
 }
 
 app.post("/api/waitlist", async (req, res) => {
@@ -300,8 +322,11 @@ if (resolvedAdminDir) {
 app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
   logger.error({ err: error }, "Unhandled request error");
   if (res.headersSent) return;
-  const message = error instanceof Error ? error.message : "Internal server error.";
-  res.status(500).json({ error: message, details: error instanceof Error ? error.stack : String(error) });
+  const isProd = process.env.NODE_ENV === "production";
+  const message = isProd
+    ? "Internal server error."
+    : (error instanceof Error ? error.message : "Internal server error.");
+  res.status(500).json({ error: message });
 });
 
 export default app;

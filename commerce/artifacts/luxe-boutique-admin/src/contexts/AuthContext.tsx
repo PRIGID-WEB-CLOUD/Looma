@@ -136,7 +136,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
     if (res.ok) {
       const data = await res.json();
-      setUser(data);
+      if (typeof data?.sessionToken === "string" && data.sessionToken) {
+        setSellerSessionToken(data.sessionToken);
+      }
+      setUser(data.user || data);
       return {};
     }
     const data = await res.json();
@@ -153,7 +156,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       });
       if (res.ok) {
         const data = await res.json();
-        setUser(data);
+        if (typeof data?.sessionToken === "string" && data.sessionToken) {
+          setSellerSessionToken(data.sessionToken);
+        }
+        setUser(data.user || data);
         return {};
       }
       const data = await res.json();
@@ -182,7 +188,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
     if (res.ok) {
       const data = await res.json();
-      setUser(data);
+      if (typeof data?.sessionToken === "string" && data.sessionToken) {
+        setSellerSessionToken(data.sessionToken);
+      }
+      setUser(data.user || data);
       return {};
     }
     const data = await res.json();

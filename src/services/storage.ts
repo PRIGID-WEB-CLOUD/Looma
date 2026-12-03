@@ -1,4 +1,5 @@
 import { auth } from './firebase';
+import { getActiveProfileHeaders } from './activeProfileHeaders';
 import {
   classifyUploadMime,
   extractStorageKeyFromUrl,
@@ -35,7 +36,11 @@ class UploadHttpError extends Error {
 }
 
 export async function getStorageStatus(): Promise<StorageStatus> {
-  const res = await fetch('/api/storage/status');
+  const res = await fetch('/api/storage/status', {
+    headers: {
+      ...getActiveProfileHeaders(),
+    },
+  });
   if (!res.ok) {
     throw new Error('Unable to check Cloudflare R2 storage status.');
   }
@@ -153,12 +158,14 @@ export async function uploadMediaToCloudflareR2(
   }
 
   const idToken = await currentUser.getIdToken();
+  const profileHeaders = getActiveProfileHeaders();
   const uploadHeaders = {
     Authorization: `Bearer ${idToken}`,
     'Content-Type': classified.contentType || 'application/octet-stream',
     'X-Content-Type': classified.contentType || 'application/octet-stream',
     'X-Filename': encodeURIComponent(file.name),
     'X-Folder': folder,
+    ...profileHeaders,
   };
 
   try {
@@ -195,6 +202,7 @@ export async function uploadMediaToCloudflareR2(
       headers: {
         Authorization: `Bearer ${idToken}`,
         'Content-Type': 'application/json',
+        ...profileHeaders,
       },
       body: JSON.stringify({
         filename: file.name,
@@ -251,6 +259,7 @@ export async function uploadMediaToCloudflareR2(
             headers: {
               Authorization: `Bearer ${idToken}`,
               'Content-Type': 'application/json',
+              ...profileHeaders,
             },
             body: JSON.stringify({
               completeToken: presignData.completeToken,
@@ -319,6 +328,7 @@ export async function deleteUploadedMedia(
     method: 'DELETE',
     headers: {
       Authorization: `Bearer ${idToken}`,
+      ...getActiveProfileHeaders(),
     },
   });
 

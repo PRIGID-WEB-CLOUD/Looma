@@ -103,10 +103,32 @@ export function sanitizeHandle(raw: string): string {
   return cleaned.length >= 2 ? cleaned : 'looma_member';
 }
 
-export function normalizeAssetUrl(url: string): string {
+const LIVE_STORAGE_ORIGIN = 'https://looma.prigidcollection.workers.dev';
+
+function isNonWorkerPreviewHostname(hostname: string): boolean {
+  const clean = hostname.trim().toLowerCase();
+  return (
+    clean === 'localhost' ||
+    clean === '127.0.0.1' ||
+    clean.endsWith('.run.app')
+  );
+}
+
+export function normalizeAssetUrl(url: string, hostnameOverride?: string): string {
   if (!url) return '';
   if (url.startsWith('/src/assets/images/')) {
     return url.replace('/src/assets/images/', '/images/');
+  }
+  if (url.startsWith('/api/storage/file/')) {
+    const runtimeHost =
+      hostnameOverride !== undefined
+        ? hostnameOverride
+        : typeof window !== 'undefined' && window.location
+          ? window.location.hostname
+          : '';
+    if (runtimeHost && isNonWorkerPreviewHostname(runtimeHost)) {
+      return `${LIVE_STORAGE_ORIGIN}${url}`;
+    }
   }
   return url;
 }
@@ -162,12 +184,14 @@ export function validatePostInput(
   if (!cleanCategory || cleanCategory.length > 40) {
     return { valid: false, error: 'Choose a valid topic category.' };
   }
-  const allowed =
-    allowedCategories && allowedCategories.length > 0
-      ? allowedCategories
-      : POST_CATEGORIES;
-  if (!allowed.some((c) => c.toLowerCase() === cleanCategory.toLowerCase())) {
-    return { valid: false, error: 'Choose a valid topic category.' };
+  if (allowedCategories === undefined) {
+    if (!POST_CATEGORIES.some((c) => c.toLowerCase() === cleanCategory.toLowerCase())) {
+      return { valid: false, error: 'Choose a valid topic category.' };
+    }
+  } else if (allowedCategories.length > 0) {
+    if (!allowedCategories.some((c) => c.toLowerCase() === cleanCategory.toLowerCase())) {
+      return { valid: false, error: 'Choose a valid topic category.' };
+    }
   }
   return { valid: true };
 }
@@ -1774,7 +1798,7 @@ export function resolvePostMediaDescriptor(
   const titleHint = sanitizeMediaTitle(post.mediaTitle) || undefined;
 
   if (post.videoUrl) {
-    const parsed = parseRichUrl(post.videoUrl, titleHint);
+    const parsed = parseRichUrl(normalizeAssetUrl(post.videoUrl), titleHint);
     if (
       parsed &&
       (parsed.kind === 'video' ||
@@ -1795,7 +1819,7 @@ export function resolvePostMediaDescriptor(
   }
 
   if (post.audioUrl) {
-    const parsed = parseRichUrl(post.audioUrl, titleHint);
+    const parsed = parseRichUrl(normalizeAssetUrl(post.audioUrl), titleHint);
     if (parsed && parsed.kind === 'audio') {
       return {
         postId: post.id,
@@ -2409,8 +2433,8 @@ export function mergeAnnouncementsIntoNotifications(
     .map((ann) => ({
       id: getAnnouncementNotificationId(ann.id),
       recipientId: options.recipientId,
-      actorId: ann.authorUid || 'looma_admin',
-      actorName: ann.authorName || 'Looma Admin',
+      actorId: ann.authorUid || 'looma_staff',
+      actorName: ann.authorName || 'Looma Staff',
       actorAvatar: '',
       type: 'system',
       title: ann.title,

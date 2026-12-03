@@ -44,8 +44,9 @@ export function Avatar({
   const failed = Boolean(cleanSrc) && failedSrc === cleanSrc;
   const radiusClass =
     shape === 'business' ? BUSINESS_RADIUS_CLASSES[size] : 'rounded-full';
+  const safeName = (name || '').trim();
   const initials =
-    name
+    safeName
       .split(' ')
       .filter(Boolean)
       .slice(0, 2)

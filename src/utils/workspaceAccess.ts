@@ -1,3 +1,4 @@
+import type { PlatformMode } from '../types/business';
 import type { TabId } from '../types/social';
 import type { AuthMode } from '../components/AuthView';
 import { getLegalRoutePath, parseLegalRoute, type LegalDocId } from './legalLogic';
@@ -26,6 +27,7 @@ export interface RouteAccessResolution {
   blockedResourceLabel?: string | null;
   protectedNotice?: string | null;
   returnToPath?: string | null;
+  redirectedFromPersonalRoute?: boolean;
 }
 
 const TAB_PATH_MAP: Record<ProtectedWorkspaceTab, string> = {
@@ -144,9 +146,13 @@ export function resolveRouteAccess(input: {
   isAuthorized: boolean;
   onboardingCompleted: boolean;
   authReady: boolean;
+  platformMode?: PlatformMode;
+  activeBusinessProfileId?: string | null;
+  activeBusinessSlug?: string | null;
 }): RouteAccessResolution {
   const pathname = normalizeAppPathname(input.pathname);
   const search = input.search || '';
+  const platformMode: PlatformMode = input.platformMode || 'normal';
 
   // Dedicated Admin and Landing page routes resolve directly to their surfaces without redirect bouncing
   if (pathname === '/admin' || pathname.startsWith('/admin/')) {
@@ -233,6 +239,74 @@ export function resolveRouteAccess(input: {
     };
   }
 
+  if (requestingAuth) {
+    return {
+      surface: 'auth',
+      authMode: authModeFromUrl,
+    };
+  }
+
+  // Business mode isolation: block personal-only routes (/connections, /settings) and redirect to business home (/feed)
+  if (platformMode === 'business') {
+    if (businessSlug) {
+      return {
+        surface: 'workspace',
+        tab: 'business-profile',
+        businessSlug,
+      };
+    }
+
+    if (marketplaceRoute.isMarketplace) {
+      return {
+        surface: 'workspace',
+        tab: marketplaceRoute.productId ? 'product-detail' : 'marketplace',
+        productId: marketplaceRoute.productId,
+      };
+    }
+
+    if (postCommentsId) {
+      return {
+        surface: 'workspace',
+        tab: 'post-comments',
+        postId: postCommentsId,
+      };
+    }
+
+    if (protectedTab) {
+      if (
+        protectedTab.tab === 'connections' ||
+        protectedTab.tab === 'settings'
+      ) {
+        return {
+          surface: 'workspace',
+          tab: 'feed',
+          blockedPath: pathname,
+          blockedResourceLabel: protectedTab.label,
+          redirectedFromPersonalRoute: true,
+        };
+      }
+      if (protectedTab.tab === 'business-workspace') {
+        return {
+          surface: 'workspace',
+          tab: 'feed',
+          blockedPath: pathname,
+          redirectedFromPersonalRoute: true,
+        };
+      }
+      return {
+        surface: 'workspace',
+        tab: protectedTab.tab,
+      };
+    }
+
+    return {
+      surface: 'workspace',
+      tab: 'feed',
+      blockedPath: pathname === '/' ? null : pathname,
+      redirectedFromPersonalRoute: pathname !== '/' && pathname !== '/feed',
+    };
+  }
+
   if (businessSlug) {
     return {
       surface: 'workspace',
@@ -261,13 +335,6 @@ export function resolveRouteAccess(input: {
     return {
       surface: 'workspace',
       tab: protectedTab.tab,
-    };
-  }
-
-  if (requestingAuth) {
-    return {
-      surface: 'auth',
-      authMode: authModeFromUrl,
     };
   }
 

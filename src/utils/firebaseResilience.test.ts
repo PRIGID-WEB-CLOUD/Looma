@@ -85,6 +85,7 @@ test('buildFallbackUserProfile preserves matching cached UID profile and never f
   assert.equal(hydrated.handle, 'priya_s');
   assert.equal(hydrated.avatarUrl, 'https://example.com/avatar.jpg');
   assert.equal(hydrated.onboardingCompleted, true);
+  assert.equal(hydrated.isVerified, false);
 
   const staleDifferentUser: UserProfile = {
     ...cachedSameUser,
@@ -101,6 +102,7 @@ test('buildFallbackUserProfile preserves matching cached UID profile and never f
   assert.equal(freshHydrated.displayName, 'Priya Sharma');
   assert.equal(freshHydrated.handle, 'prigidholdings');
   assert.equal(freshHydrated.onboardingCompleted, false);
+  assert.equal(freshHydrated.isVerified, false);
   assert.equal(freshHydrated.createdAtMs, 5000);
 });
 

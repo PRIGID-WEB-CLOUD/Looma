@@ -16,6 +16,7 @@ import { validate } from "../middleware/validate";
 import { z } from "zod";
 import { type TenantRequest } from "../middleware/tenantContext";
 import { isHttpsRequest } from "../lib/cookieConfig";
+import { createRateLimiter } from "../middleware/rateLimit";
 
 const router = Router();
 const CART_COOKIE = "luxe_cart";
@@ -32,7 +33,15 @@ const cartSchema = z.object({
 });
 const updateCartSchema = z.object({ quantity: z.coerce.number().int().min(0).max(MAX_CART_QUANTITY) });
 const wishlistSchema = z.object({ productId: productIdSchema });
-const couponSchema = z.object({ code: z.string().trim().min(1).max(64) });
+const couponItemSchema = z.object({
+  productId: productIdSchema,
+  variantId: z.string().trim().max(200).optional(),
+  quantity: quantitySchema.default(1),
+});
+const couponSchema = z.object({
+  code: z.string().trim().min(1).max(64),
+  items: z.array(couponItemSchema).min(1).max(50).optional(),
+});
 const reviewSchema = z.object({
   productId: productIdSchema,
   rating: z.coerce.number().int().min(1).max(5),
@@ -109,7 +118,7 @@ export async function cartPricing(sid: string, storeId: string) {
     const effectivePrice = (variantMeta && typeof variantMeta.price === "number" && variantMeta.price > 0)
       ? variantMeta.price
       : product.price;
-    const effectiveStock = product.stock > 0 ? product.stock : 999;
+    const effectiveStock = Math.max(0, Number(product.stock ?? 0));
     if (product.trackQuantity && item.quantity > effectiveStock) {
       return { error: `${product.name} only has ${effectiveStock} left in stock.` } as const;
     }
@@ -269,8 +278,8 @@ router.post("/cart", validate(cartSchema), async (req: TenantRequest, res: Respo
 
   const targetProductId = baseProduct.id;
   const effectiveStock = selectedVariant && typeof selectedVariant.stock === "number"
-    ? selectedVariant.stock
-    : (baseProduct.stock > 0 ? baseProduct.stock : 999);
+    ? Math.max(0, selectedVariant.stock)
+    : Math.max(0, Number(baseProduct.stock ?? 0));
 
   steps.push({ name: "2. Product Snapshot", status: "PASS", details: `Resolved product "${baseProduct.name}" (${baseProduct.id}), stock: ${effectiveStock}` });
 
@@ -402,40 +411,104 @@ router.delete("/wishlist/:productId", async (req: TenantRequest, res: Response) 
   return res.json({ ok: true });
 });
 
+async function pricingForExplicitItems(
+  rawItems: Array<{ productId: string; variantId?: string; quantity: number }>,
+  storeId: string
+) {
+  let subtotal = 0;
+  for (const item of rawItems) {
+    const product = await productSnapshot(item.productId, storeId);
+    if (!product || product.status !== "ACTIVE") {
+      return { error: "One or more items in your bag are no longer available." } as const;
+    }
+
+    let unitPrice = Number(product.price || 0);
+    if (item.variantId) {
+      const [variant] = await db
+        .select()
+        .from(productVariantsTable)
+        .where(
+          and(
+            eq(productVariantsTable.id, item.variantId),
+            eq(productVariantsTable.productId, product.id),
+            eq(productVariantsTable.storeId, storeId)
+          )
+        )
+        .limit(1);
+      if (!variant) {
+        return { error: `${product.name} selected variant is no longer available.` } as const;
+      }
+      if (product.trackQuantity && variant.stock < item.quantity) {
+        return { error: `${product.name} only has ${Math.max(0, variant.stock)} left in stock.` } as const;
+      }
+      if (variant.price != null) {
+        unitPrice = Number(variant.price);
+      }
+    } else if (product.trackQuantity && Math.max(0, Number(product.stock ?? 0)) < item.quantity) {
+      return { error: `${product.name} only has ${Math.max(0, Number(product.stock ?? 0))} left in stock.` } as const;
+    }
+
+    subtotal += unitPrice * item.quantity;
+  }
+
+  return { subtotal } as const;
+}
+
 async function validateCouponForCart(req: TenantRequest, res: Response) {
   const parsed = couponSchema.safeParse(req.body);
   if (!parsed.success) return { response: res.status(400).json({ error: "A valid coupon code is required." }) } as const;
   const storeId = req.storeId!;
-  const pricing = await cartPricing(await sessionId(req, res), storeId);
+  const pricing = parsed.data.items?.length
+    ? await pricingForExplicitItems(
+        parsed.data.items.map((item) => ({
+          productId: String(item.productId || ""),
+          variantId: item.variantId,
+          quantity: Number(item.quantity ?? 1),
+        })),
+        storeId
+      )
+    : await cartPricing(await sessionId(req, res), storeId);
   if ("error" in pricing) return { response: res.status(400).json({ error: pricing.error }) } as const;
   const result = await findUsableCoupon(parsed.data.code, pricing.subtotal, storeId);
   if ("error" in result) return { response: res.status(400).json({ error: result.error }) } as const;
   return { ...result, subtotal: pricing.subtotal } as const;
 }
 
-router.post("/coupons/validate", async (req: TenantRequest, res: Response) => {
-  const result = await validateCouponForCart(req, res);
-  if ("response" in result) return result.response;
-  const { coupon, discount } = result;
-  return res.json({ code: coupon.code, type: coupon.discountType, value: coupon.discountValue, discount, description: coupon.description });
+const couponRateLimiter = createRateLimiter({
+  bucket: "coupon_validate",
+  maxRequests: 12,
+  windowMs: 5 * 60 * 1000,
+  message: "Too many promo code attempts. Please wait a few minutes before trying again.",
 });
 
-router.post("/coupons/redeem", async (req: TenantRequest, res: Response) => {
+router.post("/coupons/validate", couponRateLimiter, async (req: TenantRequest, res: Response) => {
+  const result = await validateCouponForCart(req, res);
+  if ("response" in result) return result.response;
+  const { coupon, discount, subtotal } = result;
+  return res.json({
+    code: coupon.code,
+    type: coupon.discountType,
+    value: coupon.discountValue,
+    discount,
+    discountCents: Math.round(discount * 100),
+    subtotal,
+    subtotalCents: Math.round(subtotal * 100),
+    description: coupon.description,
+  });
+});
+
+// Pre-payment coupon preview/apply endpoint: validates eligibility without mutating usedCount.
+// Authoritative atomic coupon redemption happens strictly inside paid order finalization.
+router.post("/coupons/redeem", couponRateLimiter, async (req: TenantRequest, res: Response) => {
   const result = await validateCouponForCart(req, res);
   if ("response" in result) return result.response;
   const { coupon, discount } = result;
-  const storeId = req.storeId!;
-  const [redeemed] = await db.update(couponsTable)
-    .set({ usedCount: sql`${couponsTable.usedCount} + 1`, updatedAt: new Date() })
-    .where(and(
-      eq(couponsTable.id, coupon.id),
-      eq(couponsTable.storeId, storeId),
-      eq(couponsTable.active, true),
-      or(isNull(couponsTable.expiresAt), gt(couponsTable.expiresAt, new Date())),
-      or(isNull(couponsTable.maxUses), lt(couponsTable.usedCount, couponsTable.maxUses)),
-    )).returning();
-  if (!redeemed) return res.status(409).json({ error: "Coupon is no longer available." });
-  return res.json({ ok: true, code: redeemed.code, discount });
+  return res.json({
+    ok: true,
+    code: coupon.code,
+    discount,
+    redeemedOnPayment: true,
+  });
 });
 
 router.get("/reviews", async (req: TenantRequest, res: Response) => {

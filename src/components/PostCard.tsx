@@ -45,13 +45,18 @@ import {
   type LinkPreviewMetadata,
 } from '../utils/linkPreviewLogic';
 import { Avatar } from './Avatar';
+import { DeferredMount } from './DeferredMount';
 import { ExpandablePostText } from './ExpandablePostText';
 import { MediaViewerModal } from './MediaViewerModal';
+import { ProgressiveImage } from './ProgressiveImage';
 import { RichText } from './RichText';
 import { VerifiedBadge } from './VerifiedBadge';
+import type { VideoPreloadTier } from '../utils/performanceLogic';
 
 interface PostCardProps {
   post: Post;
+  isPriorityImage?: boolean;
+  videoPreloadTier?: VideoPreloadTier;
   currentUserId?: string;
   canManageBusinessIds?: string[];
   canManagePost?: boolean;
@@ -85,6 +90,8 @@ interface PostCardProps {
 
 export function PostCard({
   post,
+  isPriorityImage = false,
+  videoPreloadTier = 'metadata',
   currentUserId = '',
   canManageBusinessIds = [],
   canManagePost,
@@ -92,7 +99,7 @@ export function PostCard({
   isBookmarked,
   comments,
   shareThreads = [],
-  categories = POST_CATEGORIES,
+  categories = [],
   onToggleLike,
   onToggleBookmark,
   onAddComment,
@@ -109,7 +116,7 @@ export function PostCard({
   onReportPost,
 }: PostCardProps) {
   const editCategoryOptions = useMemo(
-    () => mergeCategoryNames([...categories, post.category], POST_CATEGORIES),
+    () => mergeCategoryNames([...categories, post.category].filter(Boolean), []),
     [categories, post.category]
   );
   const [commentsOpen, setCommentsOpen] = useState(false);
@@ -148,9 +155,11 @@ export function PostCard({
   const [reportSubmitted, setReportSubmitted] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
 
+  const cardRef = useRef<HTMLElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const [nearViewport, setNearViewport] = useState(isPriorityImage);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -369,7 +378,7 @@ export function PostCard({
 
   const parsedVideo = useMemo(() => {
     const raw = hasUploadedVideo
-      ? post.videoUrl || ''
+      ? normalizeAssetUrl(post.videoUrl || '')
       : !hasUploadedMedia
         ? post.linkUrl || captionUrl || ''
         : '';
@@ -388,7 +397,7 @@ export function PostCard({
 
   const parsedAudio = useMemo(() => {
     const raw = hasUploadedAudio
-      ? post.audioUrl || ''
+      ? normalizeAssetUrl(post.audioUrl || '')
       : !hasUploadedMedia
         ? post.linkUrl || captionUrl || ''
         : '';
@@ -402,9 +411,30 @@ export function PostCard({
   const [derivedLinkMeta, setDerivedLinkMeta] = useState<LinkPreviewMetadata | null>(null);
   const [derivedImgFailed, setDerivedImgFailed] = useState(false);
 
+  // Defer link-preview metadata fetches until the card approaches the viewport
+  useEffect(() => {
+    if (nearViewport) return;
+    const node = cardRef.current;
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      setNearViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          setNearViewport(true);
+          observer.disconnect();
+        }
+      },
+      { root: null, rootMargin: '320px' }
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [nearViewport]);
+
   useEffect(() => {
     setDerivedImgFailed(false);
-    if (hasUploadedMedia || !parsedLink || parsedLink.kind !== 'link') {
+    if (!nearViewport || hasUploadedMedia || !parsedLink || parsedLink.kind !== 'link') {
       setDerivedLinkMeta(null);
       return;
     }
@@ -415,11 +445,15 @@ export function PostCard({
     return () => {
       active = false;
     };
-  }, [hasUploadedMedia, parsedLink]);
+  }, [hasUploadedMedia, nearViewport, parsedLink]);
 
   const resolvedImageUrl = normalizeAssetUrl(
     post.imageUrl || (!hasUploadedMedia && parsedLink?.kind === 'image' ? parsedLink.url : '')
   );
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [resolvedImageUrl]);
 
   const localMediaDescriptor = useMemo(
     () => resolvePostMediaDescriptor(post),
@@ -436,6 +470,7 @@ export function PostCard({
 
   return (
     <article
+      ref={cardRef}
       data-testid="post-card"
       className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 transition-colors"
     >
@@ -721,16 +756,17 @@ export function PostCard({
                 aria-label={`View full photo posted by ${post.authorName}`}
                 className="w-full block text-left cursor-zoom-in focus:outline-none focus:ring-2 focus:ring-blue-600"
               >
-                <img
+                <ProgressiveImage
                   key={`${resolvedImageUrl}-${mediaRetryNonce}`}
                   src={resolvedImageUrl}
                   alt={
                     sanitizeMediaTitle(post.mediaTitle) ||
                     `Photo post by ${post.authorName}`
                   }
-                  referrerPolicy="no-referrer"
-                  onError={() => setImgFailed(true)}
+                  priority={isPriorityImage}
+                  containerClassName="relative w-full min-h-[200px] max-h-[440px] overflow-hidden bg-slate-100 dark:bg-slate-800"
                   className="w-full max-h-[440px] object-cover block"
+                  onErrorCallback={() => setImgFailed(true)}
                 />
               </button>
               <button
@@ -757,13 +793,23 @@ export function PostCard({
           parsedVideo.embedUrl ? (
             <>
               <div className="aspect-video bg-black">
-                <iframe
-                  src={parsedVideo.embedUrl}
-                  title={parsedVideo.displayTitle}
-                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                  allowFullScreen
-                  className="w-full h-full border-0"
-                />
+                <DeferredMount
+                  mode="viewport"
+                  rootMargin="280px"
+                  className="w-full h-full"
+                  fallback={
+                    <div className="w-full h-full bg-slate-900 animate-pulse motion-reduce:animate-none" />
+                  }
+                >
+                  <iframe
+                    src={parsedVideo.embedUrl}
+                    title={parsedVideo.displayTitle}
+                    loading="lazy"
+                    allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                    allowFullScreen
+                    className="w-full h-full border-0"
+                  />
+                </DeferredMount>
               </div>
               <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
                 <div className="min-w-0">
@@ -810,7 +856,8 @@ export function PostCard({
                   muted
                   loop
                   playsInline
-                  preload="metadata"
+                  preload={videoPreloadTier}
+                  data-video-preload-state={videoPreloadTier}
                   onError={() => setVideoFailed(true)}
                   className="w-full max-h-[440px] bg-black block"
                 />
@@ -956,6 +1003,7 @@ export function PostCard({
               <iframe
                 src={derivedLinkMeta.embedUrl}
                 title={derivedLinkMeta.title || parsedLink.displayTitle}
+                loading="lazy"
                 allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
                 allowFullScreen
                 className="w-full h-full border-0"
@@ -967,7 +1015,8 @@ export function PostCard({
               poster={derivedLinkMeta.imageUrl || undefined}
               controls
               playsInline
-              preload="metadata"
+              preload={videoPreloadTier}
+              data-video-preload-state={videoPreloadTier}
               className="w-full max-h-[380px] bg-black block"
             />
           ) : derivedLinkMeta?.imageUrl && !derivedImgFailed ? (
@@ -977,12 +1026,12 @@ export function PostCard({
               rel="noopener noreferrer"
               className="block bg-slate-100 dark:bg-slate-900 overflow-hidden"
             >
-              <img
+              <ProgressiveImage
                 src={derivedLinkMeta.imageUrl}
                 alt={derivedLinkMeta.title || parsedLink.displayTitle}
-                referrerPolicy="no-referrer"
-                onError={() => setDerivedImgFailed(true)}
+                containerClassName="relative w-full max-h-72 overflow-hidden bg-slate-100 dark:bg-slate-900"
                 className="w-full max-h-72 object-cover block"
+                onErrorCallback={() => setDerivedImgFailed(true)}
               />
             </a>
           ) : null}
@@ -1025,7 +1074,7 @@ export function PostCard({
                 ? `Unlike post by ${post.authorName} (${post.likesCount} likes)`
                 : `Like post by ${post.authorName} (${post.likesCount} likes)`
             }
-            className={`min-h-[44px] min-w-[44px] px-3 rounded-xl flex items-center justify-center gap-1.5 text-xs font-medium tabular-nums whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+            className={`min-h-[44px] min-w-[44px] px-3 rounded-xl flex items-center justify-center gap-1.5 text-xs font-medium tabular-nums whitespace-nowrap shrink-0 transition-all duration-150 active:scale-95 cursor-pointer ${
               isLiked
                 ? 'text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40'
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'

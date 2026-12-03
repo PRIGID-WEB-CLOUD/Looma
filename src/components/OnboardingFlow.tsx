@@ -23,7 +23,7 @@ import {
   deleteUploadedMedia,
   uploadMediaToCloudflareR2,
 } from '../services/storage';
-import { INTEREST_OPTIONS, sanitizeHandle, validateProfileInput } from '../utils/socialLogic';
+import { sanitizeHandle, validateProfileInput } from '../utils/socialLogic';
 import { Avatar } from './Avatar';
 import { LoomaLogo } from './LoomaLogo';
 import { VerifiedBadge } from './VerifiedBadge';
@@ -33,6 +33,7 @@ interface OnboardingFlowProps {
   firebaseUser: User | null;
   theme: ThemeMode;
   pushPermission: PushPermissionState;
+  categories?: string[];
   suggestedCreators: UserProfile[];
   followedUserIds: string[];
   followersCount: number;
@@ -67,6 +68,7 @@ export function OnboardingFlow({
   firebaseUser,
   theme,
   pushPermission,
+  categories = [],
   suggestedCreators,
   followedUserIds,
   followersCount,
@@ -510,37 +512,39 @@ export function OnboardingFlow({
                 </p>
               </div>
 
-              {/* Topics Grid */}
-              <div>
-                <div className="flex items-center justify-between mb-2.5">
-                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                    Topics
-                  </span>
-                  <span className="text-xs text-slate-400 tabular-nums">
-                    {interests.length}/6 selected
-                  </span>
+              {/* Topics Grid (populated from staff-created categories) */}
+              {categories.length > 0 && (
+                <div>
+                  <div className="flex items-center justify-between mb-2.5">
+                    <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                      Topics
+                    </span>
+                    <span className="text-xs text-slate-400 tabular-nums">
+                      {interests.length}/6 selected
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {categories.map((topic) => {
+                      const selected = interests.includes(topic);
+                      return (
+                        <button
+                          key={topic}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => toggleInterest(topic)}
+                          className={`min-h-[42px] px-3 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
+                            selected
+                              ? 'bg-blue-600 border-blue-600 text-white dark:bg-blue-500 dark:border-blue-500'
+                              : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-400'
+                          }`}
+                        >
+                          {topic}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                  {INTEREST_OPTIONS.map((topic) => {
-                    const selected = interests.includes(topic);
-                    return (
-                      <button
-                        key={topic}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => toggleInterest(topic)}
-                        className={`min-h-[42px] px-3 rounded-xl text-xs font-medium border transition-colors cursor-pointer ${
-                          selected
-                            ? 'bg-blue-600 border-blue-600 text-white dark:bg-blue-500 dark:border-blue-500'
-                            : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-400'
-                        }`}
-                      >
-                        {topic}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
+              )}
 
               {/* Suggested Creators */}
               <div className="space-y-3">

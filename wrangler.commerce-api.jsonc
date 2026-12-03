@@ -18,6 +18,12 @@
       "bucket_name": "looma"
     }
   ],
+  "services": [
+    {
+      "binding": "LOOMA_PAY_SERVICE",
+      "service": "looma-pay"
+    }
+  ],
   "triggers": {
     "crons": [
       "*/5 * * * *"
@@ -28,7 +34,12 @@
     "PUBLIC_APP_URL": "https://looma.prigidcollection.workers.dev",
     "APP_URL": "https://looma.prigidcollection.workers.dev",
     "LOOMA_APP_URL": "https://looma.prigidcollection.workers.dev",
-    "CORS_ALLOWED_ORIGINS": "https://looma.prigidcollection.workers.dev,https://looma-admin.prigidcollection.workers.dev,https://looma-landing.prigidcollection.workers.dev,https://looma-commerce-api.prigidcollection.workers.dev",
+    "LOOMA_PAY_PROVIDER_NAME": "Looma Pay",
+    "LOOMA_PAY_BASE_URL": "https://looma-pay.prigidcollection.workers.dev",
+    "LOOMA_PAY_PUBLISHABLE_KEY": "lp_pub_test_d8a9c4f789205797aa092f011c2a",
+    "LOOMA_PAY_SECRET_KEY": "lp_sec_test_94dc30132b81c0b44a8cbd994dca10cff2cb",
+    "LOOMA_PAY_OAUTH_CLIENT_ID": "ca_lp_d376eae19207fba4",
+    "CORS_ALLOWED_ORIGINS": "https://looma.prigidcollection.workers.dev,https://looma-admin.prigidcollection.workers.dev,https://looma-landing.prigidcollection.workers.dev,https://looma-commerce-api.prigidcollection.workers.dev,https://looma-pay.prigidcollection.workers.dev",
     "FIREBASE_PROJECT_ID": "gen-lang-client-0152852248",
     "FIREBASE_DATABASE_ID": "ai-studio-82404cfa-89f7-49b0-ab36-ea32adf1e5cc",
     "LOG_LEVEL": "info",

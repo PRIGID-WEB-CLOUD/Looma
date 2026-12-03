@@ -115,6 +115,12 @@ function resolvePublicUrl(req: any, rawUrl: string): string {
   return resolveInstagramPublicUrl(req, rawUrl);
 }
 
+function sanitizeCsvCell(raw: unknown): string {
+  const text = String(raw ?? "");
+  const neutralized = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
 router.get("/facebook/reviews-feed.csv", async (req: TenantRequest, res) => {
   const storeId = req.storeId!;
   try {
@@ -122,11 +128,11 @@ router.get("/facebook/reviews-feed.csv", async (req: TenantRequest, res) => {
     const header = "product_id,review_id,rating,review_title,review_text,reviewer_name,review_date";
     const rows = reviews.map((r) => {
       const title = r.comment.length > 50 ? r.comment.slice(0, 47) + "..." : r.comment;
-      const escapedText = `"${r.comment.replace(/"/g, '""')}"`;
-      const escapedTitle = `"${title.replace(/"/g, '""')}"`;
-      const escapedName = `"${r.authorName.replace(/"/g, '""')}"`;
+      const escapedText = sanitizeCsvCell(r.comment);
+      const escapedTitle = sanitizeCsvCell(title);
+      const escapedName = sanitizeCsvCell(r.authorName);
       const dateStr = new Date(r.createdAt).toISOString().split("T")[0];
-      return `${r.productId},${r.id},${r.rating},${escapedTitle},${escapedText},${escapedName},${dateStr}`;
+      return `${sanitizeCsvCell(r.productId)},${sanitizeCsvCell(r.id)},${Number(r.rating) || 0},${escapedTitle},${escapedText},${escapedName},${dateStr}`;
     });
     const csv = [header, ...rows].join("\n");
     res.setHeader("Content-Type", "text/csv; charset=utf-8");

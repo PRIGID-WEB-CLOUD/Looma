@@ -26,7 +26,7 @@ import {
   deleteUploadedMedia,
   uploadMediaToCloudflareR2,
 } from '../services/storage';
-import { INTEREST_OPTIONS, validateProfileInput } from '../utils/socialLogic';
+import { validateProfileInput } from '../utils/socialLogic';
 import { Avatar } from './Avatar';
 import { VerifiedBadge } from './VerifiedBadge';
 import type { LegalDocId } from '../utils/legalLogic';
@@ -37,6 +37,7 @@ interface ProfileSettingsViewProps {
   accountEmail?: string | null;
   theme: ThemeMode;
   pushPermission: PushPermissionState;
+  categories?: string[];
   onSetTheme: (theme: ThemeMode) => void;
   onEnablePush: () => Promise<PushPermissionState>;
   onLogout: () => Promise<void>;
@@ -117,6 +118,7 @@ export function ProfileSettingsView({
   accountEmail,
   theme,
   pushPermission,
+  categories = [],
   onSetTheme,
   onEnablePush,
   onLogout,
@@ -458,36 +460,38 @@ export function ProfileSettingsView({
             />
           </div>
 
-          <div>
-            <div className="flex items-center justify-between mb-2">
-              <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
-                Topics &amp; Interests
-              </span>
-              <span className="text-xs text-slate-400 tabular-nums">
-                {interests.length}/6 selected
-              </span>
+          {categories.length > 0 && (
+            <div>
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Topics &amp; Interests
+                </span>
+                <span className="text-xs text-slate-400 tabular-nums">
+                  {interests.length}/6 selected
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {categories.map((topic) => {
+                  const selected = interests.includes(topic);
+                  return (
+                    <button
+                      key={topic}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => toggleInterest(topic)}
+                      className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
+                        selected
+                          ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-300'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {topic}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-              {INTEREST_OPTIONS.map((topic) => {
-                const selected = interests.includes(topic);
-                return (
-                  <button
-                    key={topic}
-                    type="button"
-                    aria-pressed={selected}
-                    onClick={() => toggleInterest(topic)}
-                    className={`min-h-[42px] px-3 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
-                      selected
-                        ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-300'
-                        : 'border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
-                    }`}
-                  >
-                    {topic}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          )}
 
           <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-3">

@@ -1,12 +1,14 @@
 import type { ReactNode } from 'react';
 import { Search, X } from 'lucide-react';
 import type { TabId } from '../types/social';
+import { prefetchRouteTarget, prefetchTab } from '../utils/routePrefetch';
 import { LoomaLogo } from './LoomaLogo';
 
 interface TopBarProps {
   activeTab: TabId;
   onSelectTab: (tab: TabId) => void;
   unreadNotifications: number;
+  unreadMessages?: number;
   onLogoClick?: () => void;
   rightSlot?: ReactNode;
   searchQuery?: string;
@@ -20,6 +22,7 @@ export function TopBar({
   activeTab,
   onSelectTab,
   unreadNotifications,
+  unreadMessages = 0,
   onLogoClick,
   rightSlot,
   searchQuery = '',
@@ -31,7 +34,10 @@ export function TopBar({
   const navItems: { id: TabId; label: string }[] = [
     { id: 'feed', label: 'Feed' },
     { id: 'marketplace', label: 'Market' },
-    { id: 'messages', label: 'Messages' },
+    {
+      id: 'messages',
+      label: unreadMessages > 0 ? `Messages (${unreadMessages})` : 'Messages',
+    },
     {
       id: 'notifications',
       label: unreadNotifications > 0 ? `Activity (${unreadNotifications})` : 'Activity',
@@ -83,6 +89,9 @@ export function TopBar({
                 key={item.id}
                 type="button"
                 aria-current={active ? 'page' : undefined}
+                onMouseEnter={() => prefetchTab(item.id)}
+                onFocus={() => prefetchTab(item.id)}
+                onTouchStart={() => prefetchTab(item.id)}
                 onClick={() => onSelectTab(item.id)}
                 className={`relative min-h-[44px] px-1 flex items-center text-sm transition-colors cursor-pointer whitespace-nowrap ${
                   active
@@ -124,7 +133,10 @@ export function TopBar({
               type="search"
               value={searchQuery}
               onChange={(e) => onSearchChange?.(e.target.value)}
-              onFocus={onSearchFocus}
+              onFocus={() => {
+                prefetchRouteTarget('search');
+                onSearchFocus?.();
+              }}
               placeholder={searchPlaceholder || defaultPlaceholder}
               className="w-full h-9 sm:h-10 pl-9 pr-8 rounded-full bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white dark:focus:bg-slate-950 transition-colors"
             />

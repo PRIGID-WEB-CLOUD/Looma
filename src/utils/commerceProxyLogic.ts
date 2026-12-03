@@ -1,9 +1,8 @@
 export interface CommerceEnvConfig {
   apiUrl: string;
-  defaultStoreId: string;
-  publishableKey: string;
   adminDashboardUrl: string;
   internalSsoSecret: string;
+  validSsoSecrets?: string[];
 }
 
 const BLOCKED_PUBLIC_COMMERCE_PREFIXES = [
@@ -86,20 +85,49 @@ export function cleanCommerceEnvUrl(value: string | undefined): string {
 
 export function parseCommerceConfig(env?: {
   COMMERCE_API_URL?: string;
-  COMMERCE_DEFAULT_STORE_ID?: string;
-  COMMERCE_PUBLISHABLE_KEY?: string;
-  COMMERCE_ADMIN_DASHBOARD_URL?: string;
   COMMERCE_INTERNAL_SSO_SECRET?: string;
+  COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET?: string;
+  COMMERCE_ADMIN_DASHBOARD_URL?: string;
+  LOOMA_APP_URL?: string;
+  PUBLIC_APP_URL?: string;
+  APP_URL?: string;
 }): CommerceEnvConfig {
   const safeEnv = env || {};
   const apiUrl = cleanCommerceEnvUrl(safeEnv.COMMERCE_API_URL);
-  const adminDashboardUrl = cleanCommerceEnvUrl(safeEnv.COMMERCE_ADMIN_DASHBOARD_URL);
+  const explicitAdminDashboard = cleanCommerceEnvUrl(safeEnv.COMMERCE_ADMIN_DASHBOARD_URL);
+  const appBaseUrl =
+    cleanCommerceEnvUrl(safeEnv.LOOMA_APP_URL) ||
+    cleanCommerceEnvUrl(safeEnv.PUBLIC_APP_URL) ||
+    cleanCommerceEnvUrl(safeEnv.APP_URL);
+  const sellerBaseUrl = explicitAdminDashboard || appBaseUrl || apiUrl;
+
+  const rawPrimary = safeEnv.COMMERCE_INTERNAL_SSO_SECRET || '';
+  const rawPrevious = safeEnv.COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET || '';
+  const candidates: string[] = [];
+
+  for (const raw of [rawPrimary, rawPrevious]) {
+    if (!raw) continue;
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed && !candidates.includes(trimmed)) {
+        candidates.push(trimmed);
+      }
+    }
+  }
+
+  const primarySecret = candidates[0] || '';
+
   return {
     apiUrl,
-    defaultStoreId: (safeEnv.COMMERCE_DEFAULT_STORE_ID || '').trim(),
-    publishableKey: (safeEnv.COMMERCE_PUBLISHABLE_KEY || '').trim(),
-    adminDashboardUrl: adminDashboardUrl || (apiUrl ? `${apiUrl}/seller` : ''),
-    internalSsoSecret: (safeEnv.COMMERCE_INTERNAL_SSO_SECRET || '').trim(),
+    adminDashboardUrl: explicitAdminDashboard
+      ? explicitAdminDashboard
+      : sellerBaseUrl
+      ? sellerBaseUrl.endsWith('/seller')
+        ? sellerBaseUrl
+        : `${sellerBaseUrl}/seller`
+      : '',
+    internalSsoSecret: primarySecret,
+    validSsoSecrets: candidates,
   };
 }
 
@@ -211,8 +239,6 @@ export function sanitizeProxyHeaders(
 export function resolveTenantForwardHeaders(input: {
   reqHeaders: Headers;
   requestUrl: string;
-  defaultStoreId?: string;
-  defaultPublishableKey?: string;
   omitStoreHeaders?: boolean;
 }): Record<string, string> {
   const out: Record<string, string> = {};
@@ -222,7 +248,6 @@ export function resolveTenantForwardHeaders(input: {
     const reqStoreId = (
       input.reqHeaders.get('x-store-id') ||
       url.searchParams.get('storeId') ||
-      input.defaultStoreId ||
       ''
     ).trim();
     if (reqStoreId) {
@@ -234,7 +259,6 @@ export function resolveTenantForwardHeaders(input: {
     input.reqHeaders.get('x-publishable-key') ||
     input.reqHeaders.get('x-api-key') ||
     url.searchParams.get('publishableKey') ||
-    input.defaultPublishableKey ||
     ''
   ).trim();
   if (reqPubKey) {

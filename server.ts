@@ -2,8 +2,40 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { getRequestListener } from '@hono/node-server';
 import worker, { type WorkerEnv } from './src/worker.ts';
+import { initializeServerSsoSecret } from './src/services/ssoSecretService.js';
+
+function isPlaceholderHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return (
+    host === 'example.com' ||
+    host.endsWith('.example.com') ||
+    host === 'example.org' ||
+    host.endsWith('.example.org') ||
+    host === 'example.net' ||
+    host.endsWith('.example.net') ||
+    host === 'yourstore.com' ||
+    host.endsWith('.yourstore.com') ||
+    host === 'yourdomain.com' ||
+    host.endsWith('.yourdomain.com')
+  );
+}
+
+function sanitizeEnvAppUrl(raw?: string): string | undefined {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (isPlaceholderHostname(parsed.hostname)) {
+      return undefined;
+    }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
 
 function buildNodeWorkerEnv(): WorkerEnv {
   return {
@@ -11,19 +43,14 @@ function buildNodeWorkerEnv(): WorkerEnv {
     FIREBASE_API_KEY: process.env.FIREBASE_API_KEY,
     FIREBASE_DATABASE_ID: process.env.FIREBASE_DATABASE_ID,
     ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS,
-    PUBLIC_APP_URL: process.env.PUBLIC_APP_URL,
-    APP_URL: process.env.APP_URL,
+    PUBLIC_APP_URL: sanitizeEnvAppUrl(process.env.PUBLIC_APP_URL),
+    APP_URL: sanitizeEnvAppUrl(process.env.APP_URL),
+    LOOMA_APP_URL: sanitizeEnvAppUrl(process.env.LOOMA_APP_URL),
     R2_ACCOUNT_ID: process.env.R2_ACCOUNT_ID,
     R2_ACCESS_KEY_ID: process.env.R2_ACCESS_KEY_ID,
     R2_SECRET_ACCESS_KEY: process.env.R2_SECRET_ACCESS_KEY,
     R2_BUCKET_NAME: process.env.R2_BUCKET_NAME,
     R2_PUBLIC_URL: process.env.R2_PUBLIC_URL,
-    CLOUDFLARE_ACCOUNT_ID: process.env.CLOUDFLARE_ACCOUNT_ID,
-    CLOUDFLARE_ACCESS_KEY_ID: process.env.CLOUDFLARE_ACCESS_KEY_ID,
-    CLOUDFLARE_SECRET_ACCESS_KEY: process.env.CLOUDFLARE_SECRET_ACCESS_KEY,
-    CLOUDFLARE_R2_BUCKET_NAME: process.env.CLOUDFLARE_R2_BUCKET_NAME,
-    CLOUDFLARE_R2_PUBLIC_DOMAIN: process.env.CLOUDFLARE_R2_PUBLIC_DOMAIN,
-    CLOUDFLARE_R2_PUBLIC_URL: process.env.CLOUDFLARE_R2_PUBLIC_URL,
     CLOUDFLARE_CALLS_APP_ID: process.env.CLOUDFLARE_CALLS_APP_ID,
     CLOUDFLARE_CALLS_APP_TOKEN: process.env.CLOUDFLARE_CALLS_APP_TOKEN,
     CLOUDFLARE_TURN_KEY_ID: process.env.CLOUDFLARE_TURN_KEY_ID,
@@ -34,10 +61,10 @@ function buildNodeWorkerEnv(): WorkerEnv {
     TURN_CREDENTIAL: process.env.TURN_CREDENTIAL,
     GEMINI_API_KEY: process.env.GEMINI_API_KEY,
     COMMERCE_API_URL: process.env.COMMERCE_API_URL,
-    COMMERCE_DEFAULT_STORE_ID: process.env.COMMERCE_DEFAULT_STORE_ID,
     COMMERCE_INTERNAL_SSO_SECRET: process.env.COMMERCE_INTERNAL_SSO_SECRET,
-    COMMERCE_PUBLISHABLE_KEY: process.env.COMMERCE_PUBLISHABLE_KEY,
-    COMMERCE_ADMIN_DASHBOARD_URL: process.env.COMMERCE_ADMIN_DASHBOARD_URL,
+    COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET: process.env.COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET,
+    GOOGLE_MAPS_API_KEY: process.env.GOOGLE_MAPS_API_KEY,
+    VITE_GOOGLE_MAPS_API_KEY: process.env.VITE_GOOGLE_MAPS_API_KEY,
   };
 }
 
@@ -63,21 +90,56 @@ function isStaticAssetPath(relPath: string): boolean {
   return Boolean(ext && ext !== '.html');
 }
 
+/**
+ * Resolves a static asset path strictly within `baseDir`, preventing
+ * directory traversal (`../`, `%2e%2e`, null bytes) AND sibling-prefix
+ * escapes (e.g. `/app/public-secret` matching `/app/public`).
+ */
+export function resolveSafeStaticPath(baseDir: string, rawRelPath: string): string | null {
+  if (rawRelPath.includes('\0')) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawRelPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0')) return null;
+  const cleanRel = decoded.replace(/^\/+/, '');
+  const resolvedBase = path.resolve(baseDir);
+  const candidate = path.resolve(resolvedBase, cleanRel || 'index.html');
+  if (candidate !== resolvedBase && !candidate.startsWith(resolvedBase + path.sep)) {
+    return null;
+  }
+  return candidate;
+}
+
 function serveDistAsset(req: http.IncomingMessage, res: http.ServerResponse): void {
   const distDir = path.resolve(process.cwd(), 'dist');
   const commerceDistDir = path.resolve(process.cwd(), 'dist-commerce');
   const publicDir = path.resolve(process.cwd(), 'public');
   const reqUrl = new URL(req.url || '/', 'http://localhost');
-  const cleanRel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '');
+  let cleanRel = '';
+  try {
+    cleanRel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '');
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad request');
+    return;
+  }
+  if (cleanRel.includes('\0')) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad request');
+    return;
+  }
   const assetRequest = isStaticAssetPath(cleanRel);
 
-  let targetPath = path.resolve(distDir, cleanRel || 'index.html');
+  let targetPath: string | null = resolveSafeStaticPath(distDir, cleanRel || 'index.html');
 
   if (cleanRel.startsWith('commerce') || cleanRel.startsWith('looma-commerce') || cleanRel.startsWith('seller')) {
     const commerceRel = cleanRel.replace(/^(commerce|looma-commerce|seller)\/?/, '');
-    targetPath = path.resolve(commerceDistDir, commerceRel || 'index.html');
+    targetPath = resolveSafeStaticPath(commerceDistDir, commerceRel || 'index.html');
     if (
-      !targetPath.startsWith(commerceDistDir) ||
+      !targetPath ||
       !fs.existsSync(targetPath) ||
       fs.statSync(targetPath).isDirectory()
     ) {
@@ -89,13 +151,13 @@ function serveDistAsset(req: http.IncomingMessage, res: http.ServerResponse): vo
       targetPath = path.join(commerceDistDir, 'index.html');
     }
   } else {
-    if (fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
+    if (targetPath && fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()) {
       targetPath = path.join(targetPath, 'index.html');
     }
 
-    if (!targetPath.startsWith(distDir) || !fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
-      const publicFallback = path.resolve(publicDir, cleanRel);
-      if (cleanRel && publicFallback.startsWith(publicDir) && fs.existsSync(publicFallback) && fs.statSync(publicFallback).isFile()) {
+    if (!targetPath || !fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+      const publicFallback = cleanRel ? resolveSafeStaticPath(publicDir, cleanRel) : null;
+      if (publicFallback && fs.existsSync(publicFallback) && fs.statSync(publicFallback).isFile()) {
         targetPath = publicFallback;
       } else if (assetRequest) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -111,7 +173,7 @@ function serveDistAsset(req: http.IncomingMessage, res: http.ServerResponse): vo
     }
   }
 
-  if (!fs.existsSync(targetPath)) {
+  if (!targetPath || !fs.existsSync(targetPath)) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found');
     return;
@@ -197,6 +259,59 @@ async function startDevServer(): Promise<void> {
       return;
     }
 
+    if (
+      !isProd &&
+      (pathname === '/seller/@vite/client' ||
+        (process.env.DISABLE_HMR === 'true' && pathname === '/@vite/client'))
+    ) {
+      res.writeHead(200, {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-store, max-age=0',
+      });
+      res.end(
+        `const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url) {
+  return url;
+}
+export class ErrorOverlay extends HTMLElement {}
+`
+      );
+      return;
+    }
+
     if (!isProd) {
       if (pathname.startsWith('/seller')) {
         if (commerceViteMiddlewares) {
@@ -222,11 +337,13 @@ async function startDevServer(): Promise<void> {
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         allowedHosts: true,
-        ws: { server: httpServer },
+        hmr: hmrDisabled ? false : { server: httpServer },
+        ws: hmrDisabled ? false : undefined,
       },
       appType: 'spa',
     });
@@ -238,6 +355,8 @@ async function startDevServer(): Promise<void> {
         server: {
           middlewareMode: true,
           allowedHosts: true,
+          hmr: false,
+          ws: false,
         },
         appType: 'spa',
       });
@@ -247,12 +366,66 @@ async function startDevServer(): Promise<void> {
     }
   }
 
+  try {
+    await initializeServerSsoSecret();
+  } catch (err) {
+    console.warn('[server] Notice: automated SSO secret initialization deferred:', err instanceof Error ? err.message : err);
+  }
+
+  const flushUpstreamOutboxWithAdc = async (resetAttempts = false) => {
+    const commerceBaseUrl = (
+      process.env.COMMERCE_API_URL ||
+      'https://looma-commerce-api.prigidcollection.workers.dev'
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const ssoSecret = (process.env.COMMERCE_INTERNAL_SSO_SECRET || '').trim();
+    if (!commerceBaseUrl || !ssoSecret) return;
+    try {
+      const metaRes = await fetch(
+        'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+        {
+          headers: { 'Metadata-Flavor': 'Google' },
+          signal: AbortSignal.timeout(1500),
+        }
+      );
+      if (!metaRes.ok) return;
+      const metaData = (await metaRes.json()) as { access_token?: string };
+      if (!metaData.access_token) return;
+
+      await fetch(`${commerceBaseUrl}/api/internal/sync/process`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Looma-Internal-Secret': ssoSecret,
+          'X-Looma-Firestore-Token': metaData.access_token,
+        },
+        body: JSON.stringify({ limit: 100, resetAttempts }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      // Ignore transient background sync errors
+    }
+  };
+
+  void flushUpstreamOutboxWithAdc(true);
+  const outboxTimer = setInterval(() => {
+    void flushUpstreamOutboxWithAdc(false);
+  }, 60_000);
+  outboxTimer.unref();
+
   httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Looma Hono+Vite dev server listening on http://0.0.0.0:${port}`);
   });
 }
 
-startDevServer().catch((err) => {
-  console.error('Failed to start Looma server:', err);
-  process.exit(1);
-});
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution) {
+  startDevServer().catch((err) => {
+    console.error('Failed to start Looma server:', err);
+    process.exit(1);
+  });
+}

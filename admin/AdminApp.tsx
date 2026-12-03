@@ -487,17 +487,11 @@ function AdminAppInner(_props: AdminAppProps) {
             ...profileData,
             uid: u.uid,
             avatarUrl: normalizeAssetUrl(String(profileData.avatarUrl || '')),
-            isVerified: true,
+            isVerified: Boolean(profileData.isVerified),
           });
-          if (!profileData.isVerified) {
-            updateDoc(doc(db, 'users', u.uid), {
-              isVerified: true,
-              updatedAt: serverTimestamp(),
-            }).catch(() => {});
-          }
         } else {
-          const safeHandle = sanitizeAdminHandle(u.email?.split('@')[0] || 'admin');
-          const safeDisplayName = (u.displayName || u.email?.split('@')[0] || 'Master Admin')
+          const safeHandle = sanitizeAdminHandle(u.email?.split('@')[0] || 'staff');
+          const safeDisplayName = (u.displayName || u.email?.split('@')[0] || 'Looma Staff')
             .trim()
             .slice(0, 60);
           const newProfile: UserProfile = {
@@ -505,12 +499,12 @@ function AdminAppInner(_props: AdminAppProps) {
             displayName: safeDisplayName,
             handle: safeHandle,
             avatarUrl: u.photoURL || '',
-            bio: 'Master Admin Operator & Workspace Publisher',
+            bio: 'Looma Staff Operator & Workspace Publisher',
             location: 'Looma HQ',
             interests: ['Architecture', 'Design', 'Governance'],
             followersCount: 0,
             followingCount: 0,
-            isVerified: true,
+            isVerified: false,
             createdAtMs: Date.now(),
             updatedAtMs: Date.now(),
             onboardingCompleted: true,
@@ -527,7 +521,7 @@ function AdminAppInner(_props: AdminAppProps) {
             followersCount: 0,
             followingCount: 0,
             onboardingCompleted: true,
-            isVerified: true,
+            isVerified: false,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           }).catch(() => {});
@@ -535,15 +529,15 @@ function AdminAppInner(_props: AdminAppProps) {
       } catch {
         setCurrentProfile({
           uid: u.uid,
-          displayName: u.displayName || u.email?.split('@')[0] || 'Master Admin',
-          handle: u.email?.split('@')[0] || 'admin',
+          displayName: u.displayName || u.email?.split('@')[0] || 'Looma Staff',
+          handle: u.email?.split('@')[0] || 'staff',
           avatarUrl: u.photoURL || '',
-          bio: 'Master Admin Operator & Workspace Publisher',
+          bio: 'Looma Staff Operator & Workspace Publisher',
           location: 'Looma HQ',
           interests: ['Architecture', 'Design', 'Governance'],
           followersCount: 1,
           followingCount: 1,
-          isVerified: true,
+          isVerified: false,
           createdAtMs: Date.now(),
           updatedAtMs: Date.now(),
           onboardingCompleted: true,
@@ -620,9 +614,9 @@ function AdminAppInner(_props: AdminAppProps) {
             uid: firebaseUser.uid,
             email: firebaseUser.email!.trim().toLowerCase(),
             displayName:
-              (firebaseUser.displayName || firebaseUser.email!.split('@')[0] || 'Admin Operator').slice(0, 60),
-            role: 'super_admin',
-            permissions: ADMIN_ROLE_PERMISSIONS.super_admin,
+              (firebaseUser.displayName || firebaseUser.email!.split('@')[0] || 'Looma Staff').slice(0, 60),
+            role: 'staff',
+            permissions: ADMIN_ROLE_PERMISSIONS.staff,
             grantedBy: firebaseUser.uid,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -647,7 +641,7 @@ function AdminAppInner(_props: AdminAppProps) {
               ...(raw as unknown as UserProfile),
               uid: d.id,
               avatarUrl: normalizeAssetUrl(String(raw.avatarUrl || '')),
-              isVerified: Boolean(raw.isVerified) || d.id === firebaseUser.uid,
+              isVerified: Boolean(raw.isVerified),
               createdAtMs: timestampToMs(raw.createdAtMs ?? raw.createdAt),
               updatedAtMs: timestampToMs(raw.updatedAtMs ?? raw.updatedAt),
             });
@@ -673,8 +667,7 @@ function AdminAppInner(_props: AdminAppProps) {
             list.push({
               ...(raw as unknown as Omit<Post, 'id'>),
               id: d.id,
-              authorVerified:
-                Boolean(raw.authorVerified) || raw.authorId === firebaseUser.uid,
+              authorVerified: Boolean(raw.authorVerified),
               createdAtMs: timestampToMs(raw.createdAtMs ?? raw.createdAt),
               updatedAtMs: timestampToMs(raw.updatedAtMs ?? raw.updatedAt),
             });

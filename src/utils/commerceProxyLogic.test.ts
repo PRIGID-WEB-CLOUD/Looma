@@ -23,19 +23,23 @@ test('cleanCommerceEnvUrl validates http/https protocols and strips trailing sla
 test('parseCommerceConfig parses sanitized commerce proxy environment settings', () => {
   const parsed = parseCommerceConfig({
     COMMERCE_API_URL: 'https://api.commerce.example.com/',
-    COMMERCE_DEFAULT_STORE_ID: '  store-001 ',
-    COMMERCE_PUBLISHABLE_KEY: ' pk_live_abc123 ',
-    COMMERCE_ADMIN_DASHBOARD_URL: 'https://seller.commerce.example.com/',
+    PUBLIC_APP_URL: 'https://looma.example.com/',
     COMMERCE_INTERNAL_SSO_SECRET: ' sso_secret_value ',
   });
 
   assert.deepEqual(parsed, {
     apiUrl: 'https://api.commerce.example.com',
-    defaultStoreId: 'store-001',
-    publishableKey: 'pk_live_abc123',
-    adminDashboardUrl: 'https://seller.commerce.example.com',
+    adminDashboardUrl: 'https://looma.example.com/seller',
     internalSsoSecret: 'sso_secret_value',
+    validSsoSecrets: ['sso_secret_value'],
   });
+
+  const rotated = parseCommerceConfig({
+    COMMERCE_API_URL: 'https://api.commerce.example.com',
+    COMMERCE_INTERNAL_SSO_SECRET: 'new_secret, old_secret',
+  });
+  assert.equal(rotated.internalSsoSecret, 'new_secret');
+  assert.deepEqual(rotated.validSsoSecrets, ['new_secret', 'old_secret']);
 });
 
 test('isBlockedPublicCommercePath blocks seller/admin/credentials/internal escalation paths on public proxy', () => {
@@ -216,9 +220,7 @@ test('resolveTenantForwardHeaders forwards explicit headers/query params and sup
   assert.deepEqual(
     resolveTenantForwardHeaders({
       reqHeaders: headersA,
-      requestUrl: 'https://looma.studio/api/commerce/products',
-      defaultStoreId: 'store-001',
-      defaultPublishableKey: 'pk_test_1',
+      requestUrl: 'https://looma.studio/api/commerce/products?storeId=store-001&publishableKey=pk_test_1',
     }),
     {
       'X-Store-Id': 'store-001',
@@ -236,8 +238,6 @@ test('resolveTenantForwardHeaders forwards explicit headers/query params and sup
     resolveTenantForwardHeaders({
       reqHeaders: headersB,
       requestUrl: 'https://looma.studio/api/commerce/admin/stats',
-      defaultStoreId: 'store-001',
-      defaultPublishableKey: 'pk_test_1',
       omitStoreHeaders: true,
     }),
     {

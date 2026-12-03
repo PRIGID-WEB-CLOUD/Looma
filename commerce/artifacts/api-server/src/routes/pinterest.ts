@@ -1,9 +1,11 @@
 import { Router } from "express";
+import { randomUUID } from "node:crypto";
 import { requireAdmin } from "../middleware/requireAdmin";
 import { db, appSettingsTable } from "@workspace/db";
 import { addEvent } from "./channels";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { encryptCredential, isEncryptedCredential } from "../services/credentialVault";
 
 const router = Router();
 
@@ -34,7 +36,7 @@ router.post("/channels/pinterest/config", async (req: TenantRequest, res) => {
   try {
     const { appId, appSecret, merchantId, verifiedDomain, richPinsEnabled, autoCreateBoards } = req.body;
 
-    const entries = [
+    const entries: Array<[string, string | undefined]> = [
       ["pinterest_app_id", appId],
       ["pinterest_merchant_id", merchantId],
       ["pinterest_verified_domain", verifiedDomain || req.store?.customDomain || ""],
@@ -42,18 +44,19 @@ router.post("/channels/pinterest/config", async (req: TenantRequest, res) => {
       ["pinterest_auto_boards", String(autoCreateBoards ?? true)],
     ];
 
-    if (appSecret && appSecret !== "●●●●●●●●") {
-      entries.push(["pinterest_app_secret", appSecret]);
+    if (typeof appSecret === "string" && appSecret.trim() && appSecret !== "●●●●●●●●") {
+      const encryptedSecret = isEncryptedCredential(appSecret) ? appSecret : encryptCredential(appSecret.trim());
+      entries.push(["pinterest_app_secret", encryptedSecret]);
     }
 
     for (const [key, value] of entries) {
       if (value !== undefined) {
         await db
           .insert(appSettingsTable)
-          .values({ key, value, storeId, updatedAt: new Date() })
+          .values({ id: randomUUID(), key, value: String(value), storeId, updatedAt: new Date() })
           .onConflictDoUpdate({
             target: [appSettingsTable.storeId, appSettingsTable.key],
-            set: { value, updatedAt: new Date() },
+            set: { value: String(value), updatedAt: new Date() },
           });
       }
     }

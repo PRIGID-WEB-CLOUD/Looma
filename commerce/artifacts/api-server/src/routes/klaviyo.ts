@@ -1,9 +1,11 @@
 import { Router } from "express";
+import { randomUUID } from "node:crypto";
 import { requireAdmin } from "../middleware/requireAdmin";
 import { db, appSettingsTable } from "@workspace/db";
 import { addEvent } from "./channels";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { type TenantRequest } from "../middleware/tenantContext";
+import { encryptCredential, isEncryptedCredential } from "../services/credentialVault";
 
 const router = Router();
 
@@ -34,7 +36,7 @@ router.post("/integrations/klaviyo/config", async (req: TenantRequest, res) => {
   try {
     const { publicKey, privateKey, smsSenderNumber, smsEnabled, backInStockFlow, vipTierAutomations } = req.body;
 
-    const entries = [
+    const entries: Array<[string, string | undefined]> = [
       ["klaviyo_public_key", publicKey],
       ["klaviyo_sms_number", smsSenderNumber || "+1 (800) 589-3589"],
       ["klaviyo_sms_enabled", String(smsEnabled ?? true)],
@@ -42,18 +44,19 @@ router.post("/integrations/klaviyo/config", async (req: TenantRequest, res) => {
       ["klaviyo_vip_tiers", String(vipTierAutomations ?? true)],
     ];
 
-    if (privateKey && privateKey !== "●●●●●●●●") {
-      entries.push(["klaviyo_private_key", privateKey]);
+    if (typeof privateKey === "string" && privateKey.trim() && privateKey !== "●●●●●●●●") {
+      const encryptedKey = isEncryptedCredential(privateKey) ? privateKey : encryptCredential(privateKey.trim());
+      entries.push(["klaviyo_private_key", encryptedKey]);
     }
 
     for (const [key, value] of entries) {
       if (value !== undefined) {
         await db
           .insert(appSettingsTable)
-          .values({ key, value, storeId, updatedAt: new Date() })
+          .values({ id: randomUUID(), key, value: String(value), storeId, updatedAt: new Date() })
           .onConflictDoUpdate({
             target: [appSettingsTable.storeId, appSettingsTable.key],
-            set: { value, updatedAt: new Date() },
+            set: { value: String(value), updatedAt: new Date() },
           });
       }
     }

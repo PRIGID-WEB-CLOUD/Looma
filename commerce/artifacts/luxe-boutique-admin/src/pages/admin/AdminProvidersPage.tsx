@@ -343,13 +343,21 @@ export default function AdminProvidersPage() {
               </p>
               <div className="relative bg-slate-900 rounded-xl p-4 font-mono text-xs text-slate-200 overflow-x-auto border border-slate-800">
                 <button
-                  onClick={() => copyToClipboard(`STRIPE_CLIENT_ID=ca_...\nSTRIPE_SECRET_KEY=sk_live_...\nSTRIPE_WEBHOOK_SECRET=whsec_...\n\nPAYSTACK_CLIENT_ID=...\nPAYSTACK_SECRET_KEY=sk_live_...\n\nFLUTTERWAVE_CLIENT_ID=...\nFLUTTERWAVE_SECRET_KEY=FLWSECK_PLIF-...\n\nPAYPAL_CLIENT_ID=...\nPAYPAL_CLIENT_SECRET=...`, "env_block")}
+                  onClick={() => copyToClipboard(`LOOMA_PAY_PROVIDER_NAME=Looma Pay\nLOOMA_PAY_BASE_URL=https://looma-pay.prigidcollection.workers.dev\nLOOMA_PAY_SECRET_KEY=lp_sec_test_...\nLOOMA_PAY_PUBLISHABLE_KEY=lp_pub_test_...\nLOOMA_PAY_OAUTH_CLIENT_ID=ca_live_...\nLOOMA_PAY_WEBHOOK_SECRET=whsec_...\n\nSTRIPE_CLIENT_ID=ca_...\nSTRIPE_SECRET_KEY=sk_live_...\nSTRIPE_WEBHOOK_SECRET=whsec_...\n\nPAYSTACK_CLIENT_ID=...\nPAYSTACK_SECRET_KEY=sk_live_...\n\nFLUTTERWAVE_CLIENT_ID=...\nFLUTTERWAVE_SECRET_KEY=FLWSECK_PLIF-...`, "env_block")}
                   className="absolute top-3 right-3 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-[10px] font-[Manrope] font-bold flex items-center gap-1 transition-all"
                 >
                   {copiedText === "env_block" ? <><MdCheckCircle className="text-emerald-400 text-xs" /> Copied!</> : <><MdContentCopy className="text-xs" /> Copy .env snippet</>}
                 </button>
                 <pre className="text-[11px] leading-relaxed">
-{`# Stripe Connect OAuth & Secret
+{`# Looma Pay Hosted Checkout & OAuth 2.0 Connect
+LOOMA_PAY_PROVIDER_NAME=Looma Pay
+LOOMA_PAY_BASE_URL=https://looma-pay.prigidcollection.workers.dev
+LOOMA_PAY_SECRET_KEY=lp_sec_test_...
+LOOMA_PAY_PUBLISHABLE_KEY=lp_pub_test_...
+LOOMA_PAY_OAUTH_CLIENT_ID=ca_live_...
+LOOMA_PAY_WEBHOOK_SECRET=whsec_...
+
+# Stripe Connect OAuth & Secret
 STRIPE_CLIENT_ID=ca_1234567890abcdef
 STRIPE_SECRET_KEY=sk_live_51...
 STRIPE_WEBHOOK_SECRET=whsec_...
@@ -360,17 +368,57 @@ PAYSTACK_SECRET_KEY=sk_live_...
 
 # Flutterwave OAuth & API Keys
 FLUTTERWAVE_CLIENT_ID=flw_client_id
-FLUTTERWAVE_SECRET_KEY=FLWSECK_PLIF-...
-
-# PayPal REST API Credentials
-PAYPAL_CLIENT_ID=A...
-PAYPAL_CLIENT_SECRET=E...`}
+FLUTTERWAVE_SECRET_KEY=FLWSECK_PLIF-...`}
                 </pre>
               </div>
             </div>
 
             {/* Provider Detailed Step-by-Step Cards */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+
+              {/* ── 0. LOOMA PAY ── */}
+              <div className="bg-white rounded-2xl border border-indigo-200 p-6 shadow-sm flex flex-col justify-between">
+                <div>
+                  <div className="flex items-center justify-between mb-4">
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-slate-950 text-indigo-400 flex items-center justify-center font-serif font-bold text-sm">
+                        LP
+                      </div>
+                      <div>
+                        <h4 className="font-serif font-bold text-lg text-slate-900">Looma Pay Configuration</h4>
+                        <p className="text-[11px] font-[Manrope] text-slate-500">Hosted 3DS Card Checkout, Instant Refunds &amp; OAuth 2.0 Connect</p>
+                      </div>
+                    </div>
+                    <a href="https://looma-pay.prigidcollection.workers.dev/business" target="_blank" rel="noreferrer" className="text-xs font-[Manrope] text-indigo-600 font-bold hover:underline flex items-center gap-1">
+                      Business Console <MdOpenInNew className="text-xs" />
+                    </a>
+                  </div>
+
+                  <ol className="space-y-3 text-xs font-[Manrope] text-slate-600 mb-6">
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-5 h-5 rounded-full bg-slate-100 text-slate-700 font-bold text-[10px] flex items-center justify-center shrink-0 mt-0.5">1</span>
+                      <span><strong>Open</strong> <a href="https://looma-pay.prigidcollection.workers.dev/business" target="_blank" rel="noreferrer" className="text-indigo-600 underline">Looma Pay → Business</a> to view your API Keys (<code className="bg-slate-100 px-1 font-mono text-[10px]">lp_sec_...</code> / <code className="bg-slate-100 px-1 font-mono text-[10px]">lp_pub_...</code>) and Webhook Secret (<code className="bg-slate-100 px-1 font-mono text-[10px]">whsec_...</code>).</span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-5 h-5 rounded-full bg-slate-100 text-slate-700 font-bold text-[10px] flex items-center justify-center shrink-0 mt-0.5">2</span>
+                      <span><strong>Connect via API Keys or OAuth2:</strong> On the <strong>Looma Pay</strong> card above, click <code className="bg-slate-100 px-1 py-0.5 rounded text-[11px] font-mono">Connect with API Keys</code> (or 1-Click OAuth2) and save.</span>
+                    </li>
+                    <li className="flex items-start gap-2.5">
+                      <span className="w-5 h-5 rounded-full bg-slate-100 text-slate-700 font-bold text-[10px] flex items-center justify-center shrink-0 mt-0.5">3</span>
+                      <span><strong>Webhooks:</strong> In Looma Pay → Business → Checkout Integration → Webhooks, register:</span>
+                    </li>
+                  </ol>
+                </div>
+
+                <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+                  <div className="flex items-center justify-between text-[11px] font-mono text-slate-700 break-all select-all">
+                    <span>{typeof window !== "undefined" ? window.location.origin : ""}/api/payments/webhooks/loomapay</span>
+                    <button onClick={() => copyToClipboard(`${window.location.origin}/api/payments/webhooks/loomapay`, "wh_loomapay")} className="text-slate-500 hover:text-slate-900 p-1 shrink-0">
+                      {copiedText === "wh_loomapay" ? <MdCheckCircle className="text-emerald-500 text-sm" /> : <MdContentCopy className="text-xs" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
 
               {/* ── 1. STRIPE ── */}
               <div className="bg-white rounded-2xl border border-indigo-100 p-6 shadow-sm flex flex-col justify-between">
@@ -529,7 +577,7 @@ PAYPAL_CLIENT_SECRET=E...`}
               </div>
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                {providers.filter(p => !["stripe", "paystack", "flutterwave", "paypal"].includes(p.name)).map(p => {
+                {providers.filter(p => !["stripe", "paystack", "flutterwave", "paypal", "loomapay"].includes(p.name)).map(p => {
                   const result = testResult[p.name];
                   const isConnecting = testing === p.name;
                   const isEprolo = p.name === "eprolo";

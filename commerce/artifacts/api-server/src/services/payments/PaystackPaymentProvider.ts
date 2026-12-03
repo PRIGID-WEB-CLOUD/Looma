@@ -1,7 +1,8 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
-import { db, paymentProviderConnectionsTable } from "@workspace/db";
-import { eq, and } from "drizzle-orm";
 import { getExchangeRate } from "../exchangeRate";
+import {
+  deriveDeterministicWebhookEventId,
+  verifyPaystackWebhookSignature,
+} from "./paymentSecurity";
 import type {
   IPaymentProvider,
   PaymentProviderType,
@@ -17,6 +18,7 @@ import type {
   RefundParams,
   RefundResult,
   WebhookEventResult,
+  WebhookVerificationOptions,
 } from "./types";
 
 export class PaystackPaymentProvider implements IPaymentProvider {
@@ -42,18 +44,34 @@ export class PaystackPaymentProvider implements IPaymentProvider {
     return process.env.PAYSTACK_CLIENT_ID;
   }
 
-  private getPlatformSecretKey(): string | undefined {
-    return process.env.PAYSTACK_SECRET_KEY || process.env.PAYSTACK_SECRET;
+  /**
+   * Used exclusively for Paystack OAuth client flows if configured.
+   * NEVER used as a fallback for store checkout, verification, refund, or webhooks.
+   */
+  private getOAuthClientSecret(): string | undefined {
+    return process.env.PAYSTACK_CLIENT_SECRET;
   }
 
   isPlatformConfigured(): boolean {
-    return Boolean(this.getClientId() || this.getPlatformSecretKey());
+    return Boolean(this.getClientId() && this.getOAuthClientSecret());
+  }
+
+  private requireVendorAccessToken(connection: DecryptedConnection): string {
+    if (!connection.accessToken) {
+      throw Object.assign(
+        new Error(
+          "Paystack credentials are not connected for this store. Please add your Paystack Secret Key in Store Payment Settings."
+        ),
+        { statusCode: 503 }
+      );
+    }
+    return connection.accessToken;
   }
 
   async getAuthorizationUrl(storeId: string, state: string, redirectUri: string): Promise<string> {
     const clientId = this.getClientId();
     if (!clientId) {
-      throw new Error("Paystack OAuth requires a valid Client ID (PAYSTACK_CLIENT_ID). Please configure your platform environment variables.");
+      throw new Error("Paystack OAuth requires a valid Client ID (PAYSTACK_CLIENT_ID).");
     }
     const params = new URLSearchParams({
       response_type: "code",
@@ -65,9 +83,9 @@ export class PaystackPaymentProvider implements IPaymentProvider {
   }
 
   async handleOAuthCallback(storeId: string, code: string, state: string, redirectUri: string): Promise<OAuthCallbackResult> {
-    const clientSecret = this.getPlatformSecretKey();
+    const clientSecret = this.getOAuthClientSecret();
     if (!clientSecret) {
-      throw new Error("Paystack platform Secret Key (PAYSTACK_SECRET_KEY) is not configured.");
+      throw new Error("Paystack OAuth client secret (PAYSTACK_CLIENT_SECRET) is not configured.");
     }
 
     const response = await fetch("https://api.paystack.co/oauth/token", {
@@ -92,8 +110,8 @@ export class PaystackPaymentProvider implements IPaymentProvider {
 
     const tokenData = body.data;
     let accountName = "Paystack Merchant";
-    let accountEmail: string | undefined;
-    let accountCurrency = "NGN";
+    const accountEmail: string | undefined = undefined;
+    const accountCurrency = "NGN";
     const accountId = tokenData.merchant_id || tokenData.integration_id || `pstk_${Date.now()}`;
 
     try {
@@ -124,7 +142,7 @@ export class PaystackPaymentProvider implements IPaymentProvider {
 
   async refreshCredentials(storeId: string, connection: DecryptedConnection): Promise<OAuthTokens | null> {
     if (!connection.refreshToken) return null;
-    const clientSecret = this.getPlatformSecretKey();
+    const clientSecret = this.getOAuthClientSecret();
     if (!clientSecret) return null;
 
     const response = await fetch("https://api.paystack.co/oauth/token", {
@@ -149,8 +167,7 @@ export class PaystackPaymentProvider implements IPaymentProvider {
   }
 
   async getAccountDetails(storeId: string, connection: DecryptedConnection): Promise<ProviderAccountInfo> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) throw new Error("Paystack credentials not available.");
+    const authKey = this.requireVendorAccessToken(connection);
 
     const response = await fetch("https://api.paystack.co/integration/keys", {
       headers: { Authorization: `Bearer ${authKey}` },
@@ -179,33 +196,26 @@ export class PaystackPaymentProvider implements IPaymentProvider {
   }
 
   async initializePayment(storeId: string, connection: DecryptedConnection, params: InitializePaymentParams): Promise<InitializePaymentResult> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) {
-      throw new Error(
-        "Paystack credentials not configured for this store. Please add your Paystack Secret Key (sk_test_... or sk_live_...) in Admin Panel > Payment Gateway Settings."
-      );
-    }
+    const authKey = this.requireVendorAccessToken(connection);
 
     const supportedCurrencies = ["GHS", "NGN", "USD", "ZAR", "KES"];
     const baseCurrency = (params.baseCurrency || "USD").toUpperCase();
     const requestedCurrency = (params.currency || baseCurrency).toUpperCase();
     const accountCurrency = (connection.accountCurrency || "GHS").toUpperCase();
 
-    // Determine target currency: prefer requested if supported by Paystack, otherwise use merchant account currency
-    const initialCurrency = supportedCurrencies.includes(requestedCurrency)
+    let finalCurrency = supportedCurrencies.includes(requestedCurrency)
       ? requestedCurrency
       : (supportedCurrencies.includes(accountCurrency) ? accountCurrency : "GHS");
 
-    // Convert store baseCurrency amount (minor units) to target currency minor units
-    const initialRate = initialCurrency === baseCurrency ? 1.0 : await getExchangeRate(initialCurrency, baseCurrency);
-    const payloadAmount = initialCurrency === baseCurrency
+    const initialRate = finalCurrency === baseCurrency ? 1.0 : await getExchangeRate(finalCurrency, baseCurrency);
+    let finalAmount = finalCurrency === baseCurrency
       ? Math.round(params.amount)
       : Math.max(100, Math.round(params.amount * initialRate));
 
     const payload: Record<string, unknown> = {
       email: params.customerEmail,
-      amount: payloadAmount,
-      currency: initialCurrency,
+      amount: finalAmount,
+      currency: finalCurrency,
       reference: params.reference,
       callback_url: `${params.callbackUrl}${params.callbackUrl.includes("?") ? "&" : "?"}reference=${params.reference}&provider=paystack`,
       metadata: {
@@ -215,13 +225,13 @@ export class PaystackPaymentProvider implements IPaymentProvider {
         baseCurrency,
         baseAmount: params.amount / 100,
         exchangeRate: initialRate,
-        chargedCurrency: initialCurrency,
-        chargedAmount: payloadAmount / 100,
+        chargedCurrency: finalCurrency,
+        chargedAmount: finalAmount / 100,
         custom_fields: [
           { display_name: "Store ID", variable_name: "store_id", value: storeId },
           { display_name: "Order Reference", variable_name: "order_reference", value: params.reference },
           { display_name: "Base Price", variable_name: "base_price", value: `${baseCurrency} ${(params.amount / 100).toFixed(2)}` },
-          { display_name: "Exchange Rate", variable_name: "exchange_rate", value: `1 ${baseCurrency} = ${initialRate.toFixed(4)} ${initialCurrency}` },
+          { display_name: "Exchange Rate", variable_name: "exchange_rate", value: `1 ${baseCurrency} = ${initialRate.toFixed(4)} ${finalCurrency}` },
         ],
       },
     };
@@ -238,19 +248,17 @@ export class PaystackPaymentProvider implements IPaymentProvider {
 
     let body = await response.json().catch(() => ({})) as any;
 
-    // Resilient fallback: If currency specified isn't enabled on merchant's Paystack account,
-    // convert to merchant's account currency using live exchange rate and retry
     if (!response.ok && (body.code === "unsupported_currency" || String(body.message).toLowerCase().includes("currency not supported"))) {
-      const fallbackCurrency = supportedCurrencies.includes(accountCurrency) ? accountCurrency : "GHS";
-      const fallbackRate = fallbackCurrency === baseCurrency ? 1.0 : await getExchangeRate(fallbackCurrency, baseCurrency);
-      const fallbackAmount = fallbackCurrency === baseCurrency
+      finalCurrency = supportedCurrencies.includes(accountCurrency) ? accountCurrency : "GHS";
+      const fallbackRate = finalCurrency === baseCurrency ? 1.0 : await getExchangeRate(finalCurrency, baseCurrency);
+      finalAmount = finalCurrency === baseCurrency
         ? Math.round(params.amount)
         : Math.max(100, Math.round(params.amount * fallbackRate));
 
       const fallbackPayload = {
         ...payload,
-        currency: fallbackCurrency,
-        amount: fallbackAmount,
+        currency: finalCurrency,
+        amount: finalAmount,
       };
 
       response = await fetch("https://api.paystack.co/transaction/initialize", {
@@ -265,7 +273,6 @@ export class PaystackPaymentProvider implements IPaymentProvider {
 
       body = await response.json().catch(() => ({})) as any;
 
-      // If still rejected, retry without explicit currency field so Paystack uses its primary account currency
       if (!response.ok && (body.code === "unsupported_currency" || String(body.message).toLowerCase().includes("currency not supported"))) {
         const noCurrencyPayload = { ...fallbackPayload };
         delete noCurrencyPayload.currency;
@@ -287,7 +294,7 @@ export class PaystackPaymentProvider implements IPaymentProvider {
     if (!response.ok || !body.status || !body.data?.authorization_url) {
       const msg = body.message || "Paystack transaction initialization failed.";
       if (msg.toLowerCase().includes("invalid key") || msg.toLowerCase().includes("unauthorized") || response.status === 401) {
-        throw new Error("Paystack authentication failed: Invalid Secret Key. Please enter a valid Paystack Secret Key (sk_test_... or sk_live_...) in Admin Panel > Payment Gateway Settings.");
+        throw new Error("Paystack authentication failed: Invalid Secret Key. Please update your Paystack Secret Key in Store Payment Settings.");
       }
       throw new Error(`Paystack Initialization Error: ${msg}`);
     }
@@ -298,13 +305,15 @@ export class PaystackPaymentProvider implements IPaymentProvider {
       reference: params.reference,
       provider: "paystack",
       providerTransactionId: body.data.reference || params.reference,
+      chargedAmount: finalAmount,
+      chargedCurrency: finalCurrency,
+      providerAccountId: connection.accountId || null,
       raw: body.data,
     };
   }
 
   async verifyPayment(storeId: string, connection: DecryptedConnection, params: VerifyPaymentParams): Promise<VerifyPaymentResult> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) throw new Error("Paystack credentials not available.");
+    const authKey = this.requireVendorAccessToken(connection);
 
     const response = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(params.reference)}`, {
       headers: { Authorization: `Bearer ${authKey}` },
@@ -326,6 +335,8 @@ export class PaystackPaymentProvider implements IPaymentProvider {
       amount: Number(data.amount || 0),
       currency: (data.currency || "NGN").toUpperCase(),
       status: isPaid ? "paid" : data.status || "failed",
+      storeId: data.metadata?.storeId || null,
+      providerAccountId: connection.accountId || null,
       customerEmail: data.customer?.email,
       paymentMethod: data.channel || "card",
       raw: data,
@@ -333,8 +344,7 @@ export class PaystackPaymentProvider implements IPaymentProvider {
   }
 
   async processRefund(storeId: string, connection: DecryptedConnection, params: RefundParams): Promise<RefundResult> {
-    const authKey = connection.accessToken || this.getPlatformSecretKey();
-    if (!authKey) throw new Error("Paystack credentials not available.");
+    const authKey = this.requireVendorAccessToken(connection);
 
     const response = await fetch("https://api.paystack.co/refund", {
       method: "POST",
@@ -369,21 +379,16 @@ export class PaystackPaymentProvider implements IPaymentProvider {
     rawBody: string,
     signature: string | undefined,
     headers: Record<string, string | string[] | undefined>,
-    secretOverride?: string
+    secretOrOptions?: string | WebhookVerificationOptions
   ): Promise<WebhookEventResult> {
-    const secret = secretOverride || this.getPlatformSecretKey();
-    if (!signature) {
-      throw new Error("Missing x-paystack-signature header.");
-    }
-    if (!secret) {
-      throw new Error("Paystack webhook/secret key is not configured.");
-    }
+    const secret =
+      typeof secretOrOptions === "string"
+        ? secretOrOptions
+        : secretOrOptions?.secretOverride;
 
-    const expected = createHmac("sha512", secret).update(rawBody).digest("hex");
-    const left = Buffer.from(expected, "hex");
-    const right = Buffer.from(signature, "hex");
-    if (left.length !== right.length || !timingSafeEqual(left, right)) {
-      throw new Error("Invalid Paystack webhook signature.");
+    const verification = verifyPaystackWebhookSignature(rawBody, signature, secret);
+    if (!verification.valid) {
+      throw Object.assign(new Error(verification.error || "Invalid Paystack webhook signature."), { statusCode: 401 });
     }
 
     const event = JSON.parse(rawBody) as {
@@ -393,23 +398,25 @@ export class PaystackPaymentProvider implements IPaymentProvider {
 
     const d = event.data ?? {};
     const reference = d.reference;
-    let status: "paid" | "failed" | "refunded" | "processing" = "processing";
+    let status: "paid" | "failed" | "refunded" | "processing" | "disputed" = "processing";
 
-    if (event.event === "charge.success") {
+    if (event.event === "charge.success" && (d.status === "success" || d.status === undefined)) {
       status = "paid";
     } else if (event.event === "charge.failed") {
       status = "failed";
     } else if (event.event === "refund.processed") {
       status = "refunded";
+    } else if (event.event.startsWith("charge.dispute.")) {
+      status = "disputed";
     }
 
     return {
       handled: true,
       provider: "paystack",
-      eventId: String(d.id || `pstk_evt_${Date.now()}`),
+      eventId: deriveDeterministicWebhookEventId("paystack", event.event, d.id, rawBody),
       eventType: event.event,
       reference,
-      providerTransactionId: String(d.id || reference),
+      providerTransactionId: String(d.id || reference || ""),
       status,
       amount: Number(d.amount || 0),
       currency: (d.currency || "NGN").toUpperCase(),

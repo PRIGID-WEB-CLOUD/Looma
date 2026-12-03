@@ -17,9 +17,11 @@ import {
   Phone,
   PhoneOff,
   Play,
+  Plus,
   RotateCcw,
   Search,
   Send,
+  ShieldCheck,
   ShoppingBag,
   Trash2,
   UserPlus,
@@ -28,9 +30,14 @@ import {
   VideoOff,
   X,
 } from 'lucide-react';
-import type { BusinessProfile } from '../types/business';
+import type {
+  BusinessMembership,
+  BusinessProfile,
+  PlatformMode,
+} from '../types/business';
 import type {
   BusinessChatMessage,
+  BusinessChatStatus,
   BusinessChatThread,
 } from '../types/businessChat';
 import type {
@@ -60,13 +67,44 @@ import {
   resolveThreadReadStatus,
   type CuratedGif,
 } from '../utils/socialLogic';
+import {
+  buildDirectoryTargets,
+  buildSenderIdentityOptions,
+  buildUnifiedConversationList,
+  canBusinessRoleReply,
+  canDeleteBusinessChatMessage,
+  canDeleteBusinessChatThread,
+  canDeletePersonalChatMessage,
+  canUseGroupChatInMode,
+  filterUnifiedConversations,
+  resolveBusinessThreadPerspective,
+  resolveOutboundBusinessMessageActor,
+  type SenderIdentityOption,
+  type UnifiedDirectoryTarget,
+} from '../utils/unifiedMessaging';
 import { uploadMediaToCloudflareR2 } from '../services/storage';
 import {
+  deleteBusinessChatMessage,
+  deleteBusinessChatThread,
   markBusinessChatRead,
   sendBusinessChatMessage,
+  startOrOpenBusinessInquiry,
   subscribeBusinessChatMessages,
-  subscribeCustomerBusinessInquiries,
+  subscribeUnifiedBusinessChatsForUser,
+  syncBusinessChatStaffParticipants,
+  updateBusinessChatMeta,
 } from '../services/businessChat';
+import {
+  deleteLocalAutostartBusinessMessage,
+  deleteLocalAutostartBusinessThread,
+  getAutostartSeedBusinesses,
+  markLocalAutostartBusinessChatRead,
+  sendLocalAutostartBusinessMessage,
+  startOrOpenLocalAutostartBusinessChat,
+  subscribeLocalAutostartBusinessChats,
+  subscribeLocalAutostartBusinessMessages,
+  updateLocalAutostartBusinessChatStatus,
+} from '../services/localAutostartBusiness';
 import { formatCurrencyCents } from '../services/marketplaceCatalogAssets';
 import type { ReportCategory } from '../../admin/adminLogic';
 import { Avatar } from './Avatar';
@@ -76,7 +114,11 @@ import { VerifiedBadge } from './VerifiedBadge';
 
 interface ChatViewProps {
   profile: UserProfile;
+  platformMode?: PlatformMode;
   activeBusinessProfile?: BusinessProfile | null;
+  memberships?: BusinessMembership[];
+  managedBusinesses?: BusinessProfile[];
+  allBusinesses?: BusinessProfile[];
   threads: ChatThread[];
   messagesByChat: Record<string, ChatMessage[]>;
   mutedChatIds: string[];
@@ -85,11 +127,14 @@ interface ChatViewProps {
   communityUsers: UserProfile[];
   chatUsers?: UserProfile[];
   initialThreadId?: string | null;
+  initialBusinessChatId?: string | null;
+  isAuthorized?: boolean;
   isFirebaseBacked?: boolean;
   typingByChat?: Record<string, ChatTypingStatus[]>;
   readReceiptsByChat?: Record<string, ChatReadReceipt[]>;
   onSubscribeThread: (chatId: string) => () => void;
   onSendMessage: (thread: ChatThread, text: string) => Promise<void>;
+  onDeleteMessage?: (thread: ChatThread, message: ChatMessage) => Promise<void>;
   onSetTyping?: (thread: ChatThread, isTyping: boolean) => void | Promise<void>;
   onMarkThreadRead?: (thread: ChatThread, lastMessage: ChatMessage) => void | Promise<void>;
   onStartDirectThread: (creator: UserProfile) => Promise<ChatThread>;
@@ -116,10 +161,6 @@ interface ChatViewProps {
   ) => Promise<void>;
   callsEnabled?: boolean;
   voiceNotesEnabled?: boolean;
-  platformMode?: 'normal' | 'business';
-  initialInboxMode?: 'personal' | 'business';
-  initialBusinessChatId?: string | null;
-  isAuthorized?: boolean;
   onOpenBusinessProfile?: (slug: string) => void;
   onOpenProduct?: (productId: string) => void;
 }
@@ -193,7 +234,6 @@ function VoiceNoteBubble({
         )}
       </button>
 
-      {/* Waveform Visualization Bars */}
       <div className="flex-1 flex flex-col justify-center gap-1.5 min-w-0">
         <div className="flex items-center gap-0.5 h-6">
           {[40, 75, 30, 85, 60, 100, 45, 90, 75, 50, 80, 65, 35, 95, 55, 70, 85, 40].map(
@@ -257,7 +297,7 @@ function GifBubble({
           />
         ) : (
           <div className="p-3 text-xs flex items-center gap-2 text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800">
-            <span>🎬</span>
+            <span>GIF</span>
             <span className="truncate">Animated GIF</span>
           </div>
         )}
@@ -399,7 +439,11 @@ function ChatLinkCard({ url, mine }: { url: string; mine: boolean }) {
 
 export function ChatView({
   profile,
+  platformMode,
   activeBusinessProfile = null,
+  memberships = [],
+  managedBusinesses = [],
+  allBusinesses = [],
   threads,
   messagesByChat,
   mutedChatIds,
@@ -408,11 +452,14 @@ export function ChatView({
   communityUsers,
   chatUsers,
   initialThreadId,
+  initialBusinessChatId = null,
+  isAuthorized = true,
   isFirebaseBacked = false,
   typingByChat = {},
   readReceiptsByChat = {},
   onSubscribeThread,
   onSendMessage,
+  onDeleteMessage,
   onSetTyping,
   onMarkThreadRead,
   onStartDirectThread,
@@ -429,28 +476,37 @@ export function ChatView({
   onReportChat,
   callsEnabled = true,
   voiceNotesEnabled = true,
-  platformMode = 'normal',
-  initialInboxMode = 'personal',
-  initialBusinessChatId = null,
-  isAuthorized = true,
   onOpenBusinessProfile,
   onOpenProduct,
 }: ChatViewProps) {
-  const inboxMode: 'personal' | 'business' =
-    platformMode === 'business' ? 'business' : 'personal';
   const [bizThreads, setBizThreads] = useState<BusinessChatThread[]>([]);
-  const [selectedBizChatId, setSelectedBizChatId] = useState<string | null>(
-    initialBusinessChatId
-  );
   const [bizMessages, setBizMessages] = useState<BusinessChatMessage[]>([]);
   const [bizDraft, setBizDraft] = useState('');
   const [sendingBizMessage, setSendingBizMessage] = useState(false);
   const [bizError, setBizError] = useState<string | null>(null);
+  const [pendingBizDelete, setPendingBizDelete] = useState<
+    | { kind: 'message'; message: BusinessChatMessage }
+    | { kind: 'thread'; thread: BusinessChatThread }
+    | { kind: 'personal_message'; thread: ChatThread; message: ChatMessage }
+    | null
+  >(null);
+  const [deletingBizAction, setDeletingBizAction] = useState(false);
   const bizEndRef = useRef<HTMLDivElement | null>(null);
+  const syncedStaffBpIdsRef = useRef<Set<string>>(new Set());
 
-  const [selectedId, setSelectedId] = useState<string | null>(
-    initialThreadId || threads[0]?.id || null
-  );
+  const [selectedTarget, setSelectedTarget] = useState<{
+    kind: 'personal' | 'business';
+    id: string;
+  } | null>(() => {
+    if (initialBusinessChatId) {
+      return { kind: 'business', id: initialBusinessChatId };
+    }
+    if (initialThreadId) {
+      return { kind: 'personal', id: initialThreadId };
+    }
+    return null;
+  });
+
   const [mobileShowThread, setMobileShowThread] = useState(
     Boolean(initialThreadId || initialBusinessChatId)
   );
@@ -458,6 +514,9 @@ export function ChatView({
   const [threadSearch, setThreadSearch] = useState('');
   const [showNewPicker, setShowNewPicker] = useState(false);
   const [pickerMode, setPickerMode] = useState<'direct' | 'group'>('direct');
+  const [selectedSenderIdentityId, setSelectedSenderIdentityId] = useState<string>(
+    activeBusinessProfile?.id || profile.uid
+  );
   const [directorySearch, setDirectorySearch] = useState('');
   const [onlineOnlyFilter, setOnlineOnlyFilter] = useState(false);
   const [groupTitle, setGroupTitle] = useState('');
@@ -495,8 +554,209 @@ export function ChatView({
   const isTypingEmittedRef = useRef(false);
   const lastMarkedReadRef = useRef<string>('');
 
+  const knownOtherUsers = useMemo(() => {
+    const byUid = new Map<string, UserProfile>();
+    for (const u of chatUsers || []) {
+      if (u.uid && u.uid !== profile.uid) {
+        byUid.set(u.uid, u);
+      }
+    }
+    for (const u of communityUsers) {
+      if (u.uid && u.uid !== profile.uid) {
+        byUid.set(u.uid, u);
+      }
+    }
+    return Array.from(byUid.values());
+  }, [chatUsers, communityUsers, profile.uid]);
+
+  const knownUsers = useMemo(
+    () => [profile, ...knownOtherUsers],
+    [profile, knownOtherUsers]
+  );
+
+  const knownBusinesses = useMemo(() => {
+    const byId = new Map<string, BusinessProfile>();
+    const seedList = !isFirebaseBacked ? getAutostartSeedBusinesses(profile) : [];
+    for (const b of [
+      ...allBusinesses,
+      ...managedBusinesses,
+      ...seedList,
+      ...(activeBusinessProfile ? [activeBusinessProfile] : []),
+    ]) {
+      if (b && b.id) {
+        byId.set(b.id, b);
+      }
+    }
+    return Array.from(byId.values());
+  }, [activeBusinessProfile, allBusinesses, isFirebaseBacked, managedBusinesses, profile]);
+
+  const resolvedMode: PlatformMode =
+    platformMode ?? (activeBusinessProfile ? 'business' : 'normal');
+  const isBusinessMode = resolvedMode === 'business';
+  const activeIdentityKey = `${resolvedMode}:${activeBusinessProfile?.id || profile.uid}`;
+
+  const senderIdentityOptions = useMemo(() => {
+    const allOpts = buildSenderIdentityOptions(profile, memberships, knownBusinesses);
+    if (isBusinessMode && activeBusinessProfile?.id) {
+      const matched = allOpts.filter(
+        (opt) =>
+          opt.type === 'business' &&
+          opt.businessProfileId === activeBusinessProfile.id
+      );
+      return matched.length > 0 ? matched : allOpts;
+    }
+    const personalOnly = allOpts.filter((opt) => opt.type === 'personal');
+    return personalOnly.length > 0 ? personalOnly : allOpts;
+  }, [activeBusinessProfile?.id, isBusinessMode, knownBusinesses, memberships, profile]);
+
+  const selectedSenderIdentity: SenderIdentityOption = useMemo(() => {
+    const matched = senderIdentityOptions.find(
+      (opt) => opt.id === selectedSenderIdentityId
+    );
+    return matched || senderIdentityOptions[0];
+  }, [selectedSenderIdentityId, senderIdentityOptions]);
+
+  useEffect(() => {
+    if (isBusinessMode && activeBusinessProfile?.id) {
+      setSelectedSenderIdentityId(activeBusinessProfile.id);
+    } else {
+      setSelectedSenderIdentityId(profile.uid);
+    }
+  }, [activeBusinessProfile?.id, isBusinessMode, profile.uid]);
+
+  const prevIdentityKeyRef = useRef<string>(activeIdentityKey);
+  useEffect(() => {
+    if (prevIdentityKeyRef.current === activeIdentityKey) return;
+    prevIdentityKeyRef.current = activeIdentityKey;
+    setSelectedTarget(null);
+    setMobileShowThread(false);
+    setThreadSearch('');
+    setDirectorySearch('');
+    setShowNewPicker(false);
+    setPickerMode('direct');
+    setShowChatInfo(false);
+    setShowReportModal(false);
+    setPendingBizDelete(null);
+  }, [activeIdentityKey]);
+
+  useEffect(() => {
+    if (!isAuthorized || !profile.uid) {
+      setBizThreads([]);
+      return;
+    }
+    if (isFirebaseBacked) {
+      return subscribeUnifiedBusinessChatsForUser(profile.uid, setBizThreads);
+    }
+    return subscribeLocalAutostartBusinessChats(profile, setBizThreads);
+  }, [isAuthorized, isFirebaseBacked, profile]);
+
+  useEffect(() => {
+    if (!isAuthorized || !isFirebaseBacked || !profile.uid) return;
+    for (const biz of managedBusinesses) {
+      if (!biz?.id) continue;
+      const membership = memberships.find(
+        (m) =>
+          m.businessProfileId === biz.id &&
+          m.uid === profile.uid &&
+          m.status === 'ACTIVE'
+      );
+      const canManage =
+        biz.ownerUid === profile.uid || canBusinessRoleReply(membership?.role);
+      const cacheKey = `${biz.id}:${profile.uid}`;
+      if (canManage && !syncedStaffBpIdsRef.current.has(cacheKey)) {
+        syncedStaffBpIdsRef.current.add(cacheKey);
+        void syncBusinessChatStaffParticipants(biz.id, profile.uid, biz.ownerUid);
+      }
+    }
+  }, [isAuthorized, isFirebaseBacked, managedBusinesses, memberships, profile.uid]);
+
+  useEffect(() => {
+    if (initialBusinessChatId) {
+      setSelectedTarget({ kind: 'business', id: initialBusinessChatId });
+      setMobileShowThread(true);
+    }
+  }, [initialBusinessChatId]);
+
+  useEffect(() => {
+    if (initialThreadId && !isBusinessMode) {
+      setSelectedTarget({ kind: 'personal', id: initialThreadId });
+      setMobileShowThread(true);
+    }
+  }, [initialThreadId, isBusinessMode]);
+
+  const activeIdentityFilter = useMemo(
+    () => ({
+      mode: resolvedMode,
+      businessProfileId: activeBusinessProfile?.id || null,
+    }),
+    [activeBusinessProfile?.id, resolvedMode]
+  );
+
+  const unifiedEntries = useMemo(
+    () =>
+      buildUnifiedConversationList({
+        currentUid: profile.uid,
+        personalThreads: threads,
+        businessThreads: bizThreads,
+        memberships,
+        knownBusinesses,
+        knownUsers,
+        onlineUserIds,
+        activeIdentityFilter,
+      }),
+    [
+      activeIdentityFilter,
+      bizThreads,
+      knownBusinesses,
+      knownUsers,
+      memberships,
+      onlineUserIds,
+      profile.uid,
+      threads,
+    ]
+  );
+
+  const filteredUnifiedEntries = useMemo(
+    () => filterUnifiedConversations(unifiedEntries, threadSearch),
+    [threadSearch, unifiedEntries]
+  );
+
+  const selectedEntry = useMemo(() => {
+    if (selectedTarget) {
+      const exact = unifiedEntries.find(
+        (e) => e.kind === selectedTarget.kind && e.threadId === selectedTarget.id
+      );
+      if (exact) return exact;
+    }
+    return unifiedEntries[0] || null;
+  }, [selectedTarget, unifiedEntries]);
+
   const activeThread =
-    threads.find((t) => t.id === selectedId) || threads[0] || null;
+    selectedEntry?.kind === 'personal' ? selectedEntry.personalThread || null : null;
+  const activeBizThread =
+    selectedEntry?.kind === 'business' ? selectedEntry.businessThread || null : null;
+
+  const activeBizPerspective = useMemo(() => {
+    if (!activeBizThread) return null;
+    return resolveBusinessThreadPerspective(activeBizThread, {
+      currentUid: profile.uid,
+      memberships,
+      knownBusinesses,
+      knownUsers,
+      activeBusinessProfileId: isBusinessMode
+        ? activeBusinessProfile?.id || null
+        : null,
+    });
+  }, [
+    activeBizThread,
+    activeBusinessProfile?.id,
+    isBusinessMode,
+    knownBusinesses,
+    knownUsers,
+    memberships,
+    profile.uid,
+  ]);
+
   const activeMessages = activeThread
     ? messagesByChat[activeThread.id] || []
     : [];
@@ -520,21 +780,7 @@ export function ChatView({
   const activeThreadMuted = activeThread
     ? mutedChatIds.includes(activeThread.id)
     : false;
-  const selfOnline = isUserOnline(profile.uid, onlineUserIds);
-  const knownOtherUsers = useMemo(() => {
-    const byUid = new Map<string, UserProfile>();
-    for (const u of chatUsers || []) {
-      if (u.uid && u.uid !== profile.uid) {
-        byUid.set(u.uid, u);
-      }
-    }
-    for (const u of communityUsers) {
-      if (u.uid && u.uid !== profile.uid) {
-        byUid.set(u.uid, u);
-      }
-    }
-    return Array.from(byUid.values());
-  }, [chatUsers, communityUsers, profile.uid]);
+
   const verifiedUidSet = useMemo(() => {
     const set = new Set<string>();
     if (profile.isVerified) set.add(profile.uid);
@@ -543,6 +789,7 @@ export function ChatView({
     }
     return set;
   }, [knownOtherUsers, profile.isVerified, profile.uid]);
+
   const otherCreators = useMemo(
     () => communityUsers.filter((u) => u.uid !== profile.uid),
     [communityUsers, profile.uid]
@@ -552,97 +799,87 @@ export function ChatView({
     [otherCreators, onlineUserIds]
   );
 
-  const filteredThreads = useMemo(() => {
-    const q = threadSearch.trim().toLowerCase();
-    if (!q) return threads;
-    return threads.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        t.partnerHandle.toLowerCase().includes(q) ||
-        formatLastMessageSnippet(t.lastMessageText).toLowerCase().includes(q) ||
-        (t.lastMessageText || '').toLowerCase().includes(q)
-    );
-  }, [threads, threadSearch]);
-
-  const activeBizThread = useMemo(
+  const directoryTargets = useMemo(
     () =>
-      bizThreads.find((t) => t.id === selectedBizChatId) ||
-      bizThreads[0] ||
-      null,
-    [bizThreads, selectedBizChatId]
+      buildDirectoryTargets({
+        currentUid: profile.uid,
+        communityUsers: otherCreators,
+        businesses: knownBusinesses,
+        onlineUserIds,
+        searchQuery: directorySearch,
+        onlineOnly: onlineOnlyFilter,
+        excludeBusinessId:
+          selectedSenderIdentity.type === 'business'
+            ? selectedSenderIdentity.businessProfileId
+            : null,
+        mode: resolvedMode,
+      }),
+    [
+      directorySearch,
+      knownBusinesses,
+      onlineOnlyFilter,
+      onlineUserIds,
+      otherCreators,
+      profile.uid,
+      resolvedMode,
+      selectedSenderIdentity,
+    ]
   );
 
-  const filteredBizThreads = useMemo(() => {
-    const q = threadSearch.trim().toLowerCase();
-    if (!q) return bizThreads;
-    return bizThreads.filter(
-      (t) =>
-        t.businessName.toLowerCase().includes(q) ||
-        t.businessSlug.toLowerCase().includes(q) ||
-        (t.linkedProductTitle || '').toLowerCase().includes(q) ||
-        (t.lastMessageText || '').toLowerCase().includes(q)
-    );
-  }, [bizThreads, threadSearch]);
-
-  const bizUnreadCount = useMemo(
-    () => bizThreads.filter((t) => t.unreadByCustomer).length,
-    [bizThreads]
-  );
-
-  const filteredDirectoryUsers = useMemo(() => {
+  const filteredGroupUsers = useMemo(() => {
     const base = onlineOnlyFilter ? onlineCreators : otherCreators;
     return filterUsersByQuery(base, directorySearch);
   }, [onlineOnlyFilter, onlineCreators, otherCreators, directorySearch]);
 
   useEffect(() => {
-    if (!isAuthorized || !isFirebaseBacked || !profile.uid) {
-      setBizThreads([]);
-      return;
-    }
-    return subscribeCustomerBusinessInquiries(profile.uid, setBizThreads);
-  }, [isAuthorized, isFirebaseBacked, profile.uid]);
-
-  useEffect(() => {
-    if (initialBusinessChatId) {
-      setSelectedBizChatId(initialBusinessChatId);
-      setMobileShowThread(true);
-    }
-  }, [initialBusinessChatId]);
-
-  useEffect(() => {
-    if (inboxMode !== 'business' || !activeBizThread || !profile.uid || !isFirebaseBacked) {
+    if (!activeBizThread || !profile.uid) {
       setBizMessages([]);
       return;
     }
-    return subscribeBusinessChatMessages(activeBizThread.id, profile.uid, setBizMessages);
-  }, [inboxMode, activeBizThread, profile.uid, isFirebaseBacked]);
-
-  useEffect(() => {
-    if (inboxMode === 'business' && activeBizThread?.unreadByCustomer && isFirebaseBacked) {
-      void markBusinessChatRead(activeBizThread.id, 'customer');
+    if (isFirebaseBacked) {
+      return subscribeBusinessChatMessages(
+        activeBizThread.id,
+        profile.uid,
+        setBizMessages
+      );
     }
-  }, [inboxMode, activeBizThread, isFirebaseBacked]);
+    return subscribeLocalAutostartBusinessMessages(
+      profile,
+      activeBizThread.id,
+      setBizMessages
+    );
+  }, [activeBizThread, isFirebaseBacked, profile]);
 
   useEffect(() => {
-    if (inboxMode === 'business') {
+    if (!activeBizThread || !activeBizPerspective || !activeBizPerspective.isUnread) {
+      return;
+    }
+    if (isFirebaseBacked) {
+      void markBusinessChatRead(activeBizThread.id, activeBizPerspective.side);
+    } else {
+      markLocalAutostartBusinessChatRead(
+        profile,
+        activeBizThread.id,
+        activeBizPerspective.side
+      );
+    }
+  }, [activeBizPerspective, activeBizThread, isFirebaseBacked, profile]);
+
+  useEffect(() => {
+    if (activeBizThread) {
       bizEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [inboxMode, bizMessages.length, activeBizThread?.id]);
+  }, [bizMessages.length, activeBizThread?.id]);
 
   useEffect(() => {
-    if (initialThreadId) {
-      setSelectedId(initialThreadId);
-      setMobileShowThread(true);
-    }
-  }, [initialThreadId]);
-
-  useEffect(() => {
-    if (!activeThread || inboxMode !== 'personal') return;
+    if (!activeThread) return;
     return onSubscribeThread(activeThread.id);
-  }, [activeThread, onSubscribeThread, inboxMode]);
+  }, [activeThread, onSubscribeThread]);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (activeThread) {
+      endRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
   }, [activeMessages.length, activeThread?.id]);
 
   useEffect(() => {
@@ -656,6 +893,121 @@ export function ChatView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showNewPicker]);
+
+  useEffect(() => {
+    setPendingBizDelete(null);
+  }, [activeBizThread?.id, activeThread?.id]);
+
+  useEffect(() => {
+    if (!pendingBizDelete) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingBizAction) {
+        setPendingBizDelete(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [deletingBizAction, pendingBizDelete]);
+
+  const handleConfirmBizDelete = async () => {
+    if (!pendingBizDelete || deletingBizAction) {
+      return;
+    }
+
+    if (pendingBizDelete.kind === 'personal_message') {
+      if (
+        !onDeleteMessage ||
+        !canDeletePersonalChatMessage(
+          pendingBizDelete.thread,
+          pendingBizDelete.message,
+          profile.uid
+        )
+      ) {
+        setChatComposerError('You do not have permission to delete this message.');
+        setPendingBizDelete(null);
+        return;
+      }
+      setDeletingBizAction(true);
+      setChatComposerError(null);
+      try {
+        await onDeleteMessage(pendingBizDelete.thread, pendingBizDelete.message);
+        setPendingBizDelete(null);
+      } catch {
+        setChatComposerError("Couldn't delete this message. Please try again.");
+      } finally {
+        setDeletingBizAction(false);
+      }
+      return;
+    }
+
+    if (!activeBizThread || !activeBizPerspective) {
+      return;
+    }
+
+    if (pendingBizDelete.kind === 'message') {
+      if (
+        !canDeleteBusinessChatMessage(
+          activeBizPerspective,
+          pendingBizDelete.message,
+          profile.uid
+        )
+      ) {
+        setBizError('You do not have permission to delete this message.');
+        setPendingBizDelete(null);
+        return;
+      }
+      setDeletingBizAction(true);
+      setBizError(null);
+      try {
+        if (isFirebaseBacked) {
+          await deleteBusinessChatMessage({
+            thread: activeBizThread,
+            messageId: pendingBizDelete.message.id,
+            remainingMessages: bizMessages,
+            actorUid: profile.uid,
+          });
+        } else {
+          deleteLocalAutostartBusinessMessage(
+            profile,
+            activeBizThread.id,
+            pendingBizDelete.message.id,
+            profile.uid
+          );
+        }
+        setPendingBizDelete(null);
+      } catch {
+        setBizError("Couldn't delete this message. Please try again.");
+      } finally {
+        setDeletingBizAction(false);
+      }
+      return;
+    }
+
+    if (!canDeleteBusinessChatThread(activeBizPerspective)) {
+      setBizError('Only Business Owners and Admins can delete conversations.');
+      setPendingBizDelete(null);
+      return;
+    }
+    setDeletingBizAction(true);
+    setBizError(null);
+    try {
+      if (isFirebaseBacked) {
+        await deleteBusinessChatThread({
+          chatId: pendingBizDelete.thread.id,
+          actorUid: profile.uid,
+        });
+      } else {
+        deleteLocalAutostartBusinessThread(profile, pendingBizDelete.thread.id);
+      }
+      setPendingBizDelete(null);
+      setSelectedTarget(null);
+      setMobileShowThread(false);
+    } catch {
+      setBizError("Couldn't delete this conversation. Please try again.");
+    } finally {
+      setDeletingBizAction(false);
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -798,7 +1150,51 @@ export function ChatView({
     await dispatchMessageWithRetryQueue(activeThread, text);
   };
 
+  const sendBusinessMessagePayload = async (rawText: string) => {
+    if (!activeBizThread || !activeBizPerspective) return false;
+    const actor = resolveOutboundBusinessMessageActor(activeBizPerspective, profile);
+    if (!actor.canSend) {
+      setBizError('You do not have permission to reply as this identity.');
+      return false;
+    }
+    const text = rawText.trim();
+    if (!text) return false;
+    setBizError(null);
+    setSendingBizMessage(true);
+    try {
+      if (isFirebaseBacked) {
+        await sendBusinessChatMessage({
+          thread: activeBizThread,
+          senderUid: profile.uid,
+          senderType: actor.senderType,
+          senderName: actor.senderName,
+          senderAvatar: actor.senderAvatar,
+          text,
+        });
+      } else {
+        sendLocalAutostartBusinessMessage(profile, {
+          thread: activeBizThread,
+          senderUid: profile.uid,
+          senderType: actor.senderType,
+          senderName: actor.senderName,
+          senderAvatar: actor.senderAvatar,
+          text,
+        });
+      }
+      return true;
+    } catch (err) {
+      setBizError(err instanceof Error ? err.message : 'Unable to send message.');
+      return false;
+    } finally {
+      setSendingBizMessage(false);
+    }
+  };
+
   const handleSelectChatGif = async (gif: CuratedGif) => {
+    if (activeBizThread && activeBizPerspective) {
+      await sendBusinessMessagePayload(formatGifMessage(gif.url));
+      return;
+    }
     if (!activeThread) return;
     await dispatchMessageWithRetryQueue(activeThread, formatGifMessage(gif.url));
   };
@@ -863,8 +1259,9 @@ export function ChatView({
   };
 
   const handleSendVoiceRecording = async () => {
-    if (!mediaRecorderRef.current || !activeThread) return;
+    if (!mediaRecorderRef.current || (!activeThread && !activeBizThread)) return;
     const targetThread = activeThread;
+    const targetBizThread = activeBizThread;
     const finalDuration = Math.max(1, recordingSeconds);
 
     if (recordTimerRef.current) {
@@ -875,6 +1272,7 @@ export function ChatView({
     const recorder = mediaRecorderRef.current;
     setVoiceUploading(true);
     setChatComposerError(null);
+    setBizError(null);
 
     recorder.onstop = async () => {
       try {
@@ -897,27 +1295,37 @@ export function ChatView({
           audioUrl = uploaded.url;
         } catch (uploadErr) {
           if (isFirebaseBacked) {
-            setChatComposerError(
+            const msg =
               uploadErr instanceof Error
                 ? `Voice upload failed: ${uploadErr.message}`
-                : 'Audio upload failed. Check your connection and try again.'
-            );
+                : 'Audio upload failed. Check your connection and try again.';
+            if (targetBizThread) {
+              setBizError(msg);
+            } else {
+              setChatComposerError(msg);
+            }
             return;
           }
-          // Offline/local preview fallback only when not backed by Firebase
           audioUrl = URL.createObjectURL(blob);
         }
 
         if (audioUrl) {
-          await dispatchMessageWithRetryQueue(
-            targetThread,
-            formatVoiceNote(audioUrl, finalDuration)
-          );
+          if (targetBizThread) {
+            await sendBusinessMessagePayload(formatVoiceNote(audioUrl, finalDuration));
+          } else if (targetThread) {
+            await dispatchMessageWithRetryQueue(
+              targetThread,
+              formatVoiceNote(audioUrl, finalDuration)
+            );
+          }
         }
       } catch (err) {
-        setChatComposerError(
-          err instanceof Error ? err.message : 'Unable to send voice note.'
-        );
+        const msg = err instanceof Error ? err.message : 'Unable to send voice note.';
+        if (targetBizThread) {
+          setBizError(msg);
+        } else {
+          setChatComposerError(msg);
+        }
       } finally {
         setIsRecordingVoice(false);
         setRecordingSeconds(0);
@@ -932,7 +1340,76 @@ export function ChatView({
 
   const handlePickCreator = async (creator: UserProfile) => {
     const thread = await onStartDirectThread(creator);
-    setSelectedId(thread.id);
+    setSelectedTarget({ kind: 'personal', id: thread.id });
+    setMobileShowThread(true);
+    setShowNewPicker(false);
+    setDirectorySearch('');
+    setOnlineOnlyFilter(false);
+  };
+
+  const handleStartDirectoryTarget = async (target: UnifiedDirectoryTarget) => {
+    if (target.kind === 'personal') {
+      if (selectedSenderIdentity.type === 'personal') {
+        await handlePickCreator(target.user);
+        return;
+      }
+      const senderBiz = knownBusinesses.find(
+        (b) => b.id === selectedSenderIdentity.businessProfileId
+      );
+      if (!senderBiz) {
+        await handlePickCreator(target.user);
+        return;
+      }
+      const inquiryParams = {
+        businessProfileId: senderBiz.id,
+        businessName: senderBiz.displayName,
+        businessAvatar: senderBiz.logoUrl,
+        businessSlug: senderBiz.slug,
+        businessOwnerUid: senderBiz.ownerUid,
+        customerUid: target.user.uid,
+        customerName: target.user.displayName,
+        customerAvatar: target.user.avatarUrl,
+        customerHandle: target.user.handle,
+        customerType: 'personal' as const,
+        actorUid: profile.uid,
+      };
+      const bThread = isFirebaseBacked
+        ? await startOrOpenBusinessInquiry(inquiryParams)
+        : startOrOpenLocalAutostartBusinessChat(profile, inquiryParams);
+      setSelectedTarget({ kind: 'business', id: bThread.id });
+      setMobileShowThread(true);
+      setShowNewPicker(false);
+      setDirectorySearch('');
+      setOnlineOnlyFilter(false);
+      return;
+    }
+
+    const targetBp = target.business;
+    const isActingAsBusiness = selectedSenderIdentity.type === 'business';
+    const senderBiz = isActingAsBusiness
+      ? knownBusinesses.find((b) => b.id === selectedSenderIdentity.businessProfileId)
+      : undefined;
+
+    const inquiryParams = {
+      businessProfileId: targetBp.id,
+      businessName: targetBp.displayName,
+      businessAvatar: targetBp.logoUrl,
+      businessSlug: targetBp.slug,
+      businessOwnerUid: targetBp.ownerUid,
+      customerUid: senderBiz ? senderBiz.ownerUid : profile.uid,
+      customerName: senderBiz ? senderBiz.displayName : profile.displayName,
+      customerAvatar: senderBiz ? senderBiz.logoUrl : profile.avatarUrl,
+      customerHandle: senderBiz ? senderBiz.slug : profile.handle,
+      customerType: senderBiz ? ('business' as const) : ('personal' as const),
+      customerBusinessProfileId: senderBiz ? senderBiz.id : undefined,
+      actorUid: profile.uid,
+    };
+
+    const bThread = isFirebaseBacked
+      ? await startOrOpenBusinessInquiry(inquiryParams)
+      : startOrOpenLocalAutostartBusinessChat(profile, inquiryParams);
+
+    setSelectedTarget({ kind: 'business', id: bThread.id });
     setMobileShowThread(true);
     setShowNewPicker(false);
     setDirectorySearch('');
@@ -959,7 +1436,7 @@ export function ChatView({
     setCreatingGroup(true);
     try {
       const created = await onCreateGroupThread(groupTitle, selectedGroupIds);
-      setSelectedId(created.id);
+      setSelectedTarget({ kind: 'personal', id: created.id });
       setMobileShowThread(true);
       setGroupTitle('');
       setSelectedGroupIds([]);
@@ -988,7 +1465,7 @@ export function ChatView({
       data-testid="chat-fullscreen-container"
       className="w-full h-full flex-1 min-h-0 bg-white dark:bg-slate-900 grid grid-cols-1 md:grid-cols-12 overflow-hidden"
     >
-      {/* Conversation List */}
+      {/* Unified Conversation List */}
       <div
         className={`md:col-span-4 lg:col-span-3 min-h-0 h-full border-r border-slate-200 dark:border-slate-800 flex-col overflow-hidden ${
           mobileShowThread ? 'hidden md:flex' : 'flex'
@@ -1011,21 +1488,31 @@ export function ChatView({
                     ? activeBusinessProfile.displayName
                     : profile.displayName
                 }
+                shape={activeBusinessProfile ? 'business' : 'circle'}
                 size="sm"
               />
               <div className="min-w-0">
                 <h1 className="font-display text-base font-bold truncate leading-tight">
                   Messages
                 </h1>
-                {activeBusinessProfile && (
-                  <p className="text-[11px] text-blue-600 dark:text-blue-400 font-medium truncate">
-                    {activeBusinessProfile.displayName}
-                  </p>
-                )}
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium truncate">
+                  {activeBusinessProfile
+                    ? `@${activeBusinessProfile.slug}`
+                    : `@${profile.handle}`}
+                </p>
               </div>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">
-              {inboxMode === 'personal' && (
+              <button
+                type="button"
+                onClick={() => openFullUserDirectory('direct')}
+                aria-label="New message"
+                className="min-h-[38px] px-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>New</span>
+              </button>
+              {canUseGroupChatInMode(resolvedMode) && (
                 <button
                   type="button"
                   onClick={() => openFullUserDirectory('group')}
@@ -1039,9 +1526,7 @@ export function ChatView({
             </div>
           </div>
 
-
-
-          {/* Conversation Search */}
+          {/* Unified Conversation Search */}
           <div className="relative">
             <Search
               className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -1052,16 +1537,16 @@ export function ChatView({
               value={threadSearch}
               onChange={(e) => setThreadSearch(e.target.value)}
               placeholder={
-                inboxMode === 'business'
-                  ? 'Search business inquiries...'
-                  : 'Filter conversations...'
+                isBusinessMode ? 'Search Page inbox...' : 'Search conversations...'
               }
-              aria-label="Filter conversations"
+              aria-label={
+                isBusinessMode ? 'Search Page inbox' : 'Search conversations'
+              }
               className="w-full min-h-[40px] pl-9 pr-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>
 
-          {inboxMode === 'personal' && onlineCreators.length > 0 && (
+          {!isBusinessMode && onlineCreators.length > 0 && (
             <div className="pt-0.5">
               <div className="flex items-center justify-between mb-2">
                 <p className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
@@ -1072,7 +1557,7 @@ export function ChatView({
                   onClick={() => openFullUserDirectory('direct')}
                   className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
                 >
-                  All people
+                  Directory
                 </button>
               </div>
               <div className="flex items-center gap-3 overflow-x-auto pb-0.5">
@@ -1104,81 +1589,18 @@ export function ChatView({
           )}
         </div>
 
-        {inboxMode === 'business' ? (
-          <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
-            {filteredBizThreads.length === 0 ? (
-              <div className="p-6 text-center space-y-2">
-                <Building2
-                  className="w-7 h-7 text-slate-400 mx-auto"
-                  aria-hidden="true"
-                />
-                <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  No business inquiries yet
-                </p>
-                <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Messages you send to storefronts and Business Profiles stay here, separated from your personal chats.
-                </p>
-              </div>
-            ) : (
-              filteredBizThreads.map((bThread) => {
-                const active = activeBizThread?.id === bThread.id;
-                return (
-                  <button
-                    key={bThread.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedBizChatId(bThread.id);
-                      setMobileShowThread(true);
-                    }}
-                    className={`w-full min-h-[72px] p-3.5 flex items-center gap-3 text-left transition-colors cursor-pointer ${
-                      active
-                        ? 'bg-blue-50/70 dark:bg-blue-950/30'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                    }`}
-                  >
-                    <Avatar
-                      src={bThread.businessAvatar}
-                      name={bThread.businessName}
-                      size="md"
-                    />
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-sm font-semibold truncate flex items-center gap-1.5 min-w-0">
-                          <span className="truncate">{bThread.businessName}</span>
-                          {bThread.unreadByCustomer && (
-                            <span
-                              className="w-2 h-2 rounded-full bg-blue-600 shrink-0"
-                              aria-label="Unread reply"
-                            />
-                          )}
-                        </p>
-                        <span className="text-[11px] text-slate-400 shrink-0 tabular-nums">
-                          {formatRelativeTime(bThread.updatedAtMs)}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                        @{bThread.businessSlug}
-                        {bThread.linkedProductTitle
-                          ? ` · ${bThread.linkedProductTitle}`
-                          : ''}
-                      </p>
-                      <p className="text-xs text-slate-600 dark:text-slate-300 truncate mt-0.5">
-                        {bThread.lastMessageText}
-                      </p>
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        ) : (
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
-          {filteredThreads.length === 0 ? (
+        <div
+          data-testid="unified-conversation-list"
+          className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70"
+        >
+          {filteredUnifiedEntries.length === 0 ? (
             <div className="p-6 text-center space-y-3">
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {threadSearch.trim()
                   ? 'No conversations match that search.'
-                  : 'No conversations yet.'}
+                  : isBusinessMode
+                    ? 'No Page conversations yet.'
+                    : 'No conversations yet.'}
               </p>
               <button
                 type="button"
@@ -1186,82 +1608,101 @@ export function ChatView({
                 className="min-h-[40px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <Users className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Browse People</span>
+                <span>
+                  {isBusinessMode
+                    ? 'Browse Business Directory'
+                    : 'Browse People & Businesses'}
+                </span>
               </button>
             </div>
-          ) : null}
-          {filteredThreads.map((thread) => {
-            const active = activeThread?.id === thread.id;
-            const muted = mutedChatIds.includes(thread.id);
-            const threadStatus = getThreadOnlineStatus(
-              thread,
-              profile.uid,
-              onlineUserIds
-            );
-            return (
-              <button
-                key={thread.id}
-                type="button"
-                onClick={() => {
-                  setSelectedId(thread.id);
-                  setMobileShowThread(true);
-                }}
-                className={`w-full min-h-[68px] p-3.5 flex items-center gap-3 text-left transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-blue-50/70 dark:bg-blue-950/30'
-                    : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
-                }`}
-              >
-                <div className="relative shrink-0">
-                  <Avatar
-                    src={thread.partnerAvatar}
-                    name={thread.title}
-                    size="md"
-                    online={threadStatus.isOnline}
-                  />
-                  {thread.isGroup && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-blue-600 text-white flex items-center justify-center border border-white dark:border-slate-900"
-                    >
-                      <Users className="w-2.5 h-2.5" />
-                    </span>
-                  )}
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <p className="text-sm font-semibold truncate flex items-center gap-1.5 min-w-0">
-                      <span className="truncate">{thread.title}</span>
-                      {!thread.isGroup &&
-                        thread.partnerUid &&
-                        verifiedUidSet.has(thread.partnerUid) && (
-                          <VerifiedBadge size={13} />
-                        )}
-                      {muted && (
-                        <BellOff
-                          className="w-3 h-3 text-slate-400 shrink-0"
-                          aria-label="Muted"
-                        />
-                      )}
-                    </p>
-                    <span className="text-[11px] text-slate-400 shrink-0 tabular-nums">
-                      {formatRelativeTime(thread.updatedAtMs)}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                    {thread.isGroup && (
-                      <span className="text-[11px] font-medium text-blue-600 dark:text-blue-400 mr-1.5">
-                        {thread.memberIds.length} members ·
+          ) : (
+            filteredUnifiedEntries.map((entry) => {
+              const active = selectedEntry?.key === entry.key;
+              const muted =
+                entry.kind === 'personal' && mutedChatIds.includes(entry.threadId);
+              return (
+                <button
+                  key={entry.key}
+                  type="button"
+                  data-testid={`conversation-row-${entry.threadId}`}
+                  onClick={() => {
+                    setSelectedTarget({ kind: entry.kind, id: entry.threadId });
+                    setMobileShowThread(true);
+                  }}
+                  className={`w-full min-h-[72px] p-3.5 flex items-center gap-3 text-left transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-blue-50/70 dark:bg-blue-950/30'
+                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="relative shrink-0">
+                    <Avatar
+                      src={entry.displayAvatar}
+                      name={entry.displayName}
+                      shape={
+                        entry.counterpartyType === 'business' ? 'business' : 'circle'
+                      }
+                      size="md"
+                      online={entry.isOnline}
+                    />
+                    {entry.isGroup && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-blue-600 text-white flex items-center justify-center border border-white dark:border-slate-900"
+                      >
+                        <Users className="w-2.5 h-2.5" />
                       </span>
                     )}
-                    {formatLastMessageSnippet(thread.lastMessageText)}
-                  </p>
-                </div>
-              </button>
-            );
-          })}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-semibold truncate flex items-center gap-1.5 min-w-0">
+                        <span className="truncate">{entry.displayName}</span>
+                        {entry.displayVerified && <VerifiedBadge size={13} />}
+                        {entry.isUnread && (
+                          <span
+                            className="w-2 h-2 rounded-full bg-blue-600 shrink-0"
+                            aria-label="Unread message"
+                          />
+                        )}
+                        {muted && (
+                          <BellOff
+                            className="w-3 h-3 text-slate-400 shrink-0"
+                            aria-label="Muted"
+                          />
+                        )}
+                      </p>
+                      <span className="text-[11px] text-slate-400 shrink-0 tabular-nums">
+                        {formatRelativeTime(entry.updatedAtMs)}
+                      </span>
+                    </div>
+                    {(entry.displayHandle ||
+                      entry.actingAsBusiness ||
+                      entry.linkedProductTitle) && (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {entry.displayHandle ? `@${entry.displayHandle}` : ''}
+                        {entry.actingAsBusiness
+                          ? `${entry.displayHandle ? ' · ' : ''}via @${entry.actingAsBusiness.slug}`
+                          : ''}
+                        {entry.linkedProductTitle
+                          ? ` · ${entry.linkedProductTitle}`
+                          : ''}
+                      </p>
+                    )}
+                    <p className="text-xs text-slate-600 dark:text-slate-300 truncate mt-0.5">
+                      {entry.isGroup && entry.memberCount ? (
+                        <span className="text-[11px] font-medium text-blue-600 dark:text-blue-400 mr-1.5">
+                          {entry.memberCount} members ·
+                        </span>
+                      ) : null}
+                      {entry.snippet}
+                    </p>
+                  </div>
+                </button>
+              );
+            })
+          )}
         </div>
-        )}
       </div>
 
       {/* Active Message Thread */}
@@ -1270,121 +1711,332 @@ export function ChatView({
           mobileShowThread ? 'flex' : 'hidden md:flex'
         }`}
       >
-        {inboxMode === 'business' ? (
-          activeBizThread ? (
-            <>
-              <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-white dark:bg-slate-900">
-                <div className="flex items-center gap-3 min-w-0">
-                  <button
-                    type="button"
-                    onClick={() => setMobileShowThread(false)}
-                    aria-label="Back to business inquiries"
-                    className="md:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    <ArrowLeft className="w-5 h-5" aria-hidden="true" />
-                  </button>
-                  <Avatar
-                    src={activeBizThread.businessAvatar}
-                    name={activeBizThread.businessName}
-                    size="md"
-                  />
-                  <div className="min-w-0">
-                    <h2 className="font-display text-sm font-semibold truncate text-slate-900 dark:text-white">
-                      {activeBizThread.businessName}
-                    </h2>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                      @{activeBizThread.businessSlug} · Business Inquiry ({activeBizThread.status})
-                    </p>
-                  </div>
+        {activeBizThread && activeBizPerspective ? (
+          <>
+            <div
+              data-testid="active-thread-header"
+              className="p-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 bg-white dark:bg-slate-900 shadow-sm"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setMobileShowThread(false)}
+                  aria-label="Back to conversations"
+                  className="md:hidden min-h-[40px] min-w-[40px] flex items-center justify-center rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <ArrowLeft className="w-5 h-5" aria-hidden="true" />
+                </button>
+                <Avatar
+                  src={activeBizPerspective.counterpartyAvatar}
+                  name={activeBizPerspective.counterpartyName}
+                  shape={
+                    activeBizPerspective.counterpartyType === 'business'
+                      ? 'business'
+                      : 'circle'
+                  }
+                  size="md"
+                  online={
+                    activeBizPerspective.counterpartyType === 'personal' &&
+                    Boolean(activeBizPerspective.counterpartyUid) &&
+                    onlineUserIds.includes(activeBizPerspective.counterpartyUid!)
+                  }
+                />
+                <div className="min-w-0">
+                  <h2 className="font-display text-sm font-semibold truncate flex items-center gap-1.5 min-w-0 text-slate-900 dark:text-white">
+                    <span className="truncate">
+                      {activeBizPerspective.counterpartyName}
+                    </span>
+                    {activeBizPerspective.counterpartyVerified && (
+                      <VerifiedBadge size={14} />
+                    )}
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                    {activeBizPerspective.counterpartyHandle
+                      ? `@${activeBizPerspective.counterpartyHandle}`
+                      : ''}
+                    {activeBizPerspective.actingAsBusiness
+                      ? `${activeBizPerspective.counterpartyHandle ? ' · ' : ''}Replying as ${activeBizPerspective.actingAsBusiness.displayName} (@${activeBizPerspective.actingAsBusiness.slug})`
+                      : ` · Status: ${activeBizThread.status}`}
+                  </p>
                 </div>
-                {onOpenBusinessProfile && (
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {activeBizPerspective.viewerRole === 'business_staff' &&
+                  activeBizPerspective.canReply && (
+                    <label className="sr-only" htmlFor="biz-thread-status-select">
+                      Conversation status
+                    </label>
+                  )}
+                {activeBizPerspective.viewerRole === 'business_staff' &&
+                  activeBizPerspective.canReply && (
+                    <select
+                      id="biz-thread-status-select"
+                      aria-label="Conversation status"
+                      value={activeBizThread.status}
+                      onChange={async (e) => {
+                        const nextStatus = e.target.value as BusinessChatStatus;
+                        if (isFirebaseBacked) {
+                          await updateBusinessChatMeta(activeBizThread.id, {
+                            status: nextStatus,
+                          });
+                        } else {
+                          updateLocalAutostartBusinessChatStatus(
+                            profile,
+                            activeBizThread.id,
+                            nextStatus
+                          );
+                        }
+                      }}
+                      className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                    >
+                      <option value="open">Open</option>
+                      <option value="pending">Pending</option>
+                      <option value="resolved">Resolved</option>
+                    </select>
+                  )}
+
+                {(!isBusinessMode ||
+                  activeBizPerspective.counterpartyBusinessSlug ===
+                    activeBusinessProfile?.slug) &&
+                  activeBizPerspective.counterpartyType === 'business' &&
+                  activeBizPerspective.counterpartyBusinessSlug &&
+                  onOpenBusinessProfile && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenBusinessProfile(
+                          activeBizPerspective.counterpartyBusinessSlug!
+                        )
+                      }
+                      className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                    >
+                      <Building2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>View Business</span>
+                    </button>
+                  )}
+
+                {!isBusinessMode &&
+                  activeBizPerspective.counterpartyType === 'personal' &&
+                  activeBizPerspective.counterpartyUid && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenPublicProfile(activeBizPerspective.counterpartyUid!)
+                      }
+                      className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                    >
+                      <span>View Profile</span>
+                    </button>
+                  )}
+
+                {canDeleteBusinessChatThread(activeBizPerspective) && (
                   <button
                     type="button"
-                    onClick={() => onOpenBusinessProfile(activeBizThread.businessSlug)}
-                    className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                    data-testid="biz-thread-delete-btn"
+                    aria-label="Delete conversation"
+                    title="Delete conversation"
+                    onClick={() =>
+                      setPendingBizDelete({
+                        kind: 'thread',
+                        thread: activeBizThread,
+                      })
+                    }
+                    className="min-h-[36px] min-w-[36px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-rose-600 hover:border-rose-200 hover:bg-rose-50 dark:text-slate-400 dark:hover:text-rose-400 dark:hover:border-rose-900 dark:hover:bg-rose-950/40 inline-flex items-center justify-center shrink-0 transition cursor-pointer"
                   >
-                    <Building2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>View Business</span>
+                    <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
                 )}
               </div>
+            </div>
 
-              {activeBizThread.linkedProductTitle && (
-                <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    {activeBizThread.linkedProductImage ? (
-                      <img
-                        src={activeBizThread.linkedProductImage}
-                        alt={activeBizThread.linkedProductTitle}
-                        className="w-9 h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-800 shrink-0"
-                      />
-                    ) : (
-                      <div className="w-9 h-9 rounded-lg bg-slate-200 dark:bg-slate-800 flex items-center justify-center shrink-0">
-                        <ShoppingBag className="w-4 h-4 text-slate-500" aria-hidden="true" />
-                      </div>
-                    )}
-                    <div className="min-w-0">
-                      <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                        {activeBizThread.linkedProductTitle}
-                      </p>
-                      {activeBizThread.linkedProductPrice && (
-                        <p className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
-                          {activeBizThread.linkedProductPrice}
-                        </p>
-                      )}
+            {activeBizThread.linkedProductTitle && (
+              <div className="px-4 py-2.5 border-b border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {activeBizThread.linkedProductImage ? (
+                    <img
+                      src={activeBizThread.linkedProductImage}
+                      alt={activeBizThread.linkedProductTitle}
+                      className="w-9 h-9 rounded-lg object-cover border border-slate-200 dark:border-slate-800 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-9 h-9 rounded-lg bg-slate-200 dark:bg-slate-800 flex items-center justify-center shrink-0">
+                      <ShoppingBag className="w-4 h-4 text-slate-500" aria-hidden="true" />
                     </div>
-                  </div>
-                  {activeBizThread.linkedProductId && onOpenProduct && (
-                    <button
-                      type="button"
-                      onClick={() => onOpenProduct(activeBizThread.linkedProductId!)}
-                      className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:bg-white dark:hover:bg-slate-900 cursor-pointer shrink-0"
-                    >
-                      View Product
-                    </button>
                   )}
-                </div>
-              )}
-
-              <div className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-white dark:bg-slate-900">
-                {bizMessages.length === 0 ? (
-                  <div className="h-full flex flex-col items-center justify-center text-xs text-slate-400 gap-2">
-                    <Building2 className="w-7 h-7" aria-hidden="true" />
-                    <p>Send an inquiry to {activeBizThread.businessName}.</p>
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                      {activeBizThread.linkedProductTitle}
+                    </p>
+                    {activeBizThread.linkedProductPrice && (
+                      <p className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
+                        {activeBizThread.linkedProductPrice}
+                      </p>
+                    )}
                   </div>
-                ) : (
-                  bizMessages.map((msg) => {
-                    const isCustomer = msg.senderType === 'customer';
-                    const isSystem = msg.senderType === 'system';
-                    if (isSystem) {
-                      return (
-                        <div key={msg.id} className="flex justify-center my-2">
-                          <div className="max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3.5 py-2 text-xs text-slate-600 dark:text-slate-300 text-center">
-                            {msg.text}
-                          </div>
-                        </div>
-                      );
+                </div>
+                {!isBusinessMode && activeBizThread.linkedProductId && onOpenProduct && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenProduct(activeBizThread.linkedProductId!)}
+                    className="min-h-[32px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-semibold hover:bg-white dark:hover:bg-slate-900 cursor-pointer shrink-0"
+                  >
+                    View Product
+                  </button>
+                )}
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-2.5 bg-white dark:bg-slate-900">
+              {bizMessages.length === 0 ? (
+                <div className="h-full flex flex-col items-center justify-center text-xs text-slate-400 gap-2">
+                  <Avatar
+                    src={activeBizPerspective.counterpartyAvatar}
+                    name={activeBizPerspective.counterpartyName}
+                    shape={
+                      activeBizPerspective.counterpartyType === 'business'
+                        ? 'business'
+                        : 'circle'
                     }
+                    size="lg"
+                  />
+                  <p className="font-semibold text-slate-700 dark:text-slate-300">
+                    {activeBizPerspective.counterpartyName}
+                  </p>
+                  <p>
+                    Say hello to start your conversation with{' '}
+                    {activeBizPerspective.counterpartyName}.
+                  </p>
+                </div>
+              ) : (
+                bizMessages.map((msg) => {
+                  const canDeleteMsg = canDeleteBusinessChatMessage(
+                    activeBizPerspective,
+                    msg,
+                    profile.uid
+                  );
+                  const isSystem = msg.senderType === 'system';
+                  if (isSystem) {
                     return (
                       <div
                         key={msg.id}
-                        className={`flex flex-col ${isCustomer ? 'items-end' : 'items-start'}`}
+                        className="group flex items-center justify-center gap-1.5 my-2"
                       >
+                        <div className="max-w-md rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3.5 py-2 text-xs text-slate-600 dark:text-slate-300 text-center">
+                          {msg.text}
+                        </div>
+                        {canDeleteMsg && (
+                          <button
+                            type="button"
+                            data-testid="biz-msg-delete-btn"
+                            aria-label="Delete message"
+                            title="Delete message"
+                            onClick={() =>
+                              setPendingBizDelete({ kind: 'message', message: msg })
+                            }
+                            className="min-h-[28px] min-w-[28px] rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:text-rose-400 dark:hover:bg-rose-950/40 opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition cursor-pointer shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  }
+
+                  const mine = msg.senderType === activeBizPerspective.side;
+                  const displaySenderName = mine
+                    ? activeBizPerspective.actingAsBusiness?.displayName ||
+                      msg.senderName
+                    : activeBizPerspective.counterpartyName;
+                  const displaySenderAvatar = mine
+                    ? activeBizPerspective.actingAsBusiness?.avatarUrl ||
+                      msg.senderAvatar
+                    : activeBizPerspective.counterpartyAvatar;
+
+                  const deleteBtn = canDeleteMsg ? (
+                    <button
+                      type="button"
+                      data-testid="biz-msg-delete-btn"
+                      aria-label="Delete message"
+                      title="Delete message"
+                      onClick={() =>
+                        setPendingBizDelete({ kind: 'message', message: msg })
+                      }
+                      className="min-h-[28px] min-w-[28px] rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:text-rose-400 dark:hover:bg-rose-950/40 opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition cursor-pointer shrink-0 self-center"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  ) : null;
+
+                  return (
+                    <div
+                      key={msg.id}
+                      data-testid={mine ? 'biz-msg-outgoing' : 'biz-msg-incoming'}
+                      className={`group flex flex-col ${mine ? 'items-end' : 'items-start'}`}
+                    >
+                      <div
+                        className={`flex items-end gap-2 max-w-[85%] sm:max-w-[75%] ${
+                          mine ? 'justify-end' : 'justify-start'
+                        }`}
+                      >
+                        {mine && deleteBtn}
+                        {!mine && (
+                          <div className="w-7 shrink-0">
+                            <Avatar
+                              src={displaySenderAvatar}
+                              name={displaySenderName}
+                              shape={
+                                activeBizPerspective.counterpartyType === 'business'
+                                  ? 'business'
+                                  : 'circle'
+                              }
+                              size="sm"
+                            />
+                          </div>
+                        )}
                         <div
-                          className={`max-w-[82%] sm:max-w-[70%] rounded-2xl px-3.5 py-2 text-sm space-y-1.5 ${
-                            isCustomer
+                          className={`rounded-2xl px-3.5 py-2 text-sm space-y-1.5 ${
+                            mine
                               ? 'bg-blue-600 text-white rounded-br-xs'
                               : 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-bl-xs'
                           }`}
                         >
-                          {!isCustomer && (
+                          {!mine && (
                             <p className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
-                              {msg.senderName}
+                              {displaySenderName}
                             </p>
                           )}
-                          <p className="leading-relaxed break-words whitespace-pre-wrap">
-                            {msg.text}
-                          </p>
+                          {(() => {
+                            const bizVoice = parseVoiceNote(msg.text);
+                            const bizGif = parseGifMessage(msg.text);
+                            const bizUrl = extractFirstUrl(msg.text);
+                            if (bizVoice) {
+                              return (
+                                <VoiceNoteBubble
+                                  url={bizVoice.url}
+                                  durationSec={bizVoice.durationSec}
+                                  mine={mine}
+                                />
+                              );
+                            }
+                            if (bizGif) {
+                              return (
+                                <GifBubble
+                                  url={bizGif.url}
+                                  caption={bizGif.caption}
+                                  mine={mine}
+                                />
+                              );
+                            }
+                            return (
+                              <div>
+                                <p className="leading-relaxed break-words whitespace-pre-wrap">
+                                  {msg.text}
+                                </p>
+                                {bizUrl && <ChatLinkCard url={bizUrl} mine={mine} />}
+                              </div>
+                            );
+                          })()}
                           {msg.productAttachment && (
                             <button
                               type="button"
@@ -1392,7 +2044,7 @@ export function ChatView({
                                 onOpenProduct?.(msg.productAttachment!.productId)
                               }
                               className={`w-full rounded-xl p-2 border flex items-center gap-2.5 text-left transition cursor-pointer ${
-                                isCustomer
+                                mine
                                   ? 'bg-blue-700/60 border-blue-500/40 text-white hover:bg-blue-700'
                                   : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white'
                               }`}
@@ -1418,88 +2070,156 @@ export function ChatView({
                             </button>
                           )}
                         </div>
-                        <span className="text-[10px] text-slate-400 mt-1 px-1 tabular-nums">
-                          {formatRelativeTime(msg.createdAtMs)}
-                        </span>
+                        {!mine && deleteBtn}
                       </div>
-                    );
-                  })
-                )}
-                <div ref={bizEndRef} />
-              </div>
-
-              {bizError && (
-                <div
-                  role="alert"
-                  className="px-4 py-2 border-t border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300"
-                >
-                  {bizError}
-                </div>
+                      <span className="text-[10px] text-slate-400 mt-1 px-1 tabular-nums">
+                        {mine && activeBizPerspective.actingAsBusiness
+                          ? `Sent as ${activeBizPerspective.actingAsBusiness.displayName} · `
+                          : ''}
+                        {formatRelativeTime(msg.createdAtMs)}
+                      </span>
+                    </div>
+                  );
+                })
               )}
-
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!bizDraft.trim() || sendingBizMessage) return;
-                  const text = bizDraft.trim();
-                  setBizDraft('');
-                  setBizError(null);
-                  setSendingBizMessage(true);
-                  try {
-                    await sendBusinessChatMessage({
-                      thread: activeBizThread,
-                      senderUid: profile.uid,
-                      senderType: 'customer',
-                      senderName: profile.displayName,
-                      senderAvatar: profile.avatarUrl,
-                      text,
-                    });
-                  } catch (err) {
-                    setBizError(
-                      err instanceof Error ? err.message : 'Unable to send message.'
-                    );
-                    setBizDraft(text);
-                  } finally {
-                    setSendingBizMessage(false);
-                  }
-                }}
-                className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 bg-white dark:bg-slate-900"
-              >
-                <label htmlFor="biz-customer-input" className="sr-only">
-                  Reply to {activeBizThread.businessName}
-                </label>
-                <input
-                  id="biz-customer-input"
-                  type="text"
-                  value={bizDraft}
-                  onChange={(e) => setBizDraft(e.target.value)}
-                  placeholder={`Message ${activeBizThread.businessName}...`}
-                  maxLength={2000}
-                  className="flex-1 min-h-[40px] px-4 rounded-full bg-slate-100 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 text-slate-900 dark:text-slate-100 placeholder-slate-400"
-                />
-                <button
-                  type="submit"
-                  disabled={!bizDraft.trim() || sendingBizMessage}
-                  aria-label="Send inquiry reply"
-                  className="min-h-[40px] min-w-[40px] rounded-full bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white flex items-center justify-center cursor-pointer transition"
-                >
-                  <Send className="w-4 h-4 ml-0.5" aria-hidden="true" />
-                </button>
-              </form>
-            </>
-          ) : (
-            <div className="flex-1 flex flex-col items-center justify-center gap-3 p-8 text-center text-slate-500">
-              <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500">
-                <Building2 className="w-6 h-6" aria-hidden="true" />
-              </div>
-              <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                Customer Business Inquiries
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm">
-                Select a conversation with a business or message any storefront from Marketplace to track product questions and orders separately from your personal DMs.
-              </p>
+              <div ref={bizEndRef} />
             </div>
-          )
+
+            {bizError && (
+              <div
+                role="alert"
+                className="px-4 py-2 border-t border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 text-xs text-rose-700 dark:text-rose-300"
+              >
+                {bizError}
+              </div>
+            )}
+
+            {activeBizPerspective.isReadOnlyViewer || !activeBizPerspective.canReply ? (
+              <div
+                role="status"
+                className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs text-slate-600 dark:text-slate-300 flex items-center gap-2"
+              >
+                <ShieldCheck className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
+                <span>
+                  {activeBizPerspective.isReadOnlyViewer
+                    ? `Read-only Viewer access for ${activeBizPerspective.actingAsBusiness?.displayName}. Ask an Owner or Admin for Editor access to reply.`
+                    : 'You do not have permission to reply in this conversation.'}
+                </span>
+              </div>
+            ) : (
+              <div className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
+                {activeBizPerspective.actingAsBusiness && (
+                  <div className="px-4 pt-2 flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    <Avatar
+                      src={activeBizPerspective.actingAsBusiness.avatarUrl}
+                      name={activeBizPerspective.actingAsBusiness.displayName}
+                      shape="business"
+                      size="xs"
+                    />
+                    <span className="truncate">
+                      Replying as{' '}
+                      <strong className="text-slate-800 dark:text-slate-200">
+                        {activeBizPerspective.actingAsBusiness.displayName}
+                      </strong>{' '}
+                      (@{activeBizPerspective.actingAsBusiness.slug})
+                    </span>
+                  </div>
+                )}
+                {isRecordingVoice ? (
+                  <div className="p-3 flex items-center justify-between gap-3 bg-red-50/50 dark:bg-red-950/20">
+                    <div className="flex items-center gap-2.5">
+                      <span className="relative flex h-3 w-3">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75" />
+                        <span className="relative inline-flex rounded-full h-3 w-3 bg-red-500" />
+                      </span>
+                      <span className="text-xs font-semibold text-red-600 dark:text-red-400 tabular-nums">
+                        Recording {Math.floor(recordingSeconds / 60)}:
+                        {(recordingSeconds % 60).toString().padStart(2, '0')}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleCancelVoiceRecording}
+                        className="min-h-[38px] px-3 rounded-xl border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 hover:bg-red-100/60 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Cancel</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSendVoiceRecording}
+                        disabled={voiceUploading}
+                        className="min-h-[38px] px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                      >
+                        <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{voiceUploading ? 'Uploading...' : 'Send Voice Note'}</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      if (!bizDraft.trim() || sendingBizMessage) return;
+                      const text = bizDraft.trim();
+                      setBizDraft('');
+                      const ok = await sendBusinessMessagePayload(text);
+                      if (!ok) {
+                        setBizDraft(text);
+                      }
+                    }}
+                    className="p-3 flex items-center gap-2"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => setGifModalOpen(true)}
+                      title="Send a GIF"
+                      aria-label="Send a GIF"
+                      className="min-h-[40px] min-w-[40px] rounded-full text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center font-bold text-xs tracking-wider transition cursor-pointer shrink-0"
+                    >
+                      GIF
+                    </button>
+                    {voiceNotesEnabled && (
+                      <button
+                        type="button"
+                        onClick={handleStartVoiceRecording}
+                        title="Record voice note"
+                        aria-label="Record voice note"
+                        className="min-h-[40px] min-w-[40px] rounded-full text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center transition cursor-pointer shrink-0"
+                      >
+                        <Mic className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                    )}
+                    <label htmlFor="biz-chat-input" className="sr-only">
+                      Message {activeBizPerspective.counterpartyName}
+                    </label>
+                    <input
+                      id="biz-chat-input"
+                      type="text"
+                      value={bizDraft}
+                      onChange={(e) => setBizDraft(e.target.value)}
+                      placeholder={
+                        activeBizPerspective.actingAsBusiness
+                          ? `Reply as ${activeBizPerspective.actingAsBusiness.displayName}...`
+                          : `Message ${activeBizPerspective.counterpartyName}...`
+                      }
+                      maxLength={2000}
+                      className="flex-1 min-h-[40px] px-4 rounded-full bg-slate-100 dark:bg-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600 text-slate-900 dark:text-slate-100 placeholder-slate-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!bizDraft.trim() || sendingBizMessage}
+                      aria-label="Send message"
+                      className="min-h-[40px] min-w-[40px] rounded-full bg-blue-600 hover:bg-blue-700 disabled:opacity-40 text-white flex items-center justify-center cursor-pointer transition shrink-0"
+                    >
+                      <Send className="w-4 h-4 ml-0.5" aria-hidden="true" />
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+          </>
         ) : activeThread ? (
           <>
             <div
@@ -1546,7 +2266,9 @@ export function ChatView({
                     </h2>
                     <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
                       {activeStatus?.isOnline ? (
-                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">Active now</span>
+                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">
+                          Active now
+                        </span>
                       ) : (
                         <span>
                           {activeStatus?.statusLabel ||
@@ -1685,7 +2407,10 @@ export function ChatView({
                   const gifData = parseGifMessage(msg.text);
                   const callData = parseCallMessage(msg.text);
                   const missedCallData = parseMissedCallMessage(msg.text);
-                  const urlMatch = !voiceData && !gifData && !callData && !missedCallData ? extractFirstUrl(msg.text) : null;
+                  const urlMatch =
+                    !voiceData && !gifData && !callData && !missedCallData
+                      ? extractFirstUrl(msg.text)
+                      : null;
 
                   const liveSender =
                     msg.senderId === profile.uid
@@ -1706,10 +2431,34 @@ export function ChatView({
                       ? activeThread.partnerAvatar
                       : msg.senderAvatar);
 
+                  const canDeletePersonalMsg =
+                    Boolean(onDeleteMessage) &&
+                    canDeletePersonalChatMessage(activeThread, msg, profile.uid);
+
+                  const personalDeleteBtn = canDeletePersonalMsg ? (
+                    <button
+                      type="button"
+                      data-testid="personal-msg-delete-btn"
+                      aria-label="Delete message"
+                      title="Delete message"
+                      onClick={() =>
+                        setPendingBizDelete({
+                          kind: 'personal_message',
+                          thread: activeThread,
+                          message: msg,
+                        })
+                      }
+                      className="min-h-[28px] min-w-[28px] rounded-lg flex items-center justify-center text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:text-rose-400 dark:hover:bg-rose-950/40 opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus:opacity-100 transition cursor-pointer shrink-0 self-center"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  ) : null;
+
                   return (
                     <div
                       key={msg.id}
-                      className={`flex flex-col ${
+                      data-testid={mine ? 'personal-msg-outgoing' : 'personal-msg-incoming'}
+                      className={`group flex flex-col ${
                         mine ? 'items-end' : 'items-start'
                       } ${isLastInGroup ? 'mb-3' : 'mb-1'}`}
                     >
@@ -1718,6 +2467,7 @@ export function ChatView({
                           mine ? 'justify-end' : 'justify-start'
                         }`}
                       >
+                        {mine && personalDeleteBtn}
                         {!mine && (
                           <div className="w-7 shrink-0">
                             {isLastInGroup ? (
@@ -1766,7 +2516,9 @@ export function ChatView({
                               title={callData.title}
                               mine={mine}
                               disabled={!callsEnabled}
-                              onJoin={() => callsEnabled && onStartCall(activeThread, callData.isAudioOnly)}
+                              onJoin={() =>
+                                callsEnabled && onStartCall(activeThread, callData.isAudioOnly)
+                              }
                             />
                           ) : missedCallData ? (
                             <MissedCallBubble
@@ -1774,20 +2526,21 @@ export function ChatView({
                               title={missedCallData.title}
                               mine={mine}
                               disabled={!callsEnabled}
-                              onCallBack={() => callsEnabled && onStartCall(activeThread, missedCallData.isAudioOnly)}
+                              onCallBack={() =>
+                                callsEnabled &&
+                                onStartCall(activeThread, missedCallData.isAudioOnly)
+                              }
                             />
                           ) : (
                             <div>
                               <p className="leading-relaxed break-words">{msg.text}</p>
-                              {urlMatch && (
-                                <ChatLinkCard url={urlMatch} mine={mine} />
-                              )}
+                              {urlMatch && <ChatLinkCard url={urlMatch} mine={mine} />}
                             </div>
                           )}
                         </div>
+                        {!mine && personalDeleteBtn}
                       </div>
 
-                      {/* Live Firestore Read Receipt & Delivery Indicator */}
                       {isLastMine && (() => {
                         const readStatus = resolveThreadReadStatus(
                           msg,
@@ -1829,7 +2582,6 @@ export function ChatView({
                 })
               )}
 
-              {/* Failed Outgoing Messages Queue with Retry */}
               {activeFailedMessages.map((failed) => (
                 <div key={failed.id} className="flex flex-col items-end mb-2">
                   <div className="rounded-2xl rounded-br-xs px-3.5 py-2 text-sm bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-900 dark:text-red-100 max-w-[85%] sm:max-w-[75%] space-y-1.5">
@@ -1871,7 +2623,6 @@ export function ChatView({
                 </div>
               ))}
 
-              {/* Real-Time Typing Indicator */}
               {activeTypingUids.length > 0 && (
                 <div
                   data-testid="live-typing-indicator"
@@ -1922,7 +2673,8 @@ export function ChatView({
                     <span className="relative inline-flex rounded-full h-3 w-3 bg-red-500" />
                   </span>
                   <span className="text-xs font-semibold text-red-600 dark:text-red-400 tabular-nums">
-                    Recording {Math.floor(recordingSeconds / 60)}:{(recordingSeconds % 60).toString().padStart(2, '0')}
+                    Recording {Math.floor(recordingSeconds / 60)}:
+                    {(recordingSeconds % 60).toString().padStart(2, '0')}
                   </span>
                   <span className="text-xs text-slate-500 dark:text-slate-400 hidden sm:inline">
                     · Speak into your microphone
@@ -1955,7 +2707,6 @@ export function ChatView({
                 onSubmit={handleSend}
                 className="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2 bg-white dark:bg-slate-900"
               >
-                {/* GIF Button */}
                 <button
                   type="button"
                   onClick={() => setGifModalOpen(true)}
@@ -1966,7 +2717,6 @@ export function ChatView({
                   GIF
                 </button>
 
-                {/* Voice Note Mic Button */}
                 {voiceNotesEnabled && (
                   <button
                     type="button"
@@ -2007,14 +2757,18 @@ export function ChatView({
         ) : (
           <div className="flex-1 flex flex-col items-center justify-center gap-4 p-8 text-center text-slate-500">
             <div className="w-14 h-14 rounded-2xl bg-blue-50 dark:bg-blue-950/50 border border-blue-200 dark:border-blue-900 text-blue-600 dark:text-blue-400 flex items-center justify-center">
-              <Video className="w-7 h-7" aria-hidden="true" />
+              <MessageSquare className="w-7 h-7" aria-hidden="true" />
             </div>
             <div>
               <p className="text-base font-semibold text-slate-900 dark:text-white">
-                Start a conversation or live room
+                {isBusinessMode
+                  ? `${activeBusinessProfile?.displayName || 'Page'} Inbox`
+                  : 'Start a conversation or live room'}
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 max-w-sm mt-1">
-                Browse the full member directory to start a direct chat or group, or launch an instant audio or video call room.
+                {isBusinessMode
+                  ? 'Respond to customer inquiries or contact another Business Page directly from your Page workspace.'
+                  : 'Browse people and businesses to start a conversation or group, or launch an instant audio or video call room.'}
               </p>
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2.5">
@@ -2024,9 +2778,13 @@ export function ChatView({
                 className="min-h-[42px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold flex items-center gap-2 cursor-pointer"
               >
                 <Users className="w-4 h-4" aria-hidden="true" />
-                <span>Browse People</span>
+                <span>
+                  {isBusinessMode
+                    ? 'Browse Business Directory'
+                    : 'Browse People & Businesses'}
+                </span>
               </button>
-              {callsEnabled && (
+              {!isBusinessMode && callsEnabled && (
                 <>
                   <button
                     type="button"
@@ -2051,16 +2809,15 @@ export function ChatView({
         )}
       </div>
 
-      {/* Full-Screen Chat User List & Group Builder Overlay */}
+      {/* Full-Screen Unified Directory & Group Builder Overlay */}
       {showNewPicker && (
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Chat user directory"
+          aria-label="Messaging directory"
           data-testid="chat-user-list-fullscreen"
           className="fixed inset-0 z-50 h-[100dvh] w-screen bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col overflow-hidden"
         >
-          {/* Directory Top Bar */}
           <header className="h-16 px-4 sm:px-6 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 shrink-0 bg-white dark:bg-slate-950">
             <div className="flex items-center gap-3 min-w-0">
               <button
@@ -2079,52 +2836,62 @@ export function ChatView({
               </button>
               <div className="min-w-0">
                 <h2 className="font-display text-base sm:text-lg font-bold truncate">
-                  {pickerMode === 'group' ? 'New Group Chat' : 'People Directory'}
+                  {pickerMode === 'group'
+                    ? 'New Group Chat'
+                    : isBusinessMode
+                      ? 'Business Directory'
+                      : 'People & Businesses'}
                 </h2>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                  {otherCreators.length} members · {onlineCreators.length} online now
+                  {pickerMode === 'group'
+                    ? `${otherCreators.length} members · ${onlineCreators.length} online now`
+                    : isBusinessMode
+                      ? `${directoryTargets.length} verified & active business pages`
+                      : `${directoryTargets.length} available profiles · ${onlineCreators.length} online now`}
                 </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPickerMode('direct');
-                    setGroupError(null);
-                  }}
-                  className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                    pickerMode === 'direct'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
-                  }`}
-                >
-                  Direct Message
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setPickerMode('group');
-                    setGroupError(null);
-                  }}
-                  className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
-                    pickerMode === 'group'
-                      ? 'bg-blue-600 text-white'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
-                  }`}
-                >
-                  New Group
-                </button>
-              </div>
+              {canUseGroupChatInMode(resolvedMode) && (
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPickerMode('direct');
+                      setGroupError(null);
+                    }}
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                      pickerMode === 'direct'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    Direct Message
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPickerMode('group');
+                      setGroupError(null);
+                    }}
+                    className={`min-h-[36px] px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
+                      pickerMode === 'group'
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    New Group
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={() => {
                   setShowNewPicker(false);
                   setGroupError(null);
                 }}
-                aria-label="Close user directory"
+                aria-label="Close messaging directory"
                 className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
                 <X className="w-5 h-5" aria-hidden="true" />
@@ -2132,9 +2899,46 @@ export function ChatView({
             </div>
           </header>
 
-          {/* Search & Group Name Controls */}
+          {/* Search, Sender Identity & Group Name Controls */}
           <div className="px-4 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 shrink-0">
             <div className="max-w-6xl mx-auto w-full space-y-3">
+              {pickerMode === 'direct' && senderIdentityOptions.length > 1 && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Send message as:
+                  </span>
+                  {senderIdentityOptions.map((opt) => {
+                    const isSelected = selectedSenderIdentity.id === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSelectedSenderIdentityId(opt.id)}
+                        aria-pressed={isSelected}
+                        className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'bg-blue-600 text-white border-blue-600'
+                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                        }`}
+                      >
+                        <Avatar
+                          src={opt.avatarUrl}
+                          name={opt.displayName}
+                          shape={opt.type === 'business' ? 'business' : 'circle'}
+                          size="xs"
+                        />
+                        <span>
+                          {opt.displayName}{' '}
+                          <span className="opacity-75 font-normal">
+                            (@{opt.type === 'business' ? opt.slug : opt.handle})
+                          </span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                 <div className="relative flex-1">
                   <Search
@@ -2145,38 +2949,46 @@ export function ChatView({
                     type="search"
                     value={directorySearch}
                     onChange={(e) => setDirectorySearch(e.target.value)}
-                    placeholder="Search people by name, @handle, city, or bio..."
-                    aria-label="Search chat users"
+                    placeholder={
+                      pickerMode === 'group'
+                        ? 'Search people by name, @handle, city, or bio...'
+                        : isBusinessMode
+                          ? 'Search business pages by name, @slug, or category...'
+                          : 'Search people or businesses by name, @handle, or category...'
+                    }
+                    aria-label="Search messaging directory"
                     className="w-full min-h-[46px] pl-10 pr-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600"
                   />
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setOnlineOnlyFilter(false)}
-                    aria-pressed={!onlineOnlyFilter}
-                    className={`min-h-[46px] px-4 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
-                      !onlineOnlyFilter
-                        ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-900 dark:border-white'
-                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    All ({otherCreators.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOnlineOnlyFilter(true)}
-                    aria-pressed={onlineOnlyFilter}
-                    className={`min-h-[46px] px-4 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
-                      onlineOnlyFilter
-                        ? 'bg-emerald-600 text-white border-emerald-600'
-                        : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    Online ({onlineCreators.length})
-                  </button>
-                </div>
+                {!isBusinessMode && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setOnlineOnlyFilter(false)}
+                      aria-pressed={!onlineOnlyFilter}
+                      className={`min-h-[46px] px-4 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
+                        !onlineOnlyFilter
+                          ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-900 dark:border-white'
+                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOnlineOnlyFilter(true)}
+                      aria-pressed={onlineOnlyFilter}
+                      className={`min-h-[46px] px-4 rounded-xl border text-xs font-semibold cursor-pointer transition-colors ${
+                        onlineOnlyFilter
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      Online ({onlineCreators.length})
+                    </button>
+                  </div>
+                )}
               </div>
 
               {pickerMode === 'group' && (
@@ -2213,27 +3025,26 @@ export function ChatView({
             </div>
           </div>
 
-          {/* Full-Screen Responsive User List Grid */}
+          {/* Full-Screen Responsive Directory Grid */}
           <div className="flex-1 overflow-y-auto p-4 sm:p-6">
             <div className="max-w-6xl mx-auto w-full">
-              {filteredDirectoryUsers.length === 0 ? (
-                <div className="py-16 text-center space-y-2">
-                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-                    {directorySearch.trim() || onlineOnlyFilter
-                      ? 'No matching members found.'
-                      : 'No other members available yet.'}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Try clearing your search or switching back to all members.
-                  </p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                  {filteredDirectoryUsers.map((creator) => {
-                    const online = isUserOnline(creator.uid, onlineUserIds);
-                    const selected = selectedGroupIds.includes(creator.uid);
-
-                    if (pickerMode === 'group') {
+              {pickerMode === 'group' ? (
+                filteredGroupUsers.length === 0 ? (
+                  <div className="py-16 text-center space-y-2">
+                    <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                      {directorySearch.trim() || onlineOnlyFilter
+                        ? 'No matching members found.'
+                        : 'No other members available yet.'}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Try clearing your search or switching back to all members.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                    {filteredGroupUsers.map((creator) => {
+                      const online = isUserOnline(creator.uid, onlineUserIds);
+                      const selected = selectedGroupIds.includes(creator.uid);
                       return (
                         <button
                           key={creator.uid}
@@ -2276,80 +3087,109 @@ export function ChatView({
                                 : 'border-slate-300 dark:border-slate-700'
                             }`}
                           >
-                            {selected && (
-                              <Check className="w-4 h-4" aria-hidden="true" />
-                            )}
+                            {selected && <Check className="w-4 h-4" aria-hidden="true" />}
                           </span>
                         </button>
                       );
-                    }
-
-                    return (
-                      <div
-                        key={creator.uid}
-                        className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col justify-between gap-3.5"
-                      >
-                        <div className="flex items-start gap-3 min-w-0">
-                          <Avatar
-                            src={creator.avatarUrl}
-                            name={creator.displayName}
-                            size="lg"
-                            online={online}
-                          />
-                          <div className="min-w-0 flex-1">
-                            <p className="text-sm font-bold text-slate-900 dark:text-white inline-flex items-center gap-1 max-w-full min-w-0">
-                              <span className="truncate">{creator.displayName}</span>
-                              {creator.isVerified && <VerifiedBadge size={13} />}
-                            </p>
-                            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                              @{creator.handle} ·{' '}
+                    })}
+                  </div>
+                )
+              ) : directoryTargets.length === 0 ? (
+                <div className="py-16 text-center space-y-2">
+                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                    {directorySearch.trim() || onlineOnlyFilter
+                      ? 'No matching people or businesses found.'
+                      : 'No people or businesses available yet.'}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Try clearing your search or switching back to all profiles.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                  {directoryTargets.map((target) => (
+                    <div
+                      key={target.key}
+                      className="p-4 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col justify-between gap-3.5"
+                    >
+                      <div className="flex items-start gap-3 min-w-0">
+                        <Avatar
+                          src={target.avatarUrl}
+                          name={target.displayName}
+                          shape={target.kind === 'business' ? 'business' : 'circle'}
+                          size="lg"
+                          online={target.online}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-sm font-bold text-slate-900 dark:text-white inline-flex items-center gap-1 max-w-full min-w-0">
+                            <span className="truncate">{target.displayName}</span>
+                            {target.verified && <VerifiedBadge size={13} />}
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            @{target.handle} ·{' '}
+                            {target.kind === 'business' ? (
+                              <span>{target.category || 'Business'}</span>
+                            ) : (
                               <span
                                 className={
-                                  online
+                                  target.online
                                     ? 'text-emerald-600 dark:text-emerald-400 font-medium'
                                     : ''
                                 }
                               >
-                                {online ? 'Online' : 'Offline'}
+                                {target.online ? 'Online' : 'Personal'}
                               </span>
+                            )}
+                          </p>
+                          {target.location && (
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 inline-flex items-center gap-1 mt-1 truncate max-w-full">
+                              <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
+                              <span className="truncate">{target.location}</span>
                             </p>
-                            {creator.location && (
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400 inline-flex items-center gap-1 mt-1 truncate max-w-full">
-                                <MapPin className="w-3 h-3 shrink-0" aria-hidden="true" />
-                                <span className="truncate">{creator.location}</span>
-                              </p>
-                            )}
-                            {creator.bio && (
-                              <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 mt-1.5">
-                                {creator.bio}
-                              </p>
-                            )}
-                          </div>
+                          )}
+                          {target.bio && (
+                            <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 mt-1.5">
+                              {target.bio}
+                            </p>
+                          )}
                         </div>
+                      </div>
 
-                        <div className="flex items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
-                          <button
-                            type="button"
-                            onClick={() => handlePickCreator(creator)}
-                            className="flex-1 min-h-[42px] px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
-                          >
-                            <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" />
-                            <span>Message</span>
-                          </button>
+                      <div className="flex items-center gap-2 pt-1 border-t border-slate-100 dark:border-slate-800">
+                        <button
+                          type="button"
+                          onClick={() => handleStartDirectoryTarget(target)}
+                          className="flex-1 min-h-[42px] px-3.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>Message</span>
+                        </button>
+                        {target.kind === 'business' && onOpenBusinessProfile ? (
                           <button
                             type="button"
                             onClick={() => {
                               setShowNewPicker(false);
-                              onOpenPublicProfile(creator.uid);
+                              onOpenBusinessProfile(target.business.slug);
+                            }}
+                            className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition-colors"
+                          >
+                            Storefront
+                          </button>
+                        ) : target.kind === 'personal' ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowNewPicker(false);
+                              onOpenPublicProfile(target.user.uid);
                             }}
                             className="min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition-colors"
                           >
                             Profile
                           </button>
-                        </div>
+                        ) : null}
                       </div>
-                    );
-                  })}
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -2447,7 +3287,11 @@ export function ChatView({
             </div>
 
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Reporting <strong className="text-slate-800 dark:text-slate-200">{activeThread.title}</strong> sends thread metadata to Looma trust moderators.
+              Reporting{' '}
+              <strong className="text-slate-800 dark:text-slate-200">
+                {activeThread.title}
+              </strong>{' '}
+              sends thread metadata to Looma trust moderators.
             </p>
 
             {reportFeedback && (
@@ -2507,6 +3351,92 @@ export function ChatView({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {pendingBizDelete && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="biz-delete-modal-title"
+          data-testid="biz-delete-confirm-modal"
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
+                <Trash2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                <h2
+                  id="biz-delete-modal-title"
+                  className="font-display text-base font-bold text-slate-900 dark:text-white"
+                >
+                  {pendingBizDelete.kind === 'thread'
+                    ? 'Delete Conversation?'
+                    : 'Delete Message?'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close delete dialog"
+                disabled={deletingBizAction}
+                onClick={() => setPendingBizDelete(null)}
+                className="min-h-[32px] min-w-[32px] rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {pendingBizDelete.kind === 'message' ||
+            pendingBizDelete.kind === 'personal_message' ? (
+              <div className="space-y-2">
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {pendingBizDelete.kind === 'message'
+                    ? 'This permanently deletes the message from this business conversation for all participants.'
+                    : 'This permanently deletes the message from this conversation for all participants.'}
+                </p>
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-700 dark:text-slate-300 line-clamp-3 break-words">
+                  {pendingBizDelete.kind === 'personal_message'
+                    ? formatLastMessageSnippet(pendingBizDelete.message.text)
+                    : pendingBizDelete.message.text}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                This permanently deletes the conversation with{' '}
+                <strong className="text-slate-900 dark:text-white">
+                  {activeBizPerspective?.counterpartyName ||
+                    pendingBizDelete.thread.customerName}
+                </strong>{' '}
+                and all of its messages. This action cannot be undone.
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={deletingBizAction}
+                onClick={() => setPendingBizDelete(null)}
+                className="min-h-[40px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                data-testid="biz-delete-confirm-btn"
+                disabled={deletingBizAction}
+                onClick={() => {
+                  void handleConfirmBizDelete();
+                }}
+                className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
+              >
+                {deletingBizAction
+                  ? 'Deleting...'
+                  : pendingBizDelete.kind === 'thread'
+                    ? 'Delete Conversation'
+                    : 'Delete Message'}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </section>

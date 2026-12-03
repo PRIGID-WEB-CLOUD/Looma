@@ -13,7 +13,10 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { getActiveProfileHeaders } from './activeProfileHeaders';
 import { MARKETPLACE_STUDIO_ASSETS, makeCommerceId, slugifyStoreHandle } from './marketplaceCatalogAssets';
+import { loomaClientCache } from '../utils/clientCache';
+import { sanitizeBuyerOrderErrorMessage } from '../utils/marketplaceLogic';
 import type {
   CartItem,
   CheckoutPaymentConfig,
@@ -54,6 +57,7 @@ function timestampToMs(val: unknown, fallback: number = Date.now()): number {
 async function buildAuthHeaders(extra?: Record<string, string>): Promise<HeadersInit> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    ...getActiveProfileHeaders(),
     ...(extra || {}),
   };
   try {
@@ -80,8 +84,7 @@ export async function fetchCommerceProxyStatus(): Promise<CommerceProxyStatus> {
       return {
         configured: false,
         upstreamConfigured: false,
-        defaultStoreId: null,
-        hasPublishableKey: false,
+        ssoConfigured: false,
         adminDashboardUrl: null,
       };
     }
@@ -90,8 +93,7 @@ export async function fetchCommerceProxyStatus(): Promise<CommerceProxyStatus> {
     return {
       configured: false,
       upstreamConfigured: false,
-      defaultStoreId: null,
-      hasPublishableKey: false,
+      ssoConfigured: false,
       adminDashboardUrl: null,
     };
   }
@@ -131,21 +133,32 @@ export async function fetchUpstreamAdminStats(
   }
 }
 
-export async function fetchUpstreamMarketplaceCatalog(storeIdOrSlug?: string): Promise<{
+export function invalidateCommerceCache(prefix: string = 'commerce:'): void {
+  loomaClientCache.invalidatePrefix(prefix);
+}
+
+export async function fetchUpstreamMarketplaceCatalog(
+  storeIdOrSlug?: string,
+  options?: { forceRefresh?: boolean }
+): Promise<{
   ok: boolean;
   stores?: MarketplaceStore[];
   products?: MarketplaceProduct[];
 }> {
-  try {
-    const cleanStore = (storeIdOrSlug || '').trim();
-    const productsUrl = cleanStore
-      ? `/api/marketplace/products?store=${encodeURIComponent(cleanStore)}`
-      : '/api/marketplace/products';
-    const headers = await buildAuthHeaders();
-    const [storesRes, productsRes] = await Promise.all([
-      fetch('/api/marketplace/stores', { method: 'GET', headers, cache: 'no-store' }),
-      fetch(productsUrl, { method: 'GET', headers, cache: 'no-store' }),
-    ]);
+  const cleanStore = (storeIdOrSlug || '').trim();
+  const cacheKey = `commerce:catalog:${cleanStore || 'all'}`;
+  return loomaClientCache.getOrFetch(
+    cacheKey,
+    async () => {
+      try {
+        const productsUrl = cleanStore
+          ? `/api/marketplace/products?store=${encodeURIComponent(cleanStore)}`
+          : '/api/marketplace/products';
+        const headers = await buildAuthHeaders();
+        const [storesRes, productsRes] = await Promise.all([
+          fetch('/api/marketplace/stores', { method: 'GET', headers }),
+          fetch(productsUrl, { method: 'GET', headers }),
+        ]);
 
     if (!storesRes.ok && !productsRes.ok) {
       return { ok: false };
@@ -165,7 +178,7 @@ export async function fetchUpstreamMarketplaceCatalog(storeIdOrSlug?: string): P
               ...raw,
               publishStatus: raw.isPublished === false ? 'DRAFT' : 'PUBLISHED',
               externalStoreId: raw.externalStoreId || id,
-              verified: raw.verified ?? true,
+              verified: Boolean(raw.verified),
             });
           })
           .filter((item): item is MarketplaceStore => Boolean(item));
@@ -195,14 +208,22 @@ export async function fetchUpstreamMarketplaceCatalog(storeIdOrSlug?: string): P
         .filter((item): item is MarketplaceProduct => Boolean(item));
     }
 
-    return {
-      ok: true,
-      stores: mappedStores,
-      products: mappedProducts,
-    };
-  } catch {
-    return { ok: false };
-  }
+        return {
+          ok: true,
+          stores: mappedStores,
+          products: mappedProducts,
+        };
+      } catch {
+        return { ok: false };
+      }
+    },
+    {
+      ttlMs: 45_000,
+      staleWhileRevalidateMs: 5 * 60_000,
+      persist: true,
+      forceRefresh: options?.forceRefresh,
+    }
+  );
 }
 
 export async function fetchBusinessShopProducts(input: {
@@ -276,86 +297,153 @@ export async function fetchBusinessShopProducts(input: {
     }
   }
 
-  if (collectById.size === 0) {
-    // Final fallback: fetch general marketplace products and match by storeId/storeSlug/businessProfileId/ownerUid
-    const allRes = await fetchUpstreamMarketplaceCatalog();
-    if (allRes.ok && Array.isArray(allRes.products)) {
-      const matchedStoreIds = new Set(
-        (allRes.stores || [])
-          .filter(
-            (s) =>
-              matchesBusinessStore(s) ||
-              (ownerUid && s.ownerUid === ownerUid && (allRes.stores || []).filter((st) => st.ownerUid === ownerUid).length === 1)
-          )
-          .map((s) => s.id)
-      );
-      for (const p of allRes.products) {
-        if (p.status !== 'ACTIVE') continue;
-        if (
-          matchedStoreIds.has(p.storeId) ||
-          matchesBusinessStore({
-            id: p.storeId,
-            slug: p.storeSlug,
-            businessProfileId: p.businessProfileId,
-            ownerUid: p.ownerUid,
-          })
-        ) {
-          collectById.set(p.id, p);
-        }
-      }
-    }
-  }
-
   return Array.from(collectById.values());
 }
 
 export async function fetchStoreCheckoutConfig(
-  storeId: string
+  storeId: string,
+  options?: {
+    forceRefresh?: boolean;
+    storeSlug?: string;
+    businessProfileId?: string;
+  }
 ): Promise<CheckoutPaymentConfig | null> {
   const cleanStoreId = storeId.trim();
-  if (!cleanStoreId) return null;
+  const cleanSlug = (options?.storeSlug || '').trim().toLowerCase();
+  const cleanBusinessProfileId = (options?.businessProfileId || '').trim();
+  if (!cleanStoreId && !cleanSlug && !cleanBusinessProfileId) return null;
+
+  const cacheKey = `commerce:checkout-config:${cleanStoreId || cleanBusinessProfileId || cleanSlug}`;
+  if (!options?.forceRefresh) {
+    const cached = loomaClientCache.get<CheckoutPaymentConfig>(cacheKey);
+    if (cached) return cached;
+  }
+
+  const fetchOnce = async (params: { headerStoreId?: string; querySlug?: string }) => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 10_000) : null;
+    try {
+      const url = params.querySlug
+        ? `/api/commerce/payments/checkout-config?store=${encodeURIComponent(params.querySlug)}`
+        : '/api/commerce/payments/checkout-config';
+      const headers = await buildAuthHeaders(
+        params.headerStoreId ? { 'X-Store-Id': params.headerStoreId } : undefined
+      );
+      return await fetch(url, {
+        method: 'GET',
+        headers,
+        cache: 'no-store',
+        signal: controller?.signal,
+      });
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  };
+
   try {
-    const res = await fetch('/api/commerce/payments/checkout-config', {
-      method: 'GET',
-      headers: {
-        'X-Store-Id': cleanStoreId,
-      },
-      cache: 'no-store',
-    });
-    if (!res.ok) return null;
+    let res: Response | null = null;
+    if (cleanStoreId) {
+      res = await fetchOnce({ headerStoreId: cleanStoreId });
+    }
+    if ((!res || res.status === 404) && cleanBusinessProfileId && cleanBusinessProfileId !== cleanStoreId) {
+      res = await fetchOnce({ headerStoreId: cleanBusinessProfileId });
+    }
+    if ((!res || res.status === 404) && cleanSlug) {
+      res = await fetchOnce({ querySlug: cleanSlug });
+    }
+    if (!res || !res.ok) return null;
+
     const raw = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     if (!raw || typeof raw !== 'object') return null;
 
     const rawProviders = Array.isArray(raw.activeProviders) ? raw.activeProviders : [];
     const activeProviders = rawProviders
       .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === 'object'))
-      .map((p) => {
+      .map((p): CheckoutPaymentConfig['activeProviders'][number] | null => {
         const provider = String(p.provider || '').toLowerCase();
-        if (provider !== 'stripe' && provider !== 'paystack' && provider !== 'flutterwave') {
+        if (
+          provider !== 'stripe' &&
+          provider !== 'paystack' &&
+          provider !== 'flutterwave' &&
+          provider !== 'loomapay'
+        ) {
           return null;
         }
+        const iconUrl =
+          typeof p.iconUrl === 'string' && p.iconUrl.trim()
+            ? p.iconUrl.trim()
+            : typeof p.icon_url === 'string' && p.icon_url.trim()
+              ? p.icon_url.trim()
+              : null;
+        const logoUrl =
+          typeof p.logoUrl === 'string' && p.logoUrl.trim()
+            ? p.logoUrl.trim()
+            : typeof p.logo_url === 'string' && p.logo_url.trim()
+              ? p.logo_url.trim()
+              : iconUrl;
         return {
           provider: provider as PaymentProviderId,
-          name: typeof p.name === 'string' ? p.name : provider.toUpperCase(),
+          name: typeof p.name === 'string' ? p.name : provider === 'loomapay' ? 'Looma Pay' : provider.toUpperCase(),
           publishableKey: typeof p.publishableKey === 'string' ? p.publishableKey : null,
+          iconUrl,
+          logoUrl,
           livemode: Boolean(p.livemode),
         };
       })
       .filter((p): p is CheckoutPaymentConfig['activeProviders'][number] => Boolean(p));
 
-    const activeProviderRaw = String(raw.activeProvider || activeProviders[0]?.provider || 'stripe').toLowerCase();
-    const activeProvider: PaymentProviderId =
-      activeProviderRaw === 'paystack' || activeProviderRaw === 'flutterwave'
+    const activeProviderRaw = String(raw.activeProvider || activeProviders[0]?.provider || '').toLowerCase();
+    const activeProvider: PaymentProviderId | null =
+      activeProviderRaw === 'stripe' ||
+      activeProviderRaw === 'paystack' ||
+      activeProviderRaw === 'flutterwave' ||
+      activeProviderRaw === 'loomapay'
         ? activeProviderRaw
-        : 'stripe';
+        : activeProviders[0]?.provider || null;
 
-    return {
+    const rawCod =
+      raw.codPolicy && typeof raw.codPolicy === 'object'
+        ? (raw.codPolicy as Record<string, unknown>)
+        : null;
+    const codPolicy = rawCod
+      ? {
+          enabled: rawCod.enabled !== false,
+          walletEnabled: rawCod.walletEnabled !== false,
+          maxOrderCents:
+            typeof rawCod.maxOrderCents === 'number' && Number.isFinite(rawCod.maxOrderCents)
+              ? Math.max(0, Math.round(rawCod.maxOrderCents))
+              : 50000,
+          maxPendingPerBuyer:
+            typeof rawCod.maxPendingPerBuyer === 'number' && Number.isFinite(rawCod.maxPendingPerBuyer)
+              ? Math.max(1, Math.round(rawCod.maxPendingPerBuyer))
+              : 2,
+          allowedCountries: Array.isArray(rawCod.allowedCountries)
+            ? rawCod.allowedCountries
+                .map((c) => String(c || '').trim().toUpperCase())
+                .filter((c) => /^[A-Z]{2}$/.test(c))
+            : [],
+          expiryHours:
+            typeof rawCod.expiryHours === 'number' && Number.isFinite(rawCod.expiryHours)
+              ? Math.max(1, Math.round(rawCod.expiryHours))
+              : 48,
+          requireConfirmation: rawCod.requireConfirmation !== false,
+        }
+      : undefined;
+
+    const parsedConfig: CheckoutPaymentConfig = {
       activeProvider,
       publishableKey: typeof raw.publishableKey === 'string' ? raw.publishableKey : null,
       livemode: Boolean(raw.livemode),
       activeProviders,
       currency: typeof raw.currency === 'string' ? raw.currency.toUpperCase() : 'USD',
+      ...(codPolicy ? { codPolicy } : {}),
     };
+
+    loomaClientCache.set(cacheKey, parsedConfig, {
+      ttlMs: 30_000,
+      staleWhileRevalidateMs: 60_000,
+    });
+    return parsedConfig;
   } catch {
     return null;
   }
@@ -549,6 +637,78 @@ export async function fetchPublicProductDetail(
   }
 }
 
+export interface ValidatedCommerceCoupon {
+  code: string;
+  type: 'PERCENTAGE' | 'FIXED';
+  value: number;
+  discount: number;
+  discountCents: number;
+  description?: string | null;
+}
+
+export async function validateUpstreamCoupon(input: {
+  storeId: string;
+  code: string;
+  items: Array<{ productId: string; variantId?: string; quantity: number }>;
+}): Promise<{ ok: boolean; coupon?: ValidatedCommerceCoupon; error?: string }> {
+  const cleanCode = input.code.trim().toUpperCase();
+  if (!cleanCode) {
+    return { ok: false, error: 'Enter a promo code to apply.' };
+  }
+  if (!input.items.length) {
+    return { ok: false, error: 'Add items to your bag before applying a promo code.' };
+  }
+  try {
+    const headers = await buildAuthHeaders({
+      'X-Store-Id': input.storeId,
+    });
+    const res = await fetch('/api/commerce/coupons/validate', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        code: cleanCode,
+        items: input.items.map((item) => ({
+          productId: item.productId,
+          ...(item.variantId ? { variantId: item.variantId } : {}),
+          quantity: item.quantity,
+        })),
+      }),
+    });
+    const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    if (!res.ok) {
+      return {
+        ok: false,
+        error:
+          typeof payload.error === 'string'
+            ? payload.error
+            : `Unable to validate promo code (HTTP ${res.status}).`,
+      };
+    }
+    const discount = Number(payload.discount ?? 0);
+    const discountCents =
+      typeof payload.discountCents === 'number' && Number.isFinite(payload.discountCents)
+        ? Math.max(0, Math.round(payload.discountCents))
+        : Math.max(0, Math.round(discount * 100));
+    const type = payload.type === 'PERCENTAGE' ? 'PERCENTAGE' : 'FIXED';
+    return {
+      ok: true,
+      coupon: {
+        code: typeof payload.code === 'string' ? payload.code : cleanCode,
+        type,
+        value: Number(payload.value ?? 0),
+        discount,
+        discountCents,
+        description: typeof payload.description === 'string' ? payload.description : null,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to validate promo code right now.',
+    };
+  }
+}
+
 export async function submitUpstreamProxyCheckout(input: {
   storeId: string;
   items: CartItem[];
@@ -561,33 +721,58 @@ export async function submitUpstreamProxyCheckout(input: {
   shippingState?: string;
   shippingPostalCode?: string;
   shippingCents?: number;
+  couponCode?: string;
   note: string;
   paymentMethod: PaymentMethod;
   provider?: PaymentProviderId;
   customerEmail?: string;
   currency?: string;
+  idempotencyKey?: string;
 }): Promise<{
   ok: boolean;
   checkoutUrl?: string;
   orderId?: string;
   reference?: string;
   provider?: PaymentProviderId;
+  iconUrl?: string;
+  logoUrl?: string;
   error?: string;
 }> {
   try {
+    const cleanIdempotencyKey = input.idempotencyKey?.trim();
     const headers = await buildAuthHeaders({
       'X-Store-Id': input.storeId,
+      ...(cleanIdempotencyKey ? { 'X-Idempotency-Key': cleanIdempotencyKey } : {}),
     });
     const currentOrigin =
       typeof window !== 'undefined' && window.location?.origin
         ? window.location.origin
-        : 'https://looma.app';
-    const cleanEmail =
-      (input.customerEmail || auth.currentUser?.email || '').trim() || 'buyer@looma.app';
+        : '';
+    if (!currentOrigin) {
+      return {
+        ok: false,
+        error: 'Unable to determine active checkout origin URL.',
+      };
+    }
+    const cleanName = input.shippingName.trim();
+    if (!cleanName) {
+      return {
+        ok: false,
+        error: 'Recipient full name is required.',
+      };
+    }
+    const cleanEmail = (input.customerEmail || auth.currentUser?.email || '').trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return {
+        ok: false,
+        error: 'A valid email address is required for checkout and payment receipts.',
+      };
+    }
+    const cleanPhone = input.shippingPhone.trim();
 
     const shippingAddressPayload: Record<string, string> = {
-      name: input.shippingName.trim(),
-      phone: input.shippingPhone.trim(),
+      name: cleanName,
+      phone: cleanPhone,
       address: input.shippingAddress.trim(),
       city: input.shippingCity.trim(),
     };
@@ -608,12 +793,16 @@ export async function submitUpstreamProxyCheckout(input: {
       method: 'POST',
       headers,
       body: JSON.stringify({
-        customerName: input.shippingName.trim() || 'Looma Buyer',
+        customerName: cleanName,
         customerEmail: cleanEmail,
+        ...(cleanPhone ? { customerPhone: cleanPhone } : {}),
         ...(input.provider ? { provider: input.provider } : {}),
         currency: (input.currency || input.items[0]?.currency || 'USD').toUpperCase(),
         ...(typeof input.shippingCents === 'number' && input.shippingCents >= 0
           ? { shippingCents: Math.round(input.shippingCents) }
+          : {}),
+        ...(input.couponCode?.trim()
+          ? { couponCode: input.couponCode.trim().toUpperCase() }
           : {}),
         shippingAddress: shippingAddressPayload,
         callbackUrl: `${currentOrigin}/marketplace?checkout=verify&storeId=${encodeURIComponent(input.storeId)}`,
@@ -628,14 +817,35 @@ export async function submitUpstreamProxyCheckout(input: {
     });
     const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>;
     if (!res.ok) {
+      let errorMsg = `Checkout error (HTTP ${res.status})`;
+      if (typeof payload.message === 'string' && payload.message) {
+        errorMsg = payload.message;
+      } else if (typeof payload.error === 'string' && payload.error) {
+        errorMsg = payload.error;
+      } else if (payload.error && typeof payload.error === 'object') {
+        const nested = payload.error as Record<string, unknown>;
+        if (typeof nested.message === 'string' && nested.message) {
+          errorMsg = nested.message;
+        }
+      }
+      return {
+        ok: false,
+        error: errorMsg,
+      };
+    }
+
+    if (payload.status === 'error' || payload.ok === false) {
       return {
         ok: false,
         error:
-          typeof payload.error === 'string'
-            ? payload.error
-            : `Checkout error (HTTP ${res.status})`,
+          typeof payload.message === 'string' && payload.message
+            ? payload.message
+            : typeof payload.error === 'string' && payload.error
+              ? payload.error
+              : 'Payment gateway rejected initialization request.',
       };
     }
+
     const dataObj =
       payload.data && typeof payload.data === 'object'
         ? (payload.data as Record<string, unknown>)
@@ -669,9 +879,47 @@ export async function submitUpstreamProxyCheckout(input: {
           ? payload.provider
           : undefined;
     const provider =
-      rawProvider === 'stripe' || rawProvider === 'paystack' || rawProvider === 'flutterwave'
+      rawProvider === 'stripe' ||
+      rawProvider === 'paystack' ||
+      rawProvider === 'flutterwave' ||
+      rawProvider === 'loomapay'
         ? rawProvider
         : undefined;
+
+    if (!checkoutUrl) {
+      return {
+        ok: false,
+        error:
+          typeof payload.message === 'string' && payload.message
+            ? payload.message
+            : typeof dataObj.message === 'string' && dataObj.message
+              ? dataObj.message
+              : 'Payment gateway did not return a checkout URL. Try another payment method.',
+        reference,
+        provider,
+      };
+    }
+
+    const iconUrl =
+      typeof dataObj.iconUrl === 'string' && dataObj.iconUrl.trim()
+        ? dataObj.iconUrl.trim()
+        : typeof dataObj.icon_url === 'string' && dataObj.icon_url.trim()
+          ? dataObj.icon_url.trim()
+          : typeof payload.iconUrl === 'string' && payload.iconUrl.trim()
+            ? payload.iconUrl.trim()
+            : typeof payload.icon_url === 'string' && payload.icon_url.trim()
+              ? payload.icon_url.trim()
+              : undefined;
+    const logoUrl =
+      typeof dataObj.logoUrl === 'string' && dataObj.logoUrl.trim()
+        ? dataObj.logoUrl.trim()
+        : typeof dataObj.logo_url === 'string' && dataObj.logo_url.trim()
+          ? dataObj.logo_url.trim()
+          : typeof payload.logoUrl === 'string' && payload.logoUrl.trim()
+            ? payload.logoUrl.trim()
+            : typeof payload.logo_url === 'string' && payload.logo_url.trim()
+              ? payload.logo_url.trim()
+              : iconUrl;
 
     return {
       ok: true,
@@ -684,6 +932,8 @@ export async function submitUpstreamProxyCheckout(input: {
             : undefined,
       reference,
       provider,
+      ...(iconUrl ? { iconUrl } : {}),
+      ...(logoUrl ? { logoUrl } : {}),
     };
   } catch (err) {
     return {
@@ -812,7 +1062,9 @@ export async function createUpstreamOfflineOrder(input: {
   customerName: string;
   customerEmail?: string;
   paymentMethod: 'cod' | 'wallet';
+  codConfirmed?: boolean;
   shippingCents: number;
+  couponCode?: string;
   note?: string;
   shippingAddress: {
     name: string;
@@ -825,21 +1077,38 @@ export async function createUpstreamOfflineOrder(input: {
     postalCode?: string;
   };
   items: Array<{ productId: string; variantId?: string; quantity: number }>;
+  idempotencyKey?: string;
 }): Promise<{ ok: boolean; order?: MarketplaceOrder; error?: string }> {
   if (!auth.currentUser) {
     return { ok: false, error: 'Authentication required to place an order.' };
   }
   try {
-    const headers = await buildAuthHeaders();
+    const cleanIdempotencyKey = input.idempotencyKey?.trim();
+    const headers = await buildAuthHeaders(
+      cleanIdempotencyKey ? { 'X-Idempotency-Key': cleanIdempotencyKey } : undefined
+    );
+    const cleanCustomerName = input.customerName.trim();
+    if (!cleanCustomerName) {
+      return { ok: false, error: 'Recipient full name is required.' };
+    }
+    const cleanCustomerEmail = (input.customerEmail || auth.currentUser?.email || '').trim().toLowerCase();
+    if (!cleanCustomerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanCustomerEmail)) {
+      return { ok: false, error: 'A valid email address is required to place an order.' };
+    }
     const res = await fetch('/api/marketplace/orders/offline', {
       method: 'POST',
       headers,
       body: JSON.stringify({
         storeId: input.storeId,
-        customerName: input.customerName.trim() || 'Looma Buyer',
-        ...(input.customerEmail?.trim() ? { customerEmail: input.customerEmail.trim() } : {}),
+        customerName: cleanCustomerName,
+        customerEmail: cleanCustomerEmail,
         paymentMethod: input.paymentMethod,
+        ...(typeof input.codConfirmed === 'boolean' ? { codConfirmed: input.codConfirmed } : {}),
         shippingCents: Math.max(0, Math.round(input.shippingCents)),
+        ...(input.couponCode?.trim()
+          ? { couponCode: input.couponCode.trim().toUpperCase() }
+          : {}),
+        ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
         note: (input.note || '').trim(),
         shippingAddress: input.shippingAddress,
         items: input.items,
@@ -903,6 +1172,94 @@ export async function updateUpstreamOrderStatus(
   }
 }
 
+export async function cancelUpstreamMarketplaceOrder(
+  orderId: string
+): Promise<{
+  ok: boolean;
+  order?: MarketplaceOrder;
+  routeUnavailable?: boolean;
+  error?: string;
+}> {
+  if (!auth.currentUser) {
+    return { ok: false, error: 'Authentication required.' };
+  }
+  try {
+    const headers = await buildAuthHeaders();
+    const res = await fetch(`/api/marketplace/orders/${encodeURIComponent(orderId)}/cancel`, {
+      method: 'POST',
+      headers,
+    });
+    const payload = (await res.json().catch(() => ({}))) as {
+      order?: Record<string, unknown>;
+      error?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        routeUnavailable: res.status === 404 || res.status === 405 || res.status === 501,
+        error: payload.error || `Order cancellation failed (HTTP ${res.status})`,
+      };
+    }
+    return {
+      ok: true,
+      order: payload.order ? mapUpstreamOrder(payload.order) : undefined,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to cancel upstream order.',
+    };
+  }
+}
+
+export async function deleteUpstreamMarketplaceOrder(
+  orderId: string
+): Promise<{
+  ok: boolean;
+  routeUnavailable?: boolean;
+  error?: string;
+  code?: string;
+}> {
+  if (!auth.currentUser) {
+    return { ok: false, error: 'Authentication required.' };
+  }
+  try {
+    const headers = await buildAuthHeaders();
+    const res = await fetch(`/api/marketplace/orders/${encodeURIComponent(orderId)}`, {
+      method: 'DELETE',
+      headers,
+    });
+    const payload = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      code?: string;
+    };
+    if (!res.ok) {
+      const hasStructuredApiError = Boolean(payload.error || payload.code);
+      return {
+        ok: false,
+        routeUnavailable:
+          res.status === 405 ||
+          res.status === 501 ||
+          (res.status === 404 && !hasStructuredApiError),
+        error: sanitizeBuyerOrderErrorMessage(
+          payload.error,
+          "Couldn't delete this order"
+        ),
+        code: typeof payload.code === 'string' ? payload.code : undefined,
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: sanitizeBuyerOrderErrorMessage(
+        err instanceof Error ? err.message : undefined,
+        "Couldn't delete this order"
+      ),
+    };
+  }
+}
+
 function mapUpstreamOrder(
   raw: Record<string, unknown>,
   fallbackStoreId: string = ''
@@ -931,9 +1288,11 @@ function mapUpstreamOrder(
         ? 'SHIPPED'
         : statusRaw === 'CANCELLED'
           ? 'CANCELLED'
-          : statusRaw === 'PROCESSING' || statusRaw === 'CONFIRMED' || statusRaw === 'PAID'
-            ? 'CONFIRMED'
-            : 'PENDING';
+          : statusRaw === 'REFUNDED'
+            ? 'REFUNDED'
+            : statusRaw === 'PROCESSING' || statusRaw === 'CONFIRMED' || statusRaw === 'PAID'
+              ? 'CONFIRMED'
+              : 'PENDING';
 
   const payRaw = String(raw.paymentStatus || 'PAID').toLowerCase();
   const paymentStatus: PaymentStatus =
@@ -959,8 +1318,26 @@ function mapUpstreamOrder(
         : typeof raw.customerEmail === 'string'
           ? raw.customerEmail
           : '',
+    buyerPhone:
+      typeof raw.buyerPhone === 'string'
+        ? raw.buyerPhone
+        : typeof shippingAddrObj.phone === 'string'
+          ? shippingAddrObj.phone
+          : undefined,
     storeId: typeof raw.storeId === 'string' ? raw.storeId : fallbackStoreId,
     storeName: typeof raw.storeName === 'string' ? raw.storeName : 'Storefront',
+    storeLegalName:
+      typeof raw.storeLegalName === 'string' ? raw.storeLegalName : undefined,
+    storeAddress:
+      typeof raw.storeAddress === 'string' ? raw.storeAddress : undefined,
+    storeEmail:
+      typeof raw.storeEmail === 'string' ? raw.storeEmail : undefined,
+    storePhone:
+      typeof raw.storePhone === 'string' ? raw.storePhone : undefined,
+    storeTaxId:
+      typeof raw.storeTaxId === 'string' ? raw.storeTaxId : undefined,
+    storeLogoUrl:
+      typeof raw.storeLogoUrl === 'string' ? raw.storeLogoUrl : undefined,
     storeOwnerUid: typeof raw.storeOwnerUid === 'string' ? raw.storeOwnerUid : '',
     storeBusinessProfileId:
       typeof raw.businessProfileId === 'string' ? raw.businessProfileId : undefined,
@@ -989,6 +1366,9 @@ function mapUpstreamOrder(
         priceCents: unitCents,
         quantity: qty,
         imageUrl: typeof item.imageUrl === 'string' ? item.imageUrl : '',
+        sku: typeof item.sku === 'string' ? item.sku : undefined,
+        planPeriod:
+          typeof item.planPeriod === 'string' ? item.planPeriod : undefined,
       };
     }),
     subtotalCents,
@@ -999,11 +1379,21 @@ function mapUpstreamOrder(
       raw.paymentMethod === 'cod' || raw.paymentMethod === 'wallet'
         ? raw.paymentMethod
         : 'card',
+    paymentChannel:
+      typeof raw.paymentChannel === 'string' ? raw.paymentChannel : undefined,
+    paymentLast4:
+      typeof raw.paymentLast4 === 'string' ? raw.paymentLast4 : undefined,
+    paymentBrand:
+      typeof raw.paymentBrand === 'string' ? raw.paymentBrand : undefined,
     paymentStatus,
     paymentProvider:
       typeof raw.paymentProvider === 'string' ? raw.paymentProvider : undefined,
     paymentReference:
       typeof raw.paymentReference === 'string' ? raw.paymentReference : undefined,
+    providerTransactionId:
+      typeof raw.providerTransactionId === 'string'
+        ? raw.providerTransactionId
+        : undefined,
     status,
     shippingName:
       typeof shippingAddrObj.name === 'string'
@@ -1035,6 +1425,13 @@ function mapUpstreamOrder(
       typeof shippingAddrObj.postalCode === 'string'
         ? shippingAddrObj.postalCode
         : undefined,
+    supportEmail:
+      typeof raw.supportEmail === 'string' ? raw.supportEmail : undefined,
+    supportPhone:
+      typeof raw.supportPhone === 'string' ? raw.supportPhone : undefined,
+    refundPolicy:
+      typeof raw.refundPolicy === 'string' ? raw.refundPolicy : undefined,
+    timeZone: typeof raw.timeZone === 'string' ? raw.timeZone : undefined,
     note: typeof raw.note === 'string' ? raw.note : '',
     createdAtMs: timestampToMs(raw.createdAt),
     updatedAtMs: timestampToMs(raw.updatedAt || raw.createdAt),
@@ -1046,6 +1443,7 @@ function mapStoreDoc(id: string, data: Record<string, unknown>): MarketplaceStor
     id,
     slug: typeof data.slug === 'string' ? data.slug : id,
     name: typeof data.name === 'string' ? data.name : 'Storefront',
+    legalName: typeof data.legalName === 'string' ? data.legalName : undefined,
     tagline: typeof data.tagline === 'string' ? data.tagline : '',
     ownerUid: typeof data.ownerUid === 'string' ? data.ownerUid : '',
     ownerHandle: typeof data.ownerHandle === 'string' ? data.ownerHandle : 'creator',
@@ -1080,6 +1478,16 @@ function mapStoreDoc(id: string, data: Record<string, unknown>): MarketplaceStor
       typeof data.location === 'string' && data.location.trim()
         ? data.location.trim()
         : undefined,
+    address: typeof data.address === 'string' ? data.address : undefined,
+    email: typeof data.email === 'string' ? data.email : undefined,
+    phone: typeof data.phone === 'string' ? data.phone : undefined,
+    taxId: typeof data.taxId === 'string' ? data.taxId : undefined,
+    supportEmail:
+      typeof data.supportEmail === 'string' ? data.supportEmail : undefined,
+    supportPhone:
+      typeof data.supportPhone === 'string' ? data.supportPhone : undefined,
+    refundPolicy:
+      typeof data.refundPolicy === 'string' ? data.refundPolicy : undefined,
     verified: Boolean(data.verified),
     featured: Boolean(data.featured),
     createdAtMs: timestampToMs(data.createdAt),
@@ -1144,6 +1552,9 @@ function mapProductDoc(id: string, data: Record<string, unknown>): MarketplacePr
         : 'DRAFT',
     featured: Boolean(data.featured),
     tag: typeof data.tag === 'string' ? data.tag : undefined,
+    sku: typeof data.sku === 'string' ? data.sku : undefined,
+    planPeriod:
+      typeof data.planPeriod === 'string' ? data.planPeriod : undefined,
     variants: rawVariants && rawVariants.length > 0 ? rawVariants : undefined,
     createdAtMs: timestampToMs(data.createdAt),
     updatedAtMs: timestampToMs(data.updatedAt || data.createdAt),
@@ -1157,8 +1568,26 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): MarketplaceOrde
     buyerUid: typeof data.buyerUid === 'string' ? data.buyerUid : '',
     buyerName: typeof data.buyerName === 'string' ? data.buyerName : 'Member',
     buyerEmail: typeof data.buyerEmail === 'string' ? data.buyerEmail : '',
+    buyerPhone:
+      typeof data.buyerPhone === 'string'
+        ? data.buyerPhone
+        : typeof data.shippingPhone === 'string'
+          ? data.shippingPhone
+          : undefined,
     storeId: typeof data.storeId === 'string' ? data.storeId : '',
     storeName: typeof data.storeName === 'string' ? data.storeName : 'Storefront',
+    storeLegalName:
+      typeof data.storeLegalName === 'string' ? data.storeLegalName : undefined,
+    storeAddress:
+      typeof data.storeAddress === 'string' ? data.storeAddress : undefined,
+    storeEmail:
+      typeof data.storeEmail === 'string' ? data.storeEmail : undefined,
+    storePhone:
+      typeof data.storePhone === 'string' ? data.storePhone : undefined,
+    storeTaxId:
+      typeof data.storeTaxId === 'string' ? data.storeTaxId : undefined,
+    storeLogoUrl:
+      typeof data.storeLogoUrl === 'string' ? data.storeLogoUrl : undefined,
     storeOwnerUid: typeof data.storeOwnerUid === 'string' ? data.storeOwnerUid : '',
     storeBusinessProfileId:
       typeof data.storeBusinessProfileId === 'string' ? data.storeBusinessProfileId : undefined,
@@ -1170,6 +1599,9 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): MarketplaceOrde
         priceCents: typeof item.priceCents === 'number' ? item.priceCents : 0,
         quantity: typeof item.quantity === 'number' ? item.quantity : 1,
         imageUrl: typeof item.imageUrl === 'string' ? item.imageUrl : '',
+        sku: typeof item.sku === 'string' ? item.sku : undefined,
+        planPeriod:
+          typeof item.planPeriod === 'string' ? item.planPeriod : undefined,
       };
     }),
     subtotalCents: typeof data.subtotalCents === 'number' ? data.subtotalCents : 0,
@@ -1180,15 +1612,30 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): MarketplaceOrde
       data.paymentMethod === 'card' || data.paymentMethod === 'wallet'
         ? data.paymentMethod
         : 'cod',
+    paymentChannel:
+      typeof data.paymentChannel === 'string' ? data.paymentChannel : undefined,
+    paymentLast4:
+      typeof data.paymentLast4 === 'string' ? data.paymentLast4 : undefined,
+    paymentBrand:
+      typeof data.paymentBrand === 'string' ? data.paymentBrand : undefined,
     paymentStatus:
       data.paymentStatus === 'paid' || data.paymentStatus === 'refunded'
         ? data.paymentStatus
         : 'pending',
+    paymentProvider:
+      typeof data.paymentProvider === 'string' ? data.paymentProvider : undefined,
+    paymentReference:
+      typeof data.paymentReference === 'string' ? data.paymentReference : undefined,
+    providerTransactionId:
+      typeof data.providerTransactionId === 'string'
+        ? data.providerTransactionId
+        : undefined,
     status:
       data.status === 'CONFIRMED' ||
       data.status === 'SHIPPED' ||
       data.status === 'DELIVERED' ||
-      data.status === 'CANCELLED'
+      data.status === 'CANCELLED' ||
+      data.status === 'REFUNDED'
         ? data.status
         : 'PENDING',
     shippingName: typeof data.shippingName === 'string' ? data.shippingName : '',
@@ -1203,6 +1650,13 @@ function mapOrderDoc(id: string, data: Record<string, unknown>): MarketplaceOrde
       typeof data.shippingState === 'string' ? data.shippingState : undefined,
     shippingPostalCode:
       typeof data.shippingPostalCode === 'string' ? data.shippingPostalCode : undefined,
+    supportEmail:
+      typeof data.supportEmail === 'string' ? data.supportEmail : undefined,
+    supportPhone:
+      typeof data.supportPhone === 'string' ? data.supportPhone : undefined,
+    refundPolicy:
+      typeof data.refundPolicy === 'string' ? data.refundPolicy : undefined,
+    timeZone: typeof data.timeZone === 'string' ? data.timeZone : undefined,
     note: typeof data.note === 'string' ? data.note : '',
     createdAtMs: timestampToMs(data.createdAt),
     updatedAtMs: timestampToMs(data.updatedAt),
@@ -1417,6 +1871,11 @@ export async function saveMarketplaceStoreRecord(input: {
   featured: boolean;
   isCreate: boolean;
 }): Promise<string> {
+  if (input.isCreate && !(input.businessProfileId && input.businessProfileId.trim())) {
+    throw new Error(
+      'Personal accounts cannot create a Marketplace store. Create or switch to a Business Profile first.'
+    );
+  }
   const id = (input.id || makeCommerceId('store')).trim();
   const payload: Record<string, unknown> = {
     id,
@@ -1493,6 +1952,11 @@ export async function saveMarketplaceProductRecord(input: {
   tag?: string;
   isCreate: boolean;
 }): Promise<string> {
+  if (input.isCreate && !(input.businessProfileId && input.businessProfileId.trim())) {
+    throw new Error(
+      'Personal accounts cannot list Marketplace products. Create or switch to a Business Profile first.'
+    );
+  }
   const id = (input.id || makeCommerceId('prod')).trim();
   const payload: Record<string, unknown> = {
     id,
@@ -1571,11 +2035,18 @@ export async function deleteMarketplaceProductRecord(productId: string): Promise
 }
 
 export async function createMarketplaceOrderRecord(input: {
+  orderId?: string;
   buyerUid: string;
   buyerName: string;
   buyerEmail: string;
   storeId: string;
   storeName: string;
+  storeLegalName?: string;
+  storeAddress?: string;
+  storeEmail?: string;
+  storePhone?: string;
+  storeTaxId?: string;
+  storeLogoUrl?: string;
   storeOwnerUid: string;
   storeBusinessProfileId?: string;
   items: CartItem[];
@@ -1592,7 +2063,13 @@ export async function createMarketplaceOrderRecord(input: {
   shippingPostalCode?: string;
   note: string;
 }): Promise<string> {
-  const id = makeCommerceId('ord');
+  const sanitizedProvidedId = (input.orderId || '')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, '');
+  const id =
+    sanitizedProvidedId.length >= 6 && sanitizedProvidedId.length <= 128
+      ? sanitizedProvidedId
+      : makeCommerceId('ord');
   const subtotalCents = input.items.reduce(
     (sum, item) => sum + Math.round(item.priceCents) * Math.max(1, Math.round(item.quantity)),
     0
@@ -1601,11 +2078,19 @@ export async function createMarketplaceOrderRecord(input: {
   const totalCents = subtotalCents + shippingCents;
 
   try {
+    const orderRef = doc(db, 'marketplaceOrders', id);
+    if (sanitizedProvidedId) {
+      const existingSnap = await getDoc(orderRef).catch(() => null);
+      if (existingSnap?.exists()) {
+        return id;
+      }
+    }
     const orderDoc: Record<string, unknown> = {
       id,
       buyerUid: input.buyerUid,
       buyerName: input.buyerName.trim().slice(0, 80) || 'Member',
       buyerEmail: input.buyerEmail.trim().slice(0, 200),
+      buyerPhone: input.shippingPhone.trim().slice(0, 40),
       storeId: input.storeId,
       storeName: input.storeName.trim().slice(0, 80) || 'Storefront',
       storeOwnerUid: input.storeOwnerUid,
@@ -1615,6 +2100,8 @@ export async function createMarketplaceOrderRecord(input: {
         priceCents: Math.round(item.priceCents),
         quantity: Math.max(1, Math.round(item.quantity)),
         imageUrl: item.imageUrl.slice(0, 2000),
+        ...(item.sku ? { sku: item.sku.slice(0, 80) } : {}),
+        ...(item.planPeriod ? { planPeriod: item.planPeriod.slice(0, 40) } : {}),
       })),
       subtotalCents,
       shippingCents,
@@ -1631,6 +2118,24 @@ export async function createMarketplaceOrderRecord(input: {
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
+    if (input.storeLegalName?.trim()) {
+      orderDoc.storeLegalName = input.storeLegalName.trim().slice(0, 120);
+    }
+    if (input.storeAddress?.trim()) {
+      orderDoc.storeAddress = input.storeAddress.trim().slice(0, 240);
+    }
+    if (input.storeEmail?.trim()) {
+      orderDoc.storeEmail = input.storeEmail.trim().slice(0, 120);
+    }
+    if (input.storePhone?.trim()) {
+      orderDoc.storePhone = input.storePhone.trim().slice(0, 40);
+    }
+    if (input.storeTaxId?.trim()) {
+      orderDoc.storeTaxId = input.storeTaxId.trim().slice(0, 60);
+    }
+    if (input.storeLogoUrl?.trim()) {
+      orderDoc.storeLogoUrl = input.storeLogoUrl.trim().slice(0, 2000);
+    }
     if (input.storeBusinessProfileId && input.storeBusinessProfileId.trim()) {
       orderDoc.storeBusinessProfileId = input.storeBusinessProfileId.trim().slice(0, 128);
     }
@@ -1679,6 +2184,14 @@ export async function cancelMarketplaceOrderBuyer(orderId: string): Promise<void
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `marketplaceOrders/${orderId}`);
+  }
+}
+
+export async function deleteMarketplaceOrderBuyer(orderId: string): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'marketplaceOrders', orderId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `marketplaceOrders/${orderId}`);
   }
 }
 

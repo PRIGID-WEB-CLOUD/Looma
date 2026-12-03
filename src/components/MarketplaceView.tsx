@@ -1,7 +1,16 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react';
 import {
   Armchair,
   ArrowLeft,
+  ArrowRight,
   Baby,
   Bell,
   Bookmark,
@@ -23,6 +32,7 @@ import {
   Landmark,
   Laptop,
   LayoutGrid,
+  Map as MapIcon,
   MapPin,
   MessageCircle,
   Minus,
@@ -32,9 +42,11 @@ import {
   Palette,
   PawPrint,
   Plus,
+  Receipt,
   Refrigerator,
   Search,
   Share2,
+  ShieldCheck,
   Shirt,
   ShoppingBag,
   SlidersHorizontal,
@@ -52,6 +64,11 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import marketplaceHeroImg from '../assets/images/marketplace_editorial_hero_1796004330191.jpg';
+import { ProgressiveImage } from './ProgressiveImage';
+import { ProductGridSkeletonRow } from './SkeletonScreens';
+import { computePaginationSlice } from '../utils/performanceLogic';
+import { prefetchImageAsset, prefetchRouteTarget } from '../utils/routePrefetch';
 import type { BusinessProfile } from '../types/business';
 import type { ChatThread, UserProfile } from '../types/social';
 import type {
@@ -67,12 +84,16 @@ import type {
   PaymentMethod,
   PaymentProviderId,
   PaymentStatus,
+  PendingPaymentVerification,
 } from '../types/marketplace';
 import {
   cancelMarketplaceOrderBuyer,
+  cancelUpstreamMarketplaceOrder,
   createMarketplaceOrderRecord,
   createUpstreamOfflineOrder,
+  deleteMarketplaceOrderBuyer,
   deleteMarketplaceProductRecord,
+  deleteUpstreamMarketplaceOrder,
   fetchCommerceProxyStatus,
   fetchStoreCheckoutConfig,
   fetchUpstreamBuyerOrders,
@@ -85,7 +106,9 @@ import {
   subscribeSellerMarketplaceOrders,
   updateSellerMarketplaceOrderStatus,
   updateUpstreamOrderStatus,
+  validateUpstreamCoupon,
   verifyUpstreamProxyPayment,
+  type ValidatedCommerceCoupon,
 } from '../services/commerce';
 import { formatCurrencyCents } from '../services/marketplaceCatalogAssets';
 import { COUNTRY_OPTIONS, resolveCountryOption } from '../utils/countries';
@@ -94,23 +117,56 @@ import {
   MARKETPLACE_INBOX_FILTERS,
   RADIUS_OPTIONS_KM,
   TOP_MARKETPLACE_CATEGORIES,
+  addProductToMarketplaceBag,
+  applyBuyerOrderCancelled,
+  buildSingleProductBuyNowBag,
   calculateMarketplaceShippingCents,
+  canBuyerCancelOrder,
+  canBuyerDeleteOrder,
+  computeMarketplaceCheckoutTotalCents,
+  computeMarketplaceCouponDiscountCents,
+  createCheckoutAttemptKey,
   filterMarketplaceProducts,
+  filterVisibleBuyerOrders,
   formatListingTimestamp,
+  getBagQuantityMap,
   getSuggestedStorefronts,
+  isPaidOnlineOrderRequiringRefund,
   mergeMarketplaceOrders,
   mergeMarketplaceProducts,
   mergeMarketplaceStores,
+  readLocalPreviewOrders,
+  removeMarketplaceOrderById,
   removeRecentSearch,
   resolveListingImages,
   resolveMarketplaceInboxEntries,
   resolveSellerSummary,
+  sanitizeBuyerOrderErrorMessage,
+  saveLocalPreviewOrder,
+  selectHeroShowcaseProducts,
   toggleStringListItem,
   upsertRecentSearch,
+  writeLocalPreviewOrders,
   type CategoryIconKey,
   type ResolvedMarketplaceSeller,
   type TrackedMarketplaceThreadHint,
 } from '../utils/marketplaceLogic';
+import {
+  clearPendingVerification,
+  loadPendingVerification,
+  savePendingVerification,
+  shouldFallbackToLegacyFirestoreStore,
+} from '../utils/paymentHardeningLogic';
+import {
+  MarketplaceCheckoutView,
+  type ConfirmedCheckoutOrderSummary,
+} from './MarketplaceCheckoutView';
+import { OrderReceiptModal } from './OrderReceiptModal';
+import {
+  LoomaMapsProvider,
+  MarketplaceMapExplorer,
+  PlacesAddressAutocompleteInput,
+} from './MarketplaceMaps';
 import { VerifiedBadge } from './VerifiedBadge';
 
 interface MarketplaceViewProps {
@@ -122,11 +178,19 @@ interface MarketplaceViewProps {
   isAuthorized?: boolean;
   isFirebaseBacked: boolean;
   initialStoreSlug?: string | null;
+  initialView?: MarketplaceSubView | null;
+  initialCatalogMode?: 'grid' | 'map';
   marketplaceEnabled?: boolean;
   onMessageSeller: (
     sellerUid: string,
     initialMessage?: string,
-    listingContext?: { id: string; title: string; priceFormatted: string }
+    listingContext?: {
+      id: string;
+      title: string;
+      priceFormatted: string;
+      storeName?: string;
+      storeSlug?: string;
+    }
   ) => Promise<void> | void;
   allBusinesses?: BusinessProfile[];
   onMessageBusiness?: (
@@ -149,6 +213,8 @@ interface MarketplaceViewProps {
   onOpenBusinessProfile?: (slug: string, tab?: 'posts' | 'shop' | 'team') => void;
   onOpenProductDetail?: (productId: string) => void;
   onRequireAuth?: () => void;
+  canUseBusinessSellerTools?: boolean;
+  manageableBusinessIds?: string[];
 }
 
 const PENDING_COMMERCE_CHECKOUT_KEY = 'looma_pending_commerce_checkout_v1';
@@ -161,7 +227,8 @@ type MarketplaceSubView =
   | 'detail'
   | 'seller'
   | 'account'
-  | 'orders';
+  | 'orders'
+  | 'checkout';
 
 function CategoryIcon({
   iconKey,
@@ -268,57 +335,178 @@ function AvatarFallback({
   );
 }
 
+const MARKETPLACE_PAGE_SIZE = 12;
+
 function ProductSquareTile({
   product,
   onSelect,
+  onQuickAdd,
+  bagQuantity = 0,
+  isSaved = false,
+  onToggleSave,
+  priority = false,
 }: {
   product: MarketplaceProduct;
   onSelect: (prod: MarketplaceProduct) => void;
+  onQuickAdd?: (prod: MarketplaceProduct) => void;
+  bagQuantity?: number;
+  isSaved?: boolean;
+  onToggleSave?: (prod: MarketplaceProduct) => void;
+  priority?: boolean;
 }) {
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    setFailed(false);
-  }, [product.imageUrl]);
-
   const formattedPrice = formatCurrencyCents(product.priceCents, product.currency);
+  const hasCompareAt =
+    typeof product.compareAtPriceCents === 'number' &&
+    product.compareAtPriceCents > product.priceCents;
+
+  const handlePrefetchProduct = () => {
+    prefetchRouteTarget('product-detail');
+    if (product.imageUrl) {
+      prefetchImageAsset(product.imageUrl);
+    }
+  };
+
+  const tileFallback = (
+    <div className="w-full h-full flex flex-col items-center justify-center gap-2 p-4 text-center bg-gradient-to-br from-slate-100 to-slate-200/70 dark:from-slate-900 dark:to-slate-800/80">
+      <ShoppingBag
+        className="w-7 h-7 text-slate-400 dark:text-slate-500"
+        aria-hidden="true"
+      />
+      <span className="text-xs font-medium text-slate-500 dark:text-slate-400 line-clamp-2">
+        {product.title}
+      </span>
+    </div>
+  );
 
   return (
-    <button
-      type="button"
-      onClick={() => onSelect(product)}
-      className="group text-left focus:outline-none cursor-pointer w-full"
+    <article
+      data-testid="marketplace-product-tile"
+      onMouseEnter={handlePrefetchProduct}
+      onFocus={handlePrefetchProduct}
+      className="group flex flex-col transition-transform duration-200 ease-out hover:-translate-y-0.5"
     >
-      <div className="relative aspect-square w-full overflow-hidden rounded-lg bg-slate-100 dark:bg-slate-900">
-        {product.imageUrl && !failed ? (
-          <img
-            src={product.imageUrl}
+      <div className="relative aspect-[4/5] w-full overflow-hidden rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800/80">
+        <button
+          type="button"
+          onClick={() => onSelect(product)}
+          aria-label={`View ${product.title}`}
+          className="w-full h-full block text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 cursor-pointer"
+        >
+          <ProgressiveImage
+            src={product.imageUrl || ''}
             alt={product.title}
-            referrerPolicy="no-referrer"
-            onError={() => setFailed(true)}
-            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+            priority={priority}
+            fallback={tileFallback}
+            className="w-full h-full object-cover transition-transform duration-300 ease-out group-hover:scale-[1.03]"
+            containerClassName="relative w-full h-full overflow-hidden bg-slate-100 dark:bg-slate-900"
           />
-        ) : (
-          <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 p-3 text-center">
-            <ShoppingBag className="w-7 h-7 text-slate-400 dark:text-slate-500" aria-hidden="true" />
-            <span className="text-xs text-slate-500 dark:text-slate-400 line-clamp-1">
-              {product.title}
-            </span>
+          {product.stock === 0 && (
+            <div className="absolute inset-0 bg-slate-950/55 flex items-center justify-center">
+              <span className="text-xs font-semibold text-white tracking-wide">
+                Sold out
+              </span>
+            </div>
+          )}
+        </button>
+
+        {bagQuantity > 0 && (
+          <div
+            data-testid="product-in-bag-badge"
+            className="pointer-events-none absolute top-2.5 left-2.5 inline-flex items-center gap-1 rounded-lg bg-emerald-600/95 px-2.5 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur-sm"
+          >
+            <Check className="w-3 h-3 shrink-0" aria-hidden="true" />
+            <span>{bagQuantity > 1 ? `In bag · ${bagQuantity}` : 'In bag'}</span>
           </div>
         )}
-        {product.stock === 0 && (
-          <div className="absolute inset-0 bg-slate-950/55 flex items-center justify-center">
-            <span className="text-xs font-semibold text-white tracking-wide uppercase">
-              Sold Out
-            </span>
-          </div>
+
+        {onToggleSave && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleSave(product);
+            }}
+            aria-label={isSaved ? `Remove ${product.title} from saved` : `Save ${product.title}`}
+            className={`absolute top-2.5 right-2.5 w-9 h-9 rounded-full flex items-center justify-center transition-all duration-150 cursor-pointer backdrop-blur-sm ${
+              isSaved
+                ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900 opacity-100 shadow-xs'
+                : 'bg-white/90 dark:bg-slate-950/85 text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-slate-900 opacity-90 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100 shadow-xs'
+            }`}
+          >
+            <Bookmark
+              className={`w-4 h-4 ${isSaved ? 'fill-current' : ''}`}
+              aria-hidden="true"
+            />
+          </button>
+        )}
+
+        {onQuickAdd && product.stock > 0 && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onQuickAdd(product);
+            }}
+            aria-label={
+              bagQuantity > 0
+                ? `${product.title} is in bag (${bagQuantity}). Add one more`
+                : `Quick add ${product.title} to bag`
+            }
+            className={`absolute bottom-2.5 left-2.5 right-2.5 min-h-[38px] px-3 rounded-lg text-xs font-semibold backdrop-blur-sm flex items-center justify-center gap-1.5 transition-all duration-200 cursor-pointer shadow-sm ${
+              bagQuantity > 0
+                ? 'bg-emerald-600/95 hover:bg-emerald-700 text-white opacity-100 translate-y-0'
+                : 'bg-slate-950/90 hover:bg-slate-950 dark:bg-white/95 dark:hover:bg-white text-white dark:text-slate-950 opacity-95 sm:opacity-0 sm:translate-y-1 sm:group-hover:opacity-100 sm:group-hover:translate-y-0 focus-visible:opacity-100 focus-visible:translate-y-0'
+            }`}
+          >
+            {bagQuantity > 0 ? (
+              <>
+                <Check className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>In bag ({bagQuantity}) · Add +1</span>
+              </>
+            ) : (
+              <>
+                <Plus className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Add to bag</span>
+              </>
+            )}
+          </button>
         )}
       </div>
-      <p className="mt-1.5 text-[13px] sm:text-sm leading-snug text-slate-900 dark:text-white truncate">
-        <span className="font-semibold tabular-nums">{formattedPrice}</span>
-        <span className="mx-1 text-slate-400">·</span>
-        <span className="font-medium">{product.title}</span>
-      </p>
-    </button>
+
+      <button
+        type="button"
+        onClick={() => onSelect(product)}
+        className="mt-3 text-left space-y-1 focus:outline-none cursor-pointer"
+      >
+        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+          <span>{product.storeName}</span>
+          {product.category && (
+            <>
+              <span className="mx-1.5" aria-hidden="true">·</span>
+              <span>{product.category}</span>
+            </>
+          )}
+        </p>
+        <h3 className="text-[15px] font-semibold text-slate-900 dark:text-white leading-snug truncate group-hover:text-blue-600 dark:group-hover:text-blue-400 transition-colors">
+          {product.title}
+        </h3>
+        <div className="pt-0.5 flex items-baseline gap-2 tabular-nums">
+          <span className="text-[15px] font-bold text-slate-900 dark:text-white">
+            {formattedPrice}
+          </span>
+          {hasCompareAt && (
+            <span className="text-xs text-slate-400 dark:text-slate-500 line-through">
+              {formatCurrencyCents(product.compareAtPriceCents as number, product.currency)}
+            </span>
+          )}
+          {product.stock > 0 && product.stock <= 5 && (
+            <span className="ml-auto text-[11px] font-medium text-amber-700 dark:text-amber-400">
+              {product.stock} left
+            </span>
+          )}
+        </div>
+      </button>
+    </article>
   );
 }
 
@@ -499,11 +687,15 @@ function LocationRadiusMapCard({
 function QuickMessageCard({
   sellerName,
   isSelf,
+  isAuthorized = true,
+  onRequireAuth,
   onSend,
   onOpenInbox,
 }: {
   sellerName: string;
   isSelf: boolean;
+  isAuthorized?: boolean;
+  onRequireAuth?: () => void;
   onSend: (message: string) => Promise<void>;
   onOpenInbox: () => void;
 }) {
@@ -527,6 +719,10 @@ function QuickMessageCard({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (!isAuthorized) {
+      onRequireAuth?.();
+      return;
+    }
     if (!draft.trim() || sending) return;
     setSending(true);
     setError(null);
@@ -608,6 +804,8 @@ export function MarketplaceView({
   isAuthorized = true,
   isFirebaseBacked,
   initialStoreSlug = null,
+  initialView = null,
+  initialCatalogMode = 'grid',
   marketplaceEnabled = true,
   onMessageSeller,
   allBusinesses = [],
@@ -619,14 +817,19 @@ export function MarketplaceView({
   onOpenBusinessProfile,
   onOpenProductDetail,
   onRequireAuth,
+  canUseBusinessSellerTools = false,
+  manageableBusinessIds = [],
 }: MarketplaceViewProps) {
   const uidKey = profile.uid || 'guest';
   const bagStorageKey = `looma_marketplace_bag_v2_${uidKey}`;
   const prefsStorageKey = `looma_marketplace_prefs_v2_${uidKey}`;
   const inboxHintsStorageKey = `looma_marketplace_inbox_hints_v1_${uidKey}`;
+  const cancelledOrdersStorageKey = `looma_marketplace_cancelled_orders_v1_${uidKey}`;
+  const deletedOrdersStorageKey = `looma_marketplace_deleted_orders_v1_${uidKey}`;
 
-  const [subView, setSubView] = useState<MarketplaceSubView>('home');
+  const [subView, setSubView] = useState<MarketplaceSubView>(initialView || 'home');
   const [viewHistory, setViewHistory] = useState<MarketplaceSubView[]>([]);
+  const [catalogViewMode, setCatalogViewMode] = useState<'grid' | 'map'>(initialCatalogMode);
 
   const [proxyStatus, setProxyStatus] = useState<CommerceProxyStatus | null>(null);
   const [upstreamStores, setUpstreamStores] = useState<MarketplaceStore[]>([]);
@@ -636,10 +839,46 @@ export function MarketplaceView({
   const [upstreamOrders, setUpstreamOrders] = useState<MarketplaceOrder[]>([]);
   const [upstreamSellerOrders, setUpstreamSellerOrders] = useState<MarketplaceOrder[]>([]);
   const [firestoreOrders, setFirestoreOrders] = useState<MarketplaceOrder[]>([]);
+  const [localPreviewOrders, setLocalPreviewOrders] = useState<MarketplaceOrder[]>(() =>
+    readLocalPreviewOrders(profile.uid)
+  );
   const [sellerOrders, setSellerOrders] = useState<MarketplaceOrder[]>([]);
+  const [persistedCancelledOrderIds, setPersistedCancelledOrderIds] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(cancelledOrdersStorageKey);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  const [persistedDeletedOrderIds, setPersistedDeletedOrderIds] = useState<string[]>(() => {
+    try {
+      const raw = window.localStorage.getItem(deletedOrdersStorageKey);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  const [pendingOrderAction, setPendingOrderAction] = useState<{
+    type: 'cancel' | 'delete';
+    order: MarketplaceOrder;
+  } | null>(null);
+  const [orderActionSubmittingId, setOrderActionSubmittingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const verifiedPaymentRefsRef = useRef<Set<string>>(new Set());
+  const submitOrderInFlightRef = useRef(false);
+  const checkoutAttemptKeyRef = useRef<string>(createCheckoutAttemptKey('ord'));
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const stores = useMemo(
     () => mergeMarketplaceStores(upstreamStores, firestoreStores),
@@ -650,8 +889,24 @@ export function MarketplaceView({
     [upstreamProducts, firestoreProducts]
   );
   const orders = useMemo(
-    () => mergeMarketplaceOrders(upstreamOrders, firestoreOrders),
-    [upstreamOrders, firestoreOrders]
+    () =>
+      filterVisibleBuyerOrders(
+        mergeMarketplaceOrders(
+          upstreamOrders,
+          mergeMarketplaceOrders(localPreviewOrders, firestoreOrders)
+        ),
+        {
+          cancelledOrderIds: persistedCancelledOrderIds,
+          deletedOrderIds: persistedDeletedOrderIds,
+        }
+      ),
+    [
+      upstreamOrders,
+      localPreviewOrders,
+      firestoreOrders,
+      persistedCancelledOrderIds,
+      persistedDeletedOrderIds,
+    ]
   );
   const mergedSellerOrders = useMemo(
     () => mergeMarketplaceOrders(upstreamSellerOrders, sellerOrders),
@@ -666,7 +921,14 @@ export function MarketplaceView({
   }, [stores]);
 
   // Marketplace Inbox state
-  const [inboxRole, setInboxRole] = useState<MarketplaceInboxRole>('selling');
+  const [inboxRole, setInboxRole] = useState<MarketplaceInboxRole>(
+    canUseBusinessSellerTools ? 'selling' : 'buying'
+  );
+  useEffect(() => {
+    if (!canUseBusinessSellerTools && inboxRole === 'selling') {
+      setInboxRole('buying');
+    }
+  }, [canUseBusinessSellerTools, inboxRole]);
   const [inboxFilter, setInboxFilter] = useState<MarketplaceInboxFilter>('all');
   const [updatingInboxOrderId, setUpdatingInboxOrderId] = useState<string | null>(null);
   const [inboxThreadHints, setInboxThreadHints] = useState<TrackedMarketplaceThreadHint[]>(() => {
@@ -788,25 +1050,45 @@ export function MarketplaceView({
       return [];
     }
   });
-  const [shippingName, setShippingName] = useState(profile.displayName || '');
+  const [shippingName, setShippingName] = useState(
+    isAuthorized ? profile.displayName || '' : ''
+  );
+  const [checkoutEmail, setCheckoutEmail] = useState(accountEmail || '');
+  const checkoutEmailTouchedRef = useRef(false);
+  useEffect(() => {
+    if (!checkoutEmailTouchedRef.current && accountEmail) {
+      setCheckoutEmail(accountEmail);
+    }
+  }, [accountEmail]);
   const [shippingPhone, setShippingPhone] = useState('');
   const [shippingAddress, setShippingAddress] = useState('');
-  const [shippingCity, setShippingCity] = useState(profile.location || '');
+  const [shippingCity, setShippingCity] = useState(
+    isAuthorized ? profile.location || '' : ''
+  );
   const [shippingCountry, setShippingCountry] = useState('GH');
   const [shippingState, setShippingState] = useState('');
   const [shippingPostalCode, setShippingPostalCode] = useState('');
   const [orderNote, setOrderNote] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('cod');
   const [checkoutConfig, setCheckoutConfig] = useState<CheckoutPaymentConfig | null>(null);
+  const [checkoutConfigLoading, setCheckoutConfigLoading] = useState(false);
+  const [checkoutConfigError, setCheckoutConfigError] = useState<string | null>(null);
+  const [checkoutConfigReloadSeq, setCheckoutConfigReloadSeq] = useState(0);
   const [selectedProvider, setSelectedProvider] = useState<PaymentProviderId | undefined>(undefined);
   const [submittingOrder, setSubmittingOrder] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
-  const [confirmedOrder, setConfirmedOrder] = useState<{
-    id: string;
-    totalCents: number;
-    currency: string;
-    storeName: string;
-  } | null>(null);
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<ValidatedCommerceCoupon | null>(null);
+  const [couponValidating, setCouponValidating] = useState(false);
+  const [couponError, setCouponError] = useState<string | null>(null);
+  const [confirmedOrder, setConfirmedOrder] = useState<ConfirmedCheckoutOrderSummary | null>(null);
+  const [codConfirmed, setCodConfirmed] = useState(false);
+  const [receiptOrder, setReceiptOrder] = useState<MarketplaceOrder | null>(null);
+  const [pendingVerification, setPendingVerification] =
+    useState<PendingPaymentVerification | null>(() =>
+      loadPendingVerification(PENDING_COMMERCE_CHECKOUT_KEY)
+    );
+  const [retryingVerification, setRetryingVerification] = useState(false);
 
   // Persist prefs & bag
   useEffect(() => {
@@ -875,7 +1157,9 @@ export function MarketplaceView({
       if (!active) return;
       setProxyStatus(status);
       if (status.upstreamConfigured) {
-        setPaymentMethod('card');
+        if (isFirebaseBacked) {
+          setPaymentMethod('card');
+        }
         void fetchUpstreamMarketplaceCatalog().then((res) => {
           if (!active || !res.ok) return;
           if (res.stores) setUpstreamStores(res.stores);
@@ -890,7 +1174,11 @@ export function MarketplaceView({
   }, []);
 
   useEffect(() => {
-    if (!proxyStatus?.upstreamConfigured || !isAuthorized) {
+    setLocalPreviewOrders(readLocalPreviewOrders(profile.uid));
+  }, [profile.uid]);
+
+  useEffect(() => {
+    if (!isFirebaseBacked || !proxyStatus?.upstreamConfigured || !isAuthorized) {
       setUpstreamOrders([]);
       setUpstreamSellerOrders([]);
       return;
@@ -898,7 +1186,7 @@ export function MarketplaceView({
     let active = true;
     void Promise.all([
       fetchUpstreamBuyerOrders(),
-      fetchUpstreamSellerOrders(),
+      canUseBusinessSellerTools ? fetchUpstreamSellerOrders() : Promise.resolve([]),
     ]).then(([fetchedOrders, fetchedSellerOrders]) => {
       if (!active) return;
       setUpstreamOrders(fetchedOrders);
@@ -907,7 +1195,13 @@ export function MarketplaceView({
     return () => {
       active = false;
     };
-  }, [proxyStatus?.upstreamConfigured, isAuthorized, profile.uid]);
+  }, [
+    isFirebaseBacked,
+    proxyStatus?.upstreamConfigured,
+    isAuthorized,
+    profile.uid,
+    canUseBusinessSellerTools,
+  ]);
 
   // Verify returning payment redirect (?checkout=verify&reference=...)
   useEffect(() => {
@@ -942,27 +1236,16 @@ export function MarketplaceView({
     const targetStoreId =
       params.get('storeId') ||
       pendingCtx.storeId ||
-      proxyStatus?.defaultStoreId ||
       bagItems[0]?.storeId ||
       '';
-    if (!targetStoreId && proxyStatus === null) {
-      // Wait for proxyStatus load to provide defaultStoreId fallback
-      return;
-    }
 
     verifiedPaymentRefsRef.current.add(reference);
-    let active = true;
     void verifyUpstreamProxyPayment({
       storeId: targetStoreId,
       reference,
       queryParams,
     }).then((result) => {
-      if (!active) return;
-      try {
-        window.sessionStorage.removeItem(PENDING_COMMERCE_CHECKOUT_KEY);
-      } catch {
-        // ignore
-      }
+      if (!isMountedRef.current) return;
       const nextUrl = new URL(window.location.href);
       for (const key of ['checkout', 'reference', 'trxref', 'tx_ref', 'transaction_id', 'session_id', 'provider', 'status', 'storeId']) {
         nextUrl.searchParams.delete(key);
@@ -970,63 +1253,209 @@ export function MarketplaceView({
       window.history.replaceState({}, '', `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`);
 
       if (result.ok && result.order) {
+        clearPendingVerification(PENDING_COMMERCE_CHECKOUT_KEY);
+        setPendingVerification(null);
         const verifiedOrder = result.order;
         setUpstreamOrders((prev) => mergeMarketplaceOrders([verifiedOrder, ...prev], []));
         if (pendingCtx.clearBag !== false) {
           setBagItems([]);
         }
+        checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
         setConfirmedOrder({
           id: verifiedOrder.id,
           totalCents: verifiedOrder.totalCents,
           currency: verifiedOrder.currency,
           storeName: pendingCtx.storeName || verifiedOrder.storeName,
+          paymentMethod: 'card',
+          paymentReference: verifiedOrder.paymentReference || reference,
+          fullOrder: verifiedOrder,
         });
         setCheckoutError(null);
-        setBagOpen(true);
+        setBagOpen(false);
+        setSubView('checkout');
         setToastNotice('Payment verified and order confirmed.');
       } else {
-        setCheckoutError(result.error || 'Could not confirm payment. Please contact support or retry.');
-        setBagOpen(true);
+        const failedPayload: PendingPaymentVerification = {
+          reference,
+          storeId: targetStoreId,
+          storeName: pendingCtx.storeName,
+          queryParams,
+          lastError:
+            result.error || 'Could not confirm payment yet. Please retry verification before paying again.',
+          failedAtMs: Date.now(),
+          attempts: 1,
+        };
+        savePendingVerification(PENDING_COMMERCE_CHECKOUT_KEY, failedPayload);
+        setPendingVerification(failedPayload);
+        setCheckoutError(null);
+        setBagOpen(false);
+        setSubView('checkout');
       }
     });
-
-    return () => {
-      active = false;
-    };
   }, [proxyStatus]);
+
+  const handleRetryVerification = async () => {
+    if (!pendingVerification || retryingVerification) return;
+    setRetryingVerification(true);
+    try {
+      const result = await verifyUpstreamProxyPayment({
+        storeId: pendingVerification.storeId,
+        reference: pendingVerification.reference,
+        queryParams: pendingVerification.queryParams,
+      });
+      if (!isMountedRef.current) return;
+      if (result.ok && result.order) {
+        clearPendingVerification(PENDING_COMMERCE_CHECKOUT_KEY);
+        setPendingVerification(null);
+        const verifiedOrder = result.order;
+        setUpstreamOrders((prev) => mergeMarketplaceOrders([verifiedOrder, ...prev], []));
+        setBagItems([]);
+        checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
+        setConfirmedOrder({
+          id: verifiedOrder.id,
+          totalCents: verifiedOrder.totalCents,
+          currency: verifiedOrder.currency,
+          storeName: pendingVerification.storeName || verifiedOrder.storeName,
+          paymentMethod: 'card',
+          paymentReference: verifiedOrder.paymentReference || pendingVerification.reference,
+          fullOrder: verifiedOrder,
+        });
+        setCheckoutError(null);
+        setToastNotice('Payment verified and order confirmed.');
+      } else {
+        const updated: PendingPaymentVerification = {
+          ...pendingVerification,
+          lastError:
+            result.error || 'Still waiting on gateway confirmation. Please retry in a moment.',
+          failedAtMs: Date.now(),
+          attempts: (pendingVerification.attempts || 1) + 1,
+        };
+        savePendingVerification(PENDING_COMMERCE_CHECKOUT_KEY, updated);
+        setPendingVerification(updated);
+      }
+    } finally {
+      if (isMountedRef.current) setRetryingVerification(false);
+    }
+  };
+
+  const handleDismissVerification = () => {
+    clearPendingVerification(PENDING_COMMERCE_CHECKOUT_KEY);
+    setPendingVerification(null);
+  };
 
   // Fetch per-store gateway capabilities whenever the active checkout store changes
   const activeBagStore = useMemo(() => {
-    const firstStoreId = bagItems[0]?.storeId;
-    if (!firstStoreId) return null;
-    return stores.find((s) => s.id === firstStoreId) || null;
-  }, [bagItems, stores]);
+    const firstItem = bagItems[0];
+    if (!firstItem) return null;
+    const firstStoreId = (firstItem.storeId || '').trim();
+    const directMatch = stores.find(
+      (s) => s.id === firstStoreId || s.externalStoreId === firstStoreId
+    );
+    if (directMatch?.externalStoreId) return directMatch;
+
+    const matchProduct = products.find((p) => p.id === firstItem.productId);
+    const bpId = (directMatch?.businessProfileId || matchProduct?.businessProfileId || '').trim();
+    const slug = (directMatch?.slug || matchProduct?.storeSlug || '').trim().toLowerCase();
+    const normalizedName = (directMatch?.name || firstItem.storeName || '').trim().toLowerCase();
+
+    const upstreamMatch =
+      (bpId &&
+        upstreamStores.find(
+          (s) => (s.businessProfileId || '').trim() === bpId
+        )) ||
+      (slug &&
+        upstreamStores.find(
+          (s) => (s.slug || '').trim().toLowerCase() === slug
+        )) ||
+      (normalizedName &&
+        upstreamStores.find(
+          (s) => (s.name || '').trim().toLowerCase() === normalizedName
+        )) ||
+      null;
+
+    if (upstreamMatch) return upstreamMatch;
+    return directMatch || null;
+  }, [bagItems, stores, upstreamStores, products]);
+
+  const activeCheckoutStoreId = useMemo(() => {
+    const rawId = activeBagStore?.externalStoreId || activeBagStore?.id || bagItems[0]?.storeId || '';
+    return rawId.trim();
+  }, [activeBagStore?.externalStoreId, activeBagStore?.id, bagItems]);
+
+  const activeCheckoutStoreSlug = useMemo(() => {
+    const matchProduct = bagItems[0]
+      ? products.find((p) => p.id === bagItems[0].productId)
+      : undefined;
+    return (activeBagStore?.slug || matchProduct?.storeSlug || '').trim();
+  }, [activeBagStore?.slug, bagItems, products]);
+
+  const activeCheckoutBusinessProfileId = useMemo(() => {
+    const matchProduct = bagItems[0]
+      ? products.find((p) => p.id === bagItems[0].productId)
+      : undefined;
+    return (activeBagStore?.businessProfileId || matchProduct?.businessProfileId || '').trim();
+  }, [activeBagStore?.businessProfileId, bagItems, products]);
 
   useEffect(() => {
-    if (!proxyStatus?.upstreamConfigured || !activeBagStore) {
+    if (
+      !proxyStatus?.upstreamConfigured ||
+      (!activeCheckoutStoreId && !activeCheckoutStoreSlug && !activeCheckoutBusinessProfileId)
+    ) {
       setCheckoutConfig(null);
+      setCheckoutConfigLoading(false);
+      setCheckoutConfigError(null);
       setSelectedProvider(undefined);
       return;
     }
     let active = true;
-    const targetStoreId = activeBagStore.externalStoreId || activeBagStore.id;
-    void fetchStoreCheckoutConfig(targetStoreId).then((cfg) => {
-      if (!active) return;
-      setCheckoutConfig(cfg);
-      if (cfg && cfg.activeProviders.length > 0) {
-        setSelectedProvider((prev) =>
-          prev && cfg.activeProviders.some((p) => p.provider === prev)
-            ? prev
-            : cfg.activeProvider
+    setCheckoutConfigLoading(true);
+    setCheckoutConfigError(null);
+    void fetchStoreCheckoutConfig(activeCheckoutStoreId, {
+      forceRefresh: checkoutConfigReloadSeq > 0,
+      storeSlug: activeCheckoutStoreSlug || undefined,
+      businessProfileId: activeCheckoutBusinessProfileId || undefined,
+    })
+      .then((cfg) => {
+        if (!active) return;
+        setCheckoutConfig(cfg);
+        setCheckoutConfigLoading(false);
+        if (!cfg) {
+          setCheckoutConfigError(
+            'Could not load active payment gateways for this storefront. Tap Retry or choose another payment method.'
+          );
+          setSelectedProvider(undefined);
+          return;
+        }
+        if (cfg.activeProviders.length > 0) {
+          const nextProvider = cfg.activeProvider || cfg.activeProviders[0].provider;
+          setSelectedProvider((prev) =>
+            prev && cfg.activeProviders.some((p) => p.provider === prev)
+              ? prev
+              : nextProvider
+          );
+        } else {
+          setSelectedProvider(undefined);
+        }
+      })
+      .catch(() => {
+        if (!active) return;
+        setCheckoutConfig(null);
+        setCheckoutConfigLoading(false);
+        setCheckoutConfigError(
+          'Could not load active payment gateways for this storefront. Tap Retry or choose another payment method.'
         );
-      } else {
         setSelectedProvider(undefined);
-      }
-    });
+      });
     return () => {
       active = false;
     };
-  }, [proxyStatus?.upstreamConfigured, activeBagStore?.id, activeBagStore?.externalStoreId]);
+  }, [
+    proxyStatus?.upstreamConfigured,
+    activeCheckoutStoreId,
+    activeCheckoutStoreSlug,
+    activeCheckoutBusinessProfileId,
+    checkoutConfigReloadSeq,
+  ]);
 
   useEffect(() => {
     if (!isFirebaseBacked || !profile.uid) {
@@ -1063,25 +1492,37 @@ export function MarketplaceView({
       }
     );
 
-    const unsubOrders = subscribeBuyerMarketplaceOrders(
-      profile.uid,
-      (nextOrders) => {
-        setFirestoreOrders(nextOrders);
-      },
-      () => {
-        // Non-fatal
-      }
-    );
+    const unsubOrders = isAuthorized
+      ? subscribeBuyerMarketplaceOrders(
+          profile.uid,
+          (nextOrders) => {
+            setFirestoreOrders(nextOrders);
+          },
+          () => {
+            // Non-fatal
+          }
+        )
+      : () => {};
 
-    const unsubSellerOrders = subscribeSellerMarketplaceOrders(
-      profile.uid,
-      (nextOrders) => {
-        setSellerOrders(nextOrders);
-      },
-      () => {
-        // Non-fatal
-      }
-    );
+    const unsubSellerOrders =
+      isAuthorized && canUseBusinessSellerTools
+        ? subscribeSellerMarketplaceOrders(
+            profile.uid,
+            (nextOrders) => {
+              setSellerOrders(nextOrders);
+            },
+            () => {
+              // Non-fatal
+            }
+          )
+        : () => {};
+
+    if (!isAuthorized) {
+      setFirestoreOrders([]);
+      setSellerOrders([]);
+    } else if (!canUseBusinessSellerTools) {
+      setSellerOrders([]);
+    }
 
     return () => {
       unsubStores();
@@ -1089,7 +1530,15 @@ export function MarketplaceView({
       unsubOrders();
       unsubSellerOrders();
     };
-  }, [isFirebaseBacked, profile.uid]);
+  }, [isFirebaseBacked, isAuthorized, profile.uid, canUseBusinessSellerTools]);
+
+  useEffect(() => {
+    if (!toastNotice) return;
+    const timer = window.setTimeout(() => {
+      setToastNotice(null);
+    }, 4000);
+    return () => window.clearTimeout(timer);
+  }, [toastNotice]);
 
   useEffect(() => {
     if (!initialStoreSlug || stores.length === 0) return;
@@ -1100,6 +1549,40 @@ export function MarketplaceView({
       setSelectedStoreId(match.id);
     }
   }, [initialStoreSlug, stores]);
+
+  useEffect(() => {
+    if (initialView) {
+      setSubView(initialView);
+    }
+  }, [initialView]);
+
+  useEffect(() => {
+    if (initialCatalogMode === 'map') {
+      setCatalogViewMode('map');
+    }
+  }, [initialCatalogMode]);
+
+  useEffect(() => {
+    try {
+      const rawCancelled = window.localStorage.getItem(cancelledOrdersStorageKey);
+      const parsedCancelled = rawCancelled ? (JSON.parse(rawCancelled) as unknown) : [];
+      setPersistedCancelledOrderIds(
+        Array.isArray(parsedCancelled)
+          ? parsedCancelled.filter((id): id is string => typeof id === 'string')
+          : []
+      );
+      const rawDeleted = window.localStorage.getItem(deletedOrdersStorageKey);
+      const parsedDeleted = rawDeleted ? (JSON.parse(rawDeleted) as unknown) : [];
+      setPersistedDeletedOrderIds(
+        Array.isArray(parsedDeleted)
+          ? parsedDeleted.filter((id): id is string => typeof id === 'string')
+          : []
+      );
+    } catch {
+      setPersistedCancelledOrderIds([]);
+      setPersistedDeletedOrderIds([]);
+    }
+  }, [cancelledOrdersStorageKey, deletedOrdersStorageKey]);
 
   const navigateTo = (nextView: MarketplaceSubView) => {
     setViewHistory((prev) => [...prev.slice(-8), subView]);
@@ -1180,47 +1663,119 @@ export function MarketplaceView({
     [selectedStoreId, stores]
   );
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const deferredSearchDraft = useDeferredValue(searchDraft);
+
   const filteredProducts = useMemo(
     () =>
       filterMarketplaceProducts(products, {
         storeId: selectedStoreId,
         category: selectedCategory,
-        query: searchQuery,
+        query: deferredSearchQuery,
         locationQuery: marketLocation,
         localOnly,
         country: selectedCountry,
         storesById,
       }),
-    [products, selectedStoreId, selectedCategory, searchQuery, marketLocation, localOnly, selectedCountry, storesById]
+    [products, selectedStoreId, selectedCategory, deferredSearchQuery, marketLocation, localOnly, selectedCountry, storesById]
   );
 
   const searchLiveResults = useMemo(
     () =>
       filterMarketplaceProducts(products, {
-        query: searchDraft,
+        query: deferredSearchDraft,
       }),
-    [products, searchDraft]
+    [products, deferredSearchDraft]
   );
+
+  const [visibleProductCount, setVisibleProductCount] = useState(MARKETPLACE_PAGE_SIZE);
+  const [loadingMoreProducts, setLoadingMoreProducts] = useState(false);
+  const marketplaceSentinelRef = useRef<HTMLDivElement | null>(null);
+  const loadMoreProductsTimerRef = useRef<number | null>(null);
+
+  const paginatedProducts = useMemo(
+    () => computePaginationSlice(filteredProducts, visibleProductCount),
+    [filteredProducts, visibleProductCount]
+  );
+
+  useEffect(() => {
+    setVisibleProductCount(MARKETPLACE_PAGE_SIZE);
+    setLoadingMoreProducts(false);
+  }, [
+    selectedStoreId,
+    selectedCategory,
+    deferredSearchQuery,
+    marketLocation,
+    localOnly,
+    selectedCountry,
+  ]);
+
+  const handleLoadMoreProducts = useCallback(() => {
+    if (!paginatedProducts.hasMore || loadingMoreProducts) return;
+    setLoadingMoreProducts(true);
+    if (loadMoreProductsTimerRef.current) {
+      window.clearTimeout(loadMoreProductsTimerRef.current);
+    }
+    loadMoreProductsTimerRef.current = window.setTimeout(() => {
+      setVisibleProductCount((prev) =>
+        Math.min(filteredProducts.length, prev + MARKETPLACE_PAGE_SIZE)
+      );
+      setLoadingMoreProducts(false);
+    }, 160);
+  }, [filteredProducts.length, loadingMoreProducts, paginatedProducts.hasMore]);
+
+  useEffect(() => {
+    return () => {
+      if (loadMoreProductsTimerRef.current) {
+        window.clearTimeout(loadMoreProductsTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const sentinel = marketplaceSentinelRef.current;
+    if (!sentinel || !paginatedProducts.hasMore || loading || catalogViewMode !== 'grid') {
+      return;
+    }
+    if (typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting) {
+          handleLoadMoreProducts();
+        }
+      },
+      { root: null, rootMargin: '260px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [catalogViewMode, handleLoadMoreProducts, loading, paginatedProducts.hasMore]);
 
   const suggestedStorefronts = useMemo(
     () => getSuggestedStorefronts(stores, products, selectedProduct?.storeId, 4),
     [stores, products, selectedProduct?.storeId]
   );
 
-  const myListings = useMemo(
-    () => products.filter((p) => p.ownerUid === profile.uid),
-    [products, profile.uid]
-  );
+  const myListings = useMemo(() => {
+    if (!canUseBusinessSellerTools) return [];
+    return products.filter((p) =>
+      p.businessProfileId
+        ? manageableBusinessIds.includes(p.businessProfileId)
+        : p.ownerUid === profile.uid
+    );
+  }, [canUseBusinessSellerTools, manageableBusinessIds, products, profile.uid]);
 
   const savedProducts = useMemo(
     () => products.filter((p) => savedListingIds.includes(p.id)),
     [products, savedListingIds]
   );
 
-  const ownedBusinessIds = useMemo(
-    () => allBusinesses.filter((b) => b.ownerUid === profile.uid).map((b) => b.id),
-    [allBusinesses, profile.uid]
-  );
+  const ownedBusinessIds = useMemo(() => {
+    if (!canUseBusinessSellerTools) return [];
+    const owned = allBusinesses
+      .filter((b) => b.ownerUid === profile.uid)
+      .map((b) => b.id);
+    return Array.from(new Set([...owned, ...manageableBusinessIds]));
+  }, [allBusinesses, canUseBusinessSellerTools, manageableBusinessIds, profile.uid]);
 
   const inboxEntries = useMemo(
     () =>
@@ -1252,26 +1807,115 @@ export function MarketplaceView({
     ]
   );
 
+  const [heroSlideIndex, setHeroSlideIndex] = useState(0);
+  const [heroSlidePaused, setHeroSlidePaused] = useState(false);
+  const [failedHeroProductIds, setFailedHeroProductIds] = useState<string[]>([]);
+  const [prefersReducedMotion, setPrefersReducedMotion] = useState(false);
+
+  const hasActiveFilter =
+    selectedCategory !== 'All' ||
+    selectedStoreId !== 'all' ||
+    Boolean(searchQuery.trim()) ||
+    localOnly ||
+    selectedCountry !== 'ALL';
+
+  const heroShowcaseProducts = useMemo(
+    () =>
+      selectHeroShowcaseProducts(products, {
+        maxItems: 6,
+        excludeIds: failedHeroProductIds,
+      }),
+    [products, failedHeroProductIds]
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => setPrefersReducedMotion(mq.matches);
+    sync();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', sync);
+      return () => mq.removeEventListener('change', sync);
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
+    if (
+      heroSlidePaused ||
+      prefersReducedMotion ||
+      subView !== 'home' ||
+      hasActiveFilter ||
+      heroShowcaseProducts.length <= 1
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setHeroSlideIndex((prev) => (prev + 1) % heroShowcaseProducts.length);
+    }, 4500);
+    return () => window.clearInterval(timer);
+  }, [
+    heroSlidePaused,
+    prefersReducedMotion,
+    subView,
+    hasActiveFilter,
+    heroShowcaseProducts.length,
+  ]);
+
+  const safeHeroIndex =
+    heroShowcaseProducts.length > 0
+      ? heroSlideIndex % heroShowcaseProducts.length
+      : 0;
+
   const resolveBusinessForProductOrSeller = (
     product: MarketplaceProduct | null,
     sellerUid: string
   ): BusinessProfile | null => {
-    if (allBusinesses.length === 0) return null;
     if (product?.businessProfileId) {
       const byBp = allBusinesses.find((b) => b.id === product.businessProfileId);
       if (byBp) return byBp;
     }
+    const matchedStore = product?.storeId
+      ? stores.find((s) => s.id === product.storeId) || null
+      : sellerUid
+        ? stores.find((s) => s.ownerUid === sellerUid) || null
+        : null;
+    if (matchedStore?.businessProfileId) {
+      const byStoreBp = allBusinesses.find((b) => b.id === matchedStore.businessProfileId);
+      if (byStoreBp) return byStoreBp;
+    }
     if (product?.storeId) {
-      const matchedStore = stores.find((s) => s.id === product.storeId);
-      if (matchedStore?.businessProfileId) {
-        const byStoreBp = allBusinesses.find((b) => b.id === matchedStore.businessProfileId);
-        if (byStoreBp) return byStoreBp;
-      }
       const byCommerceStore = allBusinesses.find((b) => b.commerceStoreId === product.storeId);
       if (byCommerceStore) return byCommerceStore;
     }
     if (sellerUid) {
-      return allBusinesses.find((b) => b.ownerUid === sellerUid) || null;
+      const byOwner = allBusinesses.find((b) => b.ownerUid === sellerUid);
+      if (byOwner) return byOwner;
+    }
+    const syntheticBpId =
+      product?.businessProfileId || matchedStore?.businessProfileId || '';
+    if (syntheticBpId && matchedStore) {
+      return {
+        id: syntheticBpId,
+        ownerUid: matchedStore.ownerUid || product?.ownerUid || sellerUid || '',
+        displayName: matchedStore.name,
+        slug: matchedStore.slug || product?.storeSlug || matchedStore.id,
+        category: matchedStore.category || product?.category || 'General',
+        bio: matchedStore.tagline || '',
+        logoUrl: matchedStore.logoUrl || '',
+        bannerUrl: matchedStore.bannerUrl || '',
+        location: matchedStore.location || product?.location || '',
+        verified: Boolean(matchedStore.verified),
+        commerceStoreId: matchedStore.externalStoreId || matchedStore.id,
+        commerceStoreSlug: matchedStore.slug || product?.storeSlug,
+        currency: matchedStore.currency || product?.currency || 'USD',
+        status: 'ACTIVE',
+        followersCount: 0,
+        createdAtMs: matchedStore.createdAtMs || 0,
+        updatedAtMs: matchedStore.updatedAtMs || 0,
+      };
     }
     return null;
   };
@@ -1280,6 +1924,10 @@ export function MarketplaceView({
     partnerUid: string,
     existingThreadId?: string | null
   ) => {
+    if (!isAuthorized) {
+      onRequireAuth?.();
+      return;
+    }
     if (existingThreadId && onOpenChatThread) {
       onOpenChatThread(existingThreadId);
       return;
@@ -1305,6 +1953,10 @@ export function MarketplaceView({
     updates: { status?: OrderStatus; paymentStatus?: PaymentStatus },
     noticeText: string
   ) => {
+    if (!canUseBusinessSellerTools) {
+      setToastNotice('Seller order fulfillment is only available for Business accounts.');
+      return;
+    }
     if (updatingInboxOrderId) return;
     setUpdatingInboxOrderId(orderId);
     try {
@@ -1336,8 +1988,152 @@ export function MarketplaceView({
     }
   };
 
+  const persistBuyerCancelledId = (orderId: string) => {
+    setPersistedCancelledOrderIds((prev) => {
+      const next = prev.includes(orderId) ? prev : [...prev, orderId];
+      try {
+        window.localStorage.setItem(cancelledOrdersStorageKey, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const persistBuyerDeletedId = (orderId: string) => {
+    setPersistedDeletedOrderIds((prev) => {
+      const next = prev.includes(orderId) ? prev : [...prev, orderId];
+      try {
+        window.localStorage.setItem(deletedOrdersStorageKey, JSON.stringify(next));
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const handleConfirmBuyerOrderAction = async () => {
+    if (!pendingOrderAction || orderActionSubmittingId) return;
+    const { type, order } = pendingOrderAction;
+    if (type === 'cancel' && !canBuyerCancelOrder(order)) {
+      setPendingOrderAction(null);
+      setToastNotice('Orders already shipped or delivered cannot be cancelled.');
+      return;
+    }
+    if (type === 'delete' && !canBuyerDeleteOrder(order)) {
+      setPendingOrderAction(null);
+      setToastNotice('Only cancelled, refunded, or delivered orders can be deleted.');
+      return;
+    }
+
+    setOrderActionSubmittingId(order.id);
+    try {
+      if (type === 'cancel') {
+        let upstreamHandled = false;
+        let routeUnavailable = false;
+        if (isFirebaseBacked && proxyStatus?.upstreamConfigured && isAuthorized) {
+          const upRes = await cancelUpstreamMarketplaceOrder(order.id);
+          if (upRes.ok) {
+            upstreamHandled = true;
+            if (upRes.order) {
+              const updatedOrder = upRes.order;
+              setUpstreamOrders((prev) => mergeMarketplaceOrders([updatedOrder], prev));
+            } else {
+              setUpstreamOrders((prev) => applyBuyerOrderCancelled(prev, order.id));
+            }
+          } else if (upRes.routeUnavailable) {
+            routeUnavailable = true;
+          } else if (upRes.error) {
+            throw new Error(upRes.error);
+          }
+        }
+
+        if (isFirebaseBacked && isAuthorized) {
+          try {
+            await cancelMarketplaceOrderBuyer(order.id);
+            setFirestoreOrders((prev) => applyBuyerOrderCancelled(prev, order.id));
+          } catch (fsErr) {
+            if (!upstreamHandled && !routeUnavailable) {
+              throw fsErr;
+            }
+          }
+        } else {
+          setFirestoreOrders((prev) => applyBuyerOrderCancelled(prev, order.id));
+          setUpstreamOrders((prev) => applyBuyerOrderCancelled(prev, order.id));
+          setLocalPreviewOrders((prev) => {
+            const next = applyBuyerOrderCancelled(prev, order.id);
+            writeLocalPreviewOrders(profile.uid, next);
+            return next;
+          });
+        }
+
+        if (!isFirebaseBacked || routeUnavailable) {
+          persistBuyerCancelledId(order.id);
+        }
+
+        setPendingOrderAction(null);
+        setToastNotice(`Order #${order.id.slice(-8).toUpperCase()} cancelled.`);
+      } else {
+        let upstreamHandled = false;
+        let routeUnavailable = false;
+        if (isFirebaseBacked && proxyStatus?.upstreamConfigured && isAuthorized) {
+          const upRes = await deleteUpstreamMarketplaceOrder(order.id);
+          if (upRes.ok) {
+            upstreamHandled = true;
+            setUpstreamOrders((prev) => removeMarketplaceOrderById(prev, order.id));
+          } else if (upRes.routeUnavailable) {
+            routeUnavailable = true;
+          } else if (upRes.error) {
+            throw new Error(upRes.error);
+          }
+        }
+
+        if (upstreamHandled) {
+          // Soft-deleted server-side for the buyer only; preserve shared Firestore mirror for seller/admin/receipts
+          setFirestoreOrders((prev) => removeMarketplaceOrderById(prev, order.id));
+        } else if (isFirebaseBacked && isAuthorized) {
+          try {
+            await deleteMarketplaceOrderBuyer(order.id);
+            setFirestoreOrders((prev) => removeMarketplaceOrderById(prev, order.id));
+          } catch (fsErr) {
+            if (!routeUnavailable) {
+              throw fsErr;
+            }
+          }
+        } else {
+          setFirestoreOrders((prev) => removeMarketplaceOrderById(prev, order.id));
+          setUpstreamOrders((prev) => removeMarketplaceOrderById(prev, order.id));
+          setLocalPreviewOrders((prev) => {
+            const next = removeMarketplaceOrderById(prev, order.id);
+            writeLocalPreviewOrders(profile.uid, next);
+            return next;
+          });
+        }
+
+        persistBuyerDeletedId(order.id);
+        setPendingOrderAction(null);
+        setToastNotice(`Order #${order.id.slice(-8).toUpperCase()} removed from your orders.`);
+      }
+    } catch (err) {
+      const rawMessage = err instanceof Error ? err.message : undefined;
+      setToastNotice(
+        type === 'delete'
+          ? sanitizeBuyerOrderErrorMessage(rawMessage, "Couldn't delete this order")
+          : sanitizeBuyerOrderErrorMessage(rawMessage, 'Unable to update order right now.')
+      );
+      setPendingOrderAction(null);
+    } finally {
+      setOrderActionSubmittingId(null);
+    }
+  };
+
   const bagCount = useMemo(
     () => bagItems.reduce((sum, item) => sum + item.quantity, 0),
+    [bagItems]
+  );
+
+  const bagQuantityByProductId = useMemo(
+    () => getBagQuantityMap(bagItems),
     [bagItems]
   );
 
@@ -1347,67 +2143,169 @@ export function MarketplaceView({
   );
 
   const bagCurrency = bagItems[0]?.currency || activeStore?.currency || 'USD';
+  const bagStoreId = bagItems[0]?.storeId || null;
+  const bagItemsSignature = useMemo(
+    () =>
+      bagItems
+        .map((item) => `${item.productId}:${item.variantId || ''}:${item.quantity}`)
+        .join('|'),
+    [bagItems]
+  );
   const shippingCents = calculateMarketplaceShippingCents(
     bagSubtotalCents,
     bagCurrency,
     shippingCountry
   );
-  const bagTotalCents = bagSubtotalCents + shippingCents;
+  const couponDiscountCents = computeMarketplaceCouponDiscountCents(
+    bagSubtotalCents,
+    appliedCoupon
+  );
+  const bagTotalCents = computeMarketplaceCheckoutTotalCents(
+    bagSubtotalCents,
+    shippingCents,
+    couponDiscountCents
+  );
+
+  // Clear applied coupon when bag empties or switches storefronts
+  const prevBagStoreIdRef = useRef<string | null>(bagStoreId);
+  useEffect(() => {
+    if (bagItems.length === 0) {
+      setAppliedCoupon(null);
+      setCouponError(null);
+      setCouponInput('');
+    } else if (prevBagStoreIdRef.current && prevBagStoreIdRef.current !== bagStoreId) {
+      setAppliedCoupon(null);
+      setCouponError(null);
+      setCouponInput('');
+    }
+    prevBagStoreIdRef.current = bagStoreId;
+  }, [bagItems.length, bagStoreId]);
+
+  // Re-validate applied coupon whenever bag items or quantities change
+  const appliedCouponCode = appliedCoupon?.code || null;
+  useEffect(() => {
+    if (
+      !appliedCouponCode ||
+      bagItems.length === 0 ||
+      !isAuthorized ||
+      !proxyStatus?.upstreamConfigured
+    ) {
+      return;
+    }
+    const orderStore = stores.find((s) => s.id === bagItems[0].storeId);
+    if (!orderStore) return;
+
+    let cancelled = false;
+    const upstreamStoreId = orderStore.externalStoreId || orderStore.id;
+    validateUpstreamCoupon({
+      storeId: upstreamStoreId,
+      code: appliedCouponCode,
+      items: bagItems.map((i) => ({
+        productId: i.productId,
+        ...(i.variantId ? { variantId: i.variantId } : {}),
+        quantity: i.quantity,
+      })),
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.ok && res.coupon) {
+          setAppliedCoupon(res.coupon);
+          setCouponError(null);
+        } else {
+          setAppliedCoupon(null);
+          setCouponError(res.error || 'Promo code is no longer valid for this bag.');
+        }
+      })
+      .catch(() => {
+        // Keep current state on transient network glitch; server will re-validate at checkout
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [appliedCouponCode, bagItemsSignature, isAuthorized, proxyStatus?.upstreamConfigured, stores]);
+
+  const handleApplyCoupon = async () => {
+    const trimmed = couponInput.trim().toUpperCase();
+    if (!trimmed) {
+      setCouponError('Enter a promo code to apply.');
+      return;
+    }
+    if (bagItems.length === 0) return;
+    if (!proxyStatus?.upstreamConfigured) {
+      setCouponError('Promo codes require a live Commerce storefront connection.');
+      return;
+    }
+    const orderStore = stores.find((s) => s.id === bagItems[0].storeId);
+    if (!orderStore) {
+      setCouponError('Storefront is no longer active.');
+      return;
+    }
+
+    setCouponValidating(true);
+    setCouponError(null);
+    try {
+      const upstreamStoreId = orderStore.externalStoreId || orderStore.id;
+      const res = await validateUpstreamCoupon({
+        storeId: upstreamStoreId,
+        code: trimmed,
+        items: bagItems.map((i) => ({
+          productId: i.productId,
+          ...(i.variantId ? { variantId: i.variantId } : {}),
+          quantity: i.quantity,
+        })),
+      });
+      if (res.ok && res.coupon) {
+        checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
+        setAppliedCoupon(res.coupon);
+        setCouponInput(res.coupon.code);
+        setCouponError(null);
+      } else {
+        setAppliedCoupon(null);
+        setCouponError(res.error || 'Coupon code is invalid or expired.');
+      }
+    } finally {
+      setCouponValidating(false);
+    }
+  };
+
+  const handleRemoveCoupon = () => {
+    checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
+    setAppliedCoupon(null);
+    setCouponError(null);
+    setCouponInput('');
+  };
 
   const handleAddToBag = (product: MarketplaceProduct, quantity: number = 1) => {
     if (product.stock <= 0) return;
     setConfirmedOrder(null);
     setCheckoutError(null);
-    setBagItems((prev) => {
-      if (prev.length > 0 && prev[0].storeId !== product.storeId) {
-        setToastNotice(
-          `Bag switched to ${product.storeName} (orders are placed per storefront).`
-        );
-        return [
-          {
-            productId: product.id,
-            storeId: product.storeId,
-            storeName: product.storeName,
-            title: product.title,
-            priceCents: product.priceCents,
-            currency: product.currency,
-            imageUrl: product.imageUrl,
-            quantity: Math.min(quantity, Math.max(1, product.stock)),
-            maxStock: product.stock,
-          },
-        ];
-      }
+    const result = addProductToMarketplaceBag(bagItems, product, quantity);
+    setBagItems(result.items);
+    checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
+    setToastNotice(
+      result.switchedStore
+        ? `Bag switched to ${product.storeName} (orders are placed per storefront).`
+        : `Added ${product.title} to your bag.`
+    );
+  };
 
-      const existing = prev.find((i) => i.productId === product.id);
-      if (existing) {
-        return prev.map((i) =>
-          i.productId === product.id
-            ? {
-                ...i,
-                quantity: Math.min(i.quantity + quantity, Math.max(1, product.stock)),
-              }
-            : i
-        );
-      }
-      return [
-        ...prev,
-        {
-          productId: product.id,
-          storeId: product.storeId,
-          storeName: product.storeName,
-          title: product.title,
-          priceCents: product.priceCents,
-          currency: product.currency,
-          imageUrl: product.imageUrl,
-          quantity: Math.min(quantity, Math.max(1, product.stock)),
-          maxStock: product.stock,
-        },
-      ];
-    });
-    setToastNotice(`Added ${product.title} to your bag.`);
+  const handleBuyNow = (product: MarketplaceProduct, quantity: number = 1) => {
+    const singleBag = buildSingleProductBuyNowBag(product, quantity);
+    if (singleBag.length === 0) return;
+    setConfirmedOrder(null);
+    setCheckoutError(null);
+    setAppliedCoupon(null);
+    setCouponInput('');
+    setCouponError(null);
+    setBagItems(singleBag);
+    checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
+    setBagOpen(false);
+    navigateTo('checkout');
   };
 
   const updateBagQuantity = (productId: string, delta: number) => {
+    checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
     setBagItems((prev) =>
       prev
         .map((item) =>
@@ -1424,6 +2322,9 @@ export function MarketplaceView({
 
   const handlePlaceOrder = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitOrderInFlightRef.current || submittingOrder) {
+      return;
+    }
     if (!isAuthorized) {
       onRequireAuth?.();
       return;
@@ -1441,6 +2342,12 @@ export function MarketplaceView({
       return;
     }
 
+    const resolvedCheckoutEmail = checkoutEmail.trim().toLowerCase();
+    if (!resolvedCheckoutEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolvedCheckoutEmail)) {
+      setCheckoutError('Please enter a valid email address for your order and payment receipt.');
+      return;
+    }
+
     const firstItem = bagItems[0];
     const orderStore = stores.find((s) => s.id === firstItem.storeId);
     if (!orderStore) {
@@ -1452,10 +2359,12 @@ export function MarketplaceView({
     const countryName = countryMeta?.name || shippingCountry.trim();
     const countryCode = countryMeta?.code || shippingCountry.trim().toUpperCase();
 
+    submitOrderInFlightRef.current = true;
     setSubmittingOrder(true);
     setCheckoutError(null);
+    const idempotencyKey = checkoutAttemptKeyRef.current;
     try {
-      if (paymentMethod === 'card' && proxyStatus?.upstreamConfigured) {
+      if (paymentMethod === 'card' && isFirebaseBacked && proxyStatus?.upstreamConfigured) {
         const upstreamStoreId = orderStore.externalStoreId || orderStore.id;
         const proxyResult = await submitUpstreamProxyCheckout({
           storeId: upstreamStoreId,
@@ -1472,11 +2381,18 @@ export function MarketplaceView({
           note: orderNote,
           paymentMethod,
           provider: selectedProvider,
-          customerEmail: accountEmail || undefined,
+          customerEmail: resolvedCheckoutEmail,
           currency: bagCurrency,
+          couponCode: appliedCoupon?.code,
+          idempotencyKey,
         });
-        if (!proxyResult.ok) {
-          throw new Error(proxyResult.error || 'Online payment initialization failed.');
+        if (!proxyResult.ok || !proxyResult.checkoutUrl) {
+          const failureReason =
+            proxyResult.error || 'Payment gateway did not return a checkout URL. Try another payment method.';
+          setCheckoutError(failureReason);
+          setSubmittingOrder(false);
+          submitOrderInFlightRef.current = false;
+          return;
         }
         if (proxyResult.checkoutUrl && typeof window !== 'undefined') {
           try {
@@ -1495,18 +2411,24 @@ export function MarketplaceView({
           window.location.assign(proxyResult.checkoutUrl);
           return;
         }
-        throw new Error('Payment gateway did not return a checkout URL. Try another payment method.');
       }
 
-      if (proxyStatus?.upstreamConfigured && (paymentMethod === 'cod' || paymentMethod === 'wallet')) {
+      if (paymentMethod === 'cod' && !codConfirmed) {
+        setCheckoutError('Please check the Cash on Delivery confirmation box before placing your order.');
+        return;
+      }
+
+      if (isFirebaseBacked && proxyStatus?.upstreamConfigured && (paymentMethod === 'cod' || paymentMethod === 'wallet')) {
         const upstreamStoreId = orderStore.externalStoreId || orderStore.id;
         const offlineRes = await createUpstreamOfflineOrder({
           storeId: upstreamStoreId,
-          customerName: shippingName.trim() || profile.displayName || 'Looma Buyer',
-          customerEmail: accountEmail || undefined,
+          customerName: shippingName.trim(),
+          customerEmail: resolvedCheckoutEmail,
           paymentMethod,
+          codConfirmed: paymentMethod === 'cod' ? codConfirmed : undefined,
           shippingCents,
           note: orderNote,
+          couponCode: appliedCoupon?.code,
           shippingAddress: {
             name: shippingName.trim(),
             phone: shippingPhone.trim(),
@@ -1522,6 +2444,7 @@ export function MarketplaceView({
             ...(i.variantId ? { variantId: i.variantId } : {}),
             quantity: i.quantity,
           })),
+          idempotencyKey,
         });
         if (offlineRes.ok && offlineRes.order) {
           const createdOrder = offlineRes.order;
@@ -1531,23 +2454,39 @@ export function MarketplaceView({
             totalCents: createdOrder.totalCents,
             currency: createdOrder.currency,
             storeName: orderStore.name,
+            paymentMethod,
+            paymentReference: createdOrder.paymentReference,
+            couponCode: appliedCoupon?.code,
+            fullOrder: createdOrder,
           });
           setBagItems([]);
+          setCodConfirmed(false);
+          setAppliedCoupon(null);
+          setCouponInput('');
+          setCouponError(null);
+          checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
           return;
         }
-        // If storefront does not exist in Commerce Postgres (legacy native Firestore store), allow Firestore fallback
-        if (offlineRes.error && !offlineRes.error.toLowerCase().includes('storefront not found')) {
-          throw new Error(offlineRes.error);
+        // Only fall back to legacy Firestore store if NOT Commerce-backed AND explicitly not found upstream
+        if (!shouldFallbackToLegacyFirestoreStore(orderStore, offlineRes.error)) {
+          throw new Error(offlineRes.error || 'Unable to submit order to storefront. Please retry shortly.');
         }
       }
 
       if (isFirebaseBacked) {
         const orderId = await createMarketplaceOrderRecord({
+          orderId: idempotencyKey,
           buyerUid: profile.uid,
           buyerName: profile.displayName || shippingName,
-          buyerEmail: accountEmail || '',
+          buyerEmail: resolvedCheckoutEmail,
           storeId: orderStore.id,
           storeName: orderStore.name,
+          storeLegalName: orderStore.legalName,
+          storeAddress: orderStore.address || orderStore.location,
+          storeEmail: orderStore.email,
+          storePhone: orderStore.phone,
+          storeTaxId: orderStore.taxId,
+          storeLogoUrl: orderStore.logoUrl,
           storeOwnerUid: orderStore.ownerUid || profile.uid,
           storeBusinessProfileId: orderStore.businessProfileId,
           items: bagItems,
@@ -1565,21 +2504,21 @@ export function MarketplaceView({
           note: orderNote,
         });
 
-        setConfirmedOrder({
+        const createdFullOrder: MarketplaceOrder = {
           id: orderId,
-          totalCents: bagTotalCents,
-          currency: bagCurrency,
-          storeName: orderStore.name,
-        });
-        setBagItems([]);
-      } else {
-        const localOrder: MarketplaceOrder = {
-          id: `ord_local_${Date.now().toString(36)}`,
           buyerUid: profile.uid,
           buyerName: profile.displayName || shippingName,
-          buyerEmail: accountEmail || '',
+          buyerEmail: resolvedCheckoutEmail,
+          buyerPhone: shippingPhone,
           storeId: orderStore.id,
           storeName: orderStore.name,
+          storeLegalName: orderStore.legalName,
+          storeAddress: orderStore.address || orderStore.location,
+          storeEmail: orderStore.email,
+          storePhone: orderStore.phone,
+          storeTaxId: orderStore.taxId,
+          storeLogoUrl: orderStore.logoUrl,
+          storeOwnerUid: orderStore.ownerUid || profile.uid,
           storeBusinessProfileId: orderStore.businessProfileId,
           items: bagItems.map((i) => ({
             productId: i.productId,
@@ -1587,6 +2526,8 @@ export function MarketplaceView({
             priceCents: i.priceCents,
             quantity: i.quantity,
             imageUrl: i.imageUrl,
+            sku: i.sku,
+            planPeriod: i.planPeriod,
           })),
           subtotalCents: bagSubtotalCents,
           shippingCents,
@@ -1607,20 +2548,82 @@ export function MarketplaceView({
           createdAtMs: Date.now(),
           updatedAtMs: Date.now(),
         };
-        setUpstreamOrders((prev) => [localOrder, ...prev]);
+
+        setConfirmedOrder({
+          id: orderId,
+          totalCents: bagTotalCents,
+          currency: bagCurrency,
+          storeName: orderStore.name,
+          paymentMethod,
+          fullOrder: createdFullOrder,
+        });
+        setBagItems([]);
+        checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
+      } else {
+        const localOrder: MarketplaceOrder = {
+          id: `ord_local_${Date.now().toString(36)}`,
+          buyerUid: profile.uid,
+          buyerName: profile.displayName || shippingName,
+          buyerEmail: resolvedCheckoutEmail,
+          buyerPhone: shippingPhone,
+          storeId: orderStore.id,
+          storeName: orderStore.name,
+          storeLegalName: orderStore.legalName,
+          storeAddress: orderStore.address || orderStore.location,
+          storeEmail: orderStore.email,
+          storePhone: orderStore.phone,
+          storeTaxId: orderStore.taxId,
+          storeLogoUrl: orderStore.logoUrl,
+          storeOwnerUid: orderStore.ownerUid || profile.uid,
+          storeBusinessProfileId: orderStore.businessProfileId,
+          items: bagItems.map((i) => ({
+            productId: i.productId,
+            title: i.title,
+            priceCents: i.priceCents,
+            quantity: i.quantity,
+            imageUrl: i.imageUrl,
+            sku: i.sku,
+            planPeriod: i.planPeriod,
+          })),
+          subtotalCents: bagSubtotalCents,
+          shippingCents,
+          totalCents: bagTotalCents,
+          currency: bagCurrency,
+          paymentMethod,
+          paymentStatus: 'pending',
+          status: 'PENDING',
+          shippingName,
+          shippingPhone,
+          shippingAddress,
+          shippingCity,
+          shippingCountry: countryName,
+          shippingCountryCode: countryCode,
+          shippingState,
+          shippingPostalCode,
+          note: orderNote,
+          createdAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+        };
+        const nextLocal = saveLocalPreviewOrder(profile.uid, localOrder);
+        setLocalPreviewOrders(nextLocal);
         setConfirmedOrder({
           id: localOrder.id,
           totalCents: bagTotalCents,
           currency: bagCurrency,
           storeName: orderStore.name,
+          paymentMethod,
+          fullOrder: localOrder,
         });
+        setCodConfirmed(false);
         setBagItems([]);
+        checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
       }
     } catch (err) {
       setCheckoutError(
         err instanceof Error ? err.message : 'Unable to place order right now.'
       );
     } finally {
+      submitOrderInFlightRef.current = false;
       setSubmittingOrder(false);
     }
   };
@@ -1648,6 +2651,10 @@ export function MarketplaceView({
 
 
   const handleMarkSoldOrDelete = async (product: MarketplaceProduct) => {
+    if (!canUseBusinessSellerTools) {
+      setToastNotice('Managing storefront listings is only available for Business accounts.');
+      return;
+    }
     try {
       if (isFirebaseBacked) {
         await deleteMarketplaceProductRecord(product.id);
@@ -1680,33 +2687,40 @@ export function MarketplaceView({
     );
   }
 
-  const hasActiveFilter =
-    selectedCategory !== 'All' ||
-    selectedStoreId !== 'all' ||
-    Boolean(searchQuery.trim()) ||
-    localOnly ||
-    selectedCountry !== 'ALL';
-
   return (
-    <div
-      data-testid="marketplace-fullscreen-container"
-      className="w-full min-h-[calc(100dvh-3.5rem)] md:min-h-[calc(100dvh-4rem)] bg-white dark:bg-slate-950 flex flex-col pb-20 md:pb-8"
-    >
+    <LoomaMapsProvider regionCode={selectedCountry}>
+      <div
+        data-testid="marketplace-fullscreen-container"
+        className="w-full min-h-[calc(100dvh-3.5rem)] md:min-h-[calc(100dvh-4rem)] bg-white dark:bg-slate-950 flex flex-col pb-20 md:pb-8"
+      >
       {/* Subtle floating action notice */}
-      {toastNotice && (
-        <div className="px-4 sm:px-6 lg:px-8 pt-3">
+      {toastNotice && subView !== 'checkout' && (
+        <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 pt-3">
           <div
             role="status"
-            className="rounded-xl border border-blue-200 dark:border-blue-900 bg-blue-50 dark:bg-blue-950/60 px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-semibold text-blue-800 dark:text-blue-200"
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-medium text-slate-800 dark:text-slate-200"
           >
             <span>{toastNotice}</span>
-            <button
-              type="button"
-              onClick={() => setBagOpen(true)}
-              className="text-blue-600 dark:text-blue-300 underline cursor-pointer whitespace-nowrap"
-            >
-              Open Bag ({bagCount})
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setToastNotice(null);
+                  setBagOpen(true);
+                }}
+                className="text-blue-600 dark:text-blue-400 font-semibold hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Open Bag ({bagCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setToastNotice(null)}
+                aria-label="Dismiss notice"
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -2101,6 +3115,8 @@ export function MarketplaceView({
                     <ProductSquareTile
                       key={prod.id}
                       product={prod}
+                      bagQuantity={bagQuantityByProductId[prod.id] || 0}
+                      onQuickAdd={(p) => handleAddToBag(p, 1)}
                       onSelect={(p) => {
                         setRecentSearches((prev) =>
                           upsertRecentSearch(prev, searchDraft.trim())
@@ -2140,13 +3156,18 @@ export function MarketplaceView({
             <div className="w-10 shrink-0" aria-hidden="true" />
           </div>
 
-          {/* Primary Role Tabs: Selling | Buying */}
+          {/* Primary Role Tabs: Selling | Buying (Selling is business-only) */}
           <div
             role="tablist"
             aria-label="Marketplace inbox role"
-            className="grid grid-cols-2 border-b border-slate-200 dark:border-slate-800"
+            className={`grid ${
+              canUseBusinessSellerTools ? 'grid-cols-2' : 'grid-cols-1'
+            } border-b border-slate-200 dark:border-slate-800`}
           >
-            {(['selling', 'buying'] as MarketplaceInboxRole[]).map((role) => {
+            {(canUseBusinessSellerTools
+              ? (['selling', 'buying'] as MarketplaceInboxRole[])
+              : (['buying'] as MarketplaceInboxRole[])
+            ).map((role) => {
               const isActive = inboxRole === role;
               const label = role === 'selling' ? 'Selling' : 'Buying';
               return (
@@ -2234,17 +3255,22 @@ export function MarketplaceView({
               {inboxEntries.map((entry) => {
                 const order = entry.order;
                 const canSellerMarkPaid =
+                  canUseBusinessSellerTools &&
                   entry.role === 'selling' &&
                   order &&
                   order.paymentStatus === 'pending' &&
                   order.status !== 'CANCELLED' &&
                   order.status !== 'DELIVERED';
                 const canSellerMarkShipped =
+                  canUseBusinessSellerTools &&
                   entry.role === 'selling' &&
                   order &&
                   (order.status === 'PENDING' || order.status === 'CONFIRMED');
                 const canSellerMarkDelivered =
-                  entry.role === 'selling' && order && order.status === 'SHIPPED';
+                  canUseBusinessSellerTools &&
+                  entry.role === 'selling' &&
+                  order &&
+                  order.status === 'SHIPPED';
 
                 return (
                   <div
@@ -2367,6 +3393,27 @@ export function MarketplaceView({
                           Mark delivered
                         </button>
                       )}
+                      {entry.role === 'buying' && order && canBuyerCancelOrder(order) && (
+                        <button
+                          type="button"
+                          disabled={orderActionSubmittingId === order.id}
+                          onClick={() => setPendingOrderAction({ type: 'cancel', order })}
+                          className="min-h-[36px] px-3 rounded-lg border border-rose-200 dark:border-rose-900 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      {entry.role === 'buying' && order && canBuyerDeleteOrder(order) && (
+                        <button
+                          type="button"
+                          disabled={orderActionSubmittingId === order.id}
+                          onClick={() => setPendingOrderAction({ type: 'delete', order })}
+                          aria-label={`Delete order #${order.id.slice(-8).toUpperCase()}`}
+                          className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 disabled:opacity-50 cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
@@ -2390,41 +3437,53 @@ export function MarketplaceView({
       {/* =================================================================== */}
       {subView === 'detail' && selectedProduct && selectedProductSeller && (
         <div className="w-full flex-1 bg-white dark:bg-slate-950">
-          {/* Header Bar */}
-          <div className="px-4 sm:px-6 lg:px-8 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 sticky top-0 z-20 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md">
-            <button
-              type="button"
-              onClick={navigateBack}
-              aria-label="Back"
-              className="min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
-            >
-              <ChevronLeft className="w-6 h-6" aria-hidden="true" />
-            </button>
-            <h1 className="font-display text-base sm:text-lg font-bold text-slate-900 dark:text-white truncate">
-              {selectedProduct.title}
-            </h1>
-            <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={() => navigateTo('search')}
-                aria-label="Search Marketplace"
-                className="min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <Search className="w-5 h-5" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setBagOpen(true)}
-                aria-label="Open Shopping Bag"
-                className="relative min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <ShoppingBag className="w-5 h-5" aria-hidden="true" />
-                {bagCount > 0 && (
-                  <span className="absolute top-1 right-1 w-4 h-4 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
-                    {bagCount}
-                  </span>
-                )}
-              </button>
+          {/* Sticky PDP Subheader */}
+          <div className="border-b border-slate-200/80 dark:border-slate-800 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md sticky top-0 z-20">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={navigateBack}
+                  aria-label="Back to Marketplace"
+                  className="min-h-[40px] px-2 -ml-2 rounded-lg inline-flex items-center gap-1.5 text-sm font-medium text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer shrink-0"
+                >
+                  <ChevronLeft className="w-4 h-4" aria-hidden="true" />
+                  <span>Back</span>
+                </button>
+                <span className="text-slate-300 dark:text-slate-700 hidden sm:inline" aria-hidden="true">/</span>
+                <span className="text-xs text-slate-500 dark:text-slate-400 hidden sm:inline truncate">
+                  {selectedProduct.category}
+                </span>
+                <span className="text-slate-300 dark:text-slate-700 hidden md:inline" aria-hidden="true">/</span>
+                <h1 className="font-display text-sm font-semibold text-slate-900 dark:text-white truncate hidden md:block">
+                  {selectedProduct.title}
+                </h1>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => navigateTo('search')}
+                  aria-label="Search Marketplace"
+                  className="min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <Search className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBagOpen(true)}
+                  aria-label="Open Shopping Bag"
+                  className="min-h-[40px] px-3 rounded-lg border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900 flex items-center gap-2 text-xs font-semibold text-slate-900 dark:text-white cursor-pointer"
+                >
+                  <ShoppingBag className="w-4 h-4" aria-hidden="true" />
+                  <span className="hidden sm:inline">Bag</span>
+                  {bagCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-[11px] font-bold tabular-nums">
+                      {bagCount}
+                    </span>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
 
@@ -2440,9 +3499,9 @@ export function MarketplaceView({
               marketLocation;
 
             return (
-              <div className="p-4 sm:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8">
+              <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-start">
                 {/* Left Column: Multi-Image Gallery */}
-                <div className="lg:col-span-7 space-y-4">
+                <div className="lg:col-span-7 lg:sticky lg:top-20 space-y-4">
                   <GalleryGrid
                     images={images}
                     title={selectedProduct.title}
@@ -2450,38 +3509,160 @@ export function MarketplaceView({
                   />
                 </div>
 
-                {/* Right Column: Title, Price, Quick Message, Actions, Seller */}
-                <div className="lg:col-span-5 space-y-5">
-                  <div>
-                    <h2 className="font-display text-xl sm:text-2xl font-bold text-slate-900 dark:text-white leading-snug">
-                      {selectedProduct.title}
-                    </h2>
-                    <div className="mt-1 flex items-baseline gap-2.5 tabular-nums">
-                      <span className="text-xl font-bold text-slate-900 dark:text-white">
-                        {formatCurrencyCents(selectedProduct.priceCents, selectedProduct.currency)}
-                      </span>
-                      {typeof selectedProduct.compareAtPriceCents === 'number' &&
-                        selectedProduct.compareAtPriceCents > selectedProduct.priceCents && (
-                          <span className="text-sm text-slate-400 line-through">
-                            {formatCurrencyCents(
-                              selectedProduct.compareAtPriceCents,
-                              selectedProduct.currency
-                            )}
-                          </span>
+                {/* Right Column: Contiguous Purchase Module + Seller */}
+                <div className="lg:col-span-5 space-y-6">
+                  <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-5">
+                    <div className="space-y-2">
+                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        <span>{selectedProduct.storeName}</span>
+                        <span className="mx-1.5" aria-hidden="true">·</span>
+                        <span>{selectedProduct.category}</span>
+                        {selectedProduct.condition && (
+                          <>
+                            <span className="mx-1.5" aria-hidden="true">·</span>
+                            <span>{selectedProduct.condition}</span>
+                          </>
                         )}
+                      </p>
+                      <h2 className="font-display text-2xl sm:text-[1.75rem] font-bold tracking-tight text-slate-900 dark:text-white leading-tight [text-wrap:balance]">
+                        {selectedProduct.title}
+                      </h2>
+                      <div className="pt-1 flex items-baseline gap-3 tabular-nums">
+                        <span className="font-display text-2xl font-bold text-slate-900 dark:text-white">
+                          {formatCurrencyCents(selectedProduct.priceCents, selectedProduct.currency)}
+                        </span>
+                        {typeof selectedProduct.compareAtPriceCents === 'number' &&
+                          selectedProduct.compareAtPriceCents > selectedProduct.priceCents && (
+                            <span className="text-sm text-slate-400 line-through">
+                              {formatCurrencyCents(
+                                selectedProduct.compareAtPriceCents,
+                                selectedProduct.currency
+                              )}
+                            </span>
+                          )}
+                        <span
+                          className={`ml-auto text-xs font-semibold ${
+                            selectedProduct.stock > 0
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                        >
+                          {selectedProduct.stock > 0
+                            ? `${selectedProduct.stock} in stock`
+                            : 'Sold out'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        {formatListingTimestamp(selectedProduct.createdAtMs)}
+                        <span className="mx-1.5" aria-hidden="true">·</span>
+                        <span>{listingLocation}</span>
+                      </p>
                     </div>
-                    <p className="mt-1.5 text-sm text-slate-500 dark:text-slate-400">
-                      {formatListingTimestamp(selectedProduct.createdAtMs)} in{' '}
-                      <span className="font-medium text-slate-700 dark:text-slate-300">
-                        {listingLocation}
-                      </span>
-                    </p>
+
+                    {/* Quantity + Primary Purchase Buttons */}
+                    <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+                      <div className="flex items-center gap-2.5">
+                        <div className="inline-flex items-center rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950">
+                          <button
+                            type="button"
+                            onClick={() => setPdpQty((q) => Math.max(1, q - 1))}
+                            aria-label="Decrease quantity"
+                            className="min-h-[44px] w-10 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:text-slate-950 dark:hover:text-white cursor-pointer"
+                          >
+                            <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                          <span className="w-8 text-center text-sm font-semibold tabular-nums text-slate-900 dark:text-white">
+                            {pdpQty}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPdpQty((q) => Math.min(Math.max(1, selectedProduct.stock), q + 1))
+                            }
+                            aria-label="Increase quantity"
+                            className="min-h-[44px] w-10 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:text-slate-950 dark:hover:text-white cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+
+                        {(() => {
+                          const selectedBagQty =
+                            bagQuantityByProductId[selectedProduct.id] || 0;
+                          const inBag = selectedBagQty > 0;
+                          return (
+                            <button
+                              type="button"
+                              disabled={selectedProduct.stock === 0}
+                              onClick={() => handleAddToBag(selectedProduct, pdpQty)}
+                              className={`flex-1 min-h-[46px] px-5 rounded-xl text-sm font-semibold transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap inline-flex items-center justify-center gap-1.5 ${
+                                inBag
+                                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                  : 'bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900'
+                              }`}
+                            >
+                              {selectedProduct.stock === 0 ? (
+                                'Out of Stock'
+                              ) : inBag ? (
+                                <>
+                                  <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
+                                  <span>In Bag ({selectedBagQty}) · Add More</span>
+                                </>
+                              ) : (
+                                'Add to Bag'
+                              )}
+                            </button>
+                          );
+                        })()}
+                      </div>
+
+                      {(bagQuantityByProductId[selectedProduct.id] || 0) > 0 && (
+                        <div
+                          data-testid="listing-in-bag-indicator"
+                          className="flex items-center justify-between gap-2 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/30 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300"
+                        >
+                          <span className="inline-flex items-center gap-1.5 font-semibold">
+                            <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                            <span>
+                              Added to bag ({bagQuantityByProductId[selectedProduct.id]} in bag)
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setBagOpen(true)}
+                            className="font-semibold underline underline-offset-2 hover:text-emerald-950 dark:hover:text-emerald-100 cursor-pointer shrink-0"
+                          >
+                            View Bag
+                          </button>
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={selectedProduct.stock === 0}
+                        onClick={() => handleBuyNow(selectedProduct, pdpQty)}
+                        className="w-full min-h-[46px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap flex items-center justify-center gap-2"
+                      >
+                        <span>Buy Now &amp; Checkout</span>
+                        <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                      </button>
+
+                      <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5 pt-1">
+                        <ShieldCheck
+                          className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>Verified stock · Secure storefront checkout</span>
+                      </p>
+                    </div>
                   </div>
 
                   {/* Send Seller a Message Card */}
                   <QuickMessageCard
                     sellerName={selectedProductSeller.displayName}
                     isSelf={isSelf}
+                    isAuthorized={isAuthorized}
+                    onRequireAuth={onRequireAuth}
                     onSend={async (msg) => {
                       const priceFormatted = formatCurrencyCents(
                         selectedProduct.priceCents,
@@ -2506,6 +3687,8 @@ export function MarketplaceView({
                           id: selectedProduct.id,
                           title: selectedProduct.title,
                           priceFormatted,
+                          storeName: selectedProduct.storeName,
+                          storeSlug: selectedProduct.storeSlug,
                         });
                       }
                       recordMarketplaceThreadHint({
@@ -2518,56 +3701,14 @@ export function MarketplaceView({
                       });
                     }}
                     onOpenInbox={() => {
+                      if (onOpenInbox) {
+                        onOpenInbox();
+                        return;
+                      }
                       setInboxRole('buying');
                       navigateTo('inbox');
                     }}
                   />
-
-                  {/* Quick Commerce Quantity + Add to Bag Bar */}
-                  <div className="flex items-center gap-2.5">
-                    <div className="flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60">
-                      <button
-                        type="button"
-                        onClick={() => setPdpQty((q) => Math.max(1, q - 1))}
-                        aria-label="Decrease quantity"
-                        className="min-h-[40px] w-9 flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer"
-                      >
-                        <Minus className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                      <span className="w-8 text-center text-xs font-bold tabular-nums text-slate-900 dark:text-white">
-                        {pdpQty}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPdpQty((q) => Math.min(Math.max(1, selectedProduct.stock), q + 1))
-                        }
-                        aria-label="Increase quantity"
-                        className="min-h-[40px] w-9 flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer"
-                      >
-                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                      </button>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={selectedProduct.stock === 0}
-                      onClick={() => handleAddToBag(selectedProduct, pdpQty)}
-                      className="flex-1 min-h-[42px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 text-xs font-bold transition-colors disabled:opacity-40 cursor-pointer whitespace-nowrap"
-                    >
-                      {selectedProduct.stock === 0 ? 'Out of Stock' : 'Add to Bag'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={selectedProduct.stock === 0}
-                      onClick={() => {
-                        handleAddToBag(selectedProduct, pdpQty);
-                        setBagOpen(true);
-                      }}
-                      className="min-h-[42px] px-4 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white disabled:opacity-40 cursor-pointer whitespace-nowrap shrink-0"
-                    >
-                      Checkout
-                    </button>
-                  </div>
 
                   {/* 5 Circular Quick Actions Row (Screenshot 3 & 5) */}
                   <div className="relative grid grid-cols-5 gap-1 pt-1">
@@ -2603,11 +3744,16 @@ export function MarketplaceView({
                       type="button"
                       disabled={isSelf}
                       onClick={async () => {
+                        if (!isAuthorized) {
+                          onRequireAuth?.();
+                          return;
+                        }
                         if (isSelf) return;
                         const priceFormatted = formatCurrencyCents(
                           selectedProduct.priceCents,
                           selectedProduct.currency
                         );
+                        const defaultQuestion = `Hi, is "${selectedProduct.title}" still available?`;
                         recordMarketplaceThreadHint({
                           partnerUid: selectedProduct.ownerUid,
                           role: 'buying',
@@ -2622,7 +3768,7 @@ export function MarketplaceView({
                         if (matchedBiz && onMessageBusiness) {
                           await onMessageBusiness(
                             matchedBiz,
-                            `Hi, is "${selectedProduct.title}" still available?`,
+                            defaultQuestion,
                             {
                               id: selectedProduct.id,
                               title: selectedProduct.title,
@@ -2634,7 +3780,13 @@ export function MarketplaceView({
                             }
                           );
                         } else {
-                          await onMessageSeller(selectedProduct.ownerUid);
+                          await onMessageSeller(selectedProduct.ownerUid, defaultQuestion, {
+                            id: selectedProduct.id,
+                            title: selectedProduct.title,
+                            priceFormatted,
+                            storeName: selectedProduct.storeName,
+                            storeSlug: selectedProduct.storeSlug,
+                          });
                         }
                       }}
                       className="flex flex-col items-center gap-1.5 cursor-pointer group disabled:opacity-40"
@@ -2721,7 +3873,10 @@ export function MarketplaceView({
                         >
                           Open Shopping Bag ({bagCount})
                         </button>
-                        {isSelf && (
+                        {canUseBusinessSellerTools &&
+                          (selectedProduct.businessProfileId
+                            ? manageableBusinessIds.includes(selectedProduct.businessProfileId)
+                            : isSelf) && (
                           <button
                             type="button"
                             onClick={() => {
@@ -3061,6 +4216,10 @@ export function MarketplaceView({
                     type="button"
                     disabled={isSelf}
                     onClick={async () => {
+                      if (!isAuthorized) {
+                        onRequireAuth?.();
+                        return;
+                      }
                       if (isSelf) return;
                       recordMarketplaceThreadHint({
                         partnerUid: activeSellerProfile.uid,
@@ -3075,7 +4234,13 @@ export function MarketplaceView({
                       if (matchedBiz && onMessageBusiness) {
                         await onMessageBusiness(matchedBiz);
                       } else {
-                        await onMessageSeller(activeSellerProfile.uid);
+                        await onMessageSeller(activeSellerProfile.uid, undefined, {
+                          id: activeSellerProfile.store?.id || activeSellerProfile.uid,
+                          title: `${activeSellerProfile.displayName} Marketplace`,
+                          priceFormatted: '',
+                          storeName: activeSellerProfile.displayName,
+                          storeSlug: activeSellerProfile.store?.slug || activeSellerProfile.handle,
+                        });
                       }
                     }}
                     className="flex flex-col items-center gap-1.5 cursor-pointer disabled:opacity-40"
@@ -3210,6 +4375,8 @@ export function MarketplaceView({
             <QuickMessageCard
               sellerName={activeSellerProfile.displayName}
               isSelf={activeSellerProfile.uid === profile.uid}
+              isAuthorized={isAuthorized}
+              onRequireAuth={onRequireAuth}
               onSend={async (msg) => {
                 const matchedBiz = resolveBusinessForProductOrSeller(
                   null,
@@ -3218,7 +4385,13 @@ export function MarketplaceView({
                 if (matchedBiz && onMessageBusiness) {
                   await onMessageBusiness(matchedBiz, msg);
                 } else {
-                  await onMessageSeller(activeSellerProfile.uid, msg);
+                  await onMessageSeller(activeSellerProfile.uid, msg, {
+                    id: activeSellerProfile.store?.id || activeSellerProfile.uid,
+                    title: `${activeSellerProfile.displayName} Marketplace`,
+                    priceFormatted: '',
+                    storeName: activeSellerProfile.displayName,
+                    storeSlug: activeSellerProfile.store?.slug || activeSellerProfile.handle,
+                  });
                 }
                 recordMarketplaceThreadHint({
                   partnerUid: activeSellerProfile.uid,
@@ -3228,6 +4401,10 @@ export function MarketplaceView({
                 });
               }}
               onOpenInbox={() => {
+                if (onOpenInbox) {
+                  onOpenInbox();
+                  return;
+                }
                 setInboxRole('buying');
                 navigateTo('inbox');
               }}
@@ -3287,6 +4464,8 @@ export function MarketplaceView({
                   <ProductSquareTile
                     key={prod.id}
                     product={prod}
+                    bagQuantity={bagQuantityByProductId[prod.id] || 0}
+                    onQuickAdd={(p) => handleAddToBag(p, 1)}
                     onSelect={openListingDetail}
                   />
                 ))}
@@ -3294,60 +4473,62 @@ export function MarketplaceView({
             )}
           </section>
 
-          {/* Your Listings */}
-          <section className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                Your listings ({myListings.length})
-              </h2>
-            </div>
-            {myListings.length === 0 ? (
-              <p className="text-sm text-slate-500 dark:text-slate-400">
-                No storefront listings published under this account yet.
-              </p>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {myListings.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex items-center justify-between gap-3 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => openListingDetail(item)}
-                      className="flex items-center gap-3 min-w-0 text-left flex-1 cursor-pointer"
-                    >
-                      <img
-                        src={item.imageUrl}
-                        alt={item.title}
-                        referrerPolicy="no-referrer"
-                        className="w-16 h-16 rounded-lg object-cover bg-slate-100 dark:bg-slate-800 shrink-0"
-                      />
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                          {item.title}
-                        </p>
-                        <p className="text-xs font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
-                          {formatCurrencyCents(item.priceCents, item.currency)}
-                        </p>
-                        <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                          {item.stock} available
-                        </p>
-                      </div>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleMarkSoldOrDelete(item)}
-                      aria-label={`Delete ${item.title}`}
-                      className="min-h-[36px] min-w-[36px] rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 flex items-center justify-center cursor-pointer"
-                    >
-                      <Trash2 className="w-4 h-4" aria-hidden="true" />
-                    </button>
-                  </div>
-                ))}
+          {/* Your Listings (Business-only) */}
+          {canUseBusinessSellerTools && (
+            <section className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  Your listings ({myListings.length})
+                </h2>
               </div>
-            )}
-          </section>
+              {myListings.length === 0 ? (
+                <p className="text-sm text-slate-500 dark:text-slate-400">
+                  No storefront listings published under this business account yet.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {myListings.map((item) => (
+                    <div
+                      key={item.id}
+                      className="flex items-center justify-between gap-3 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openListingDetail(item)}
+                        className="flex items-center gap-3 min-w-0 text-left flex-1 cursor-pointer"
+                      >
+                        <img
+                          src={item.imageUrl}
+                          alt={item.title}
+                          referrerPolicy="no-referrer"
+                          className="w-16 h-16 rounded-lg object-cover bg-slate-100 dark:bg-slate-800 shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {item.title}
+                          </p>
+                          <p className="text-xs font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
+                            {formatCurrencyCents(item.priceCents, item.currency)}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {item.stock} available
+                          </p>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleMarkSoldOrDelete(item)}
+                        aria-label={`Delete ${item.title}`}
+                        className="min-h-[36px] min-w-[36px] rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 flex items-center justify-center cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
         </div>
       )}
 
@@ -3355,8 +4536,11 @@ export function MarketplaceView({
       {/* SUBVIEW: ORDERS HISTORY                                             */}
       {/* =================================================================== */}
       {subView === 'orders' && (
-        <section className="w-full flex-1 px-4 sm:px-6 lg:px-8 py-5 space-y-4">
-          <div className="flex items-center justify-between gap-3 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 px-4 py-3">
+        <section
+          data-testid="marketplace-orders-view"
+          className="max-w-5xl w-full mx-auto flex-1 px-4 sm:px-6 lg:px-8 py-6 space-y-5"
+        >
+          <div className="flex items-center justify-between gap-3 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 px-4 py-3.5">
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
@@ -3366,280 +4550,324 @@ export function MarketplaceView({
               >
                 <ArrowLeft className="w-5 h-5" aria-hidden="true" />
               </button>
-              <h1 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-                My Marketplace Orders
-              </h1>
+              <div>
+                <h1 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                  My Marketplace Orders
+                </h1>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Track status, message storefronts, cancel unshipped orders, or clear past orders
+                </p>
+              </div>
             </div>
-            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
               {orders.length} {orders.length === 1 ? 'order' : 'orders'}
             </span>
           </div>
 
           {orders.length === 0 ? (
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center space-y-2">
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center space-y-3">
               <Package className="w-8 h-8 mx-auto text-slate-400" aria-hidden="true" />
-              <p className="font-semibold text-sm text-slate-900 dark:text-white">
-                No orders yet
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Items you purchase from Looma storefronts will appear here with tracking status.
-              </p>
+              <div className="space-y-1">
+                <p className="font-semibold text-sm text-slate-900 dark:text-white">
+                  No orders yet
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Items you purchase from Looma storefronts will appear here with tracking status.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSubView('home')}
+                className="min-h-[40px] px-5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-semibold cursor-pointer"
+              >
+                Browse Marketplace
+              </button>
             </div>
           ) : (
-            <div className="space-y-3">
-              {orders.map((order) => (
-                <div
-                  key={order.id}
-                  className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
-                    <div>
-                      <p className="text-sm font-bold text-slate-900 dark:text-white">
-                        {order.storeName} · #{order.id.slice(-8).toUpperCase()}
-                      </p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                        {new Date(order.createdAtMs).toLocaleDateString()} ·{' '}
-                        {order.paymentMethod.toUpperCase()} ({order.paymentStatus})
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-3">
-                      <span className="text-sm font-bold text-slate-900 dark:text-white tabular-nums">
+            <div className="space-y-4">
+              {orders.map((order) => {
+                const cancellable = canBuyerCancelOrder(order);
+                const deletable = canBuyerDeleteOrder(order);
+                const busy = orderActionSubmittingId === order.id;
+                const statusStyles =
+                  order.status === 'DELIVERED'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                    : order.status === 'SHIPPED'
+                      ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                      : order.status === 'CANCELLED'
+                        ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                        : order.status === 'REFUNDED'
+                          ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+                          : order.status === 'CONFIRMED'
+                            ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                            : 'bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800';
+
+                return (
+                  <article
+                    key={order.id}
+                    data-testid={`buyer-order-card-${order.id}`}
+                    className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4 shadow-2xs"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3 pb-3.5 border-b border-slate-100 dark:border-slate-800">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-sm font-bold text-slate-900 dark:text-white">
+                            {order.storeName} · #{order.id.slice(-8).toUpperCase()}
+                          </p>
+                          <span
+                            className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold uppercase tracking-wide ${statusStyles}`}
+                          >
+                            {order.status}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          {new Date(order.createdAtMs).toLocaleDateString()} ·{' '}
+                          {order.paymentMethod.toUpperCase()} ({order.paymentStatus})
+                          {order.shippingCity ? ` · ${order.shippingCity}` : ''}
+                        </p>
+                      </div>
+                      <span className="font-display text-base font-bold text-slate-900 dark:text-white tabular-nums">
                         {formatCurrencyCents(order.totalCents, order.currency)}
                       </span>
-                      <span className="text-xs font-semibold uppercase tracking-wide text-blue-600 dark:text-blue-400">
-                        {order.status}
-                      </span>
-                      {order.status === 'PENDING' && isFirebaseBacked && (
+                    </div>
+
+                    <div className="space-y-2">
+                      {order.items.map((item, itemIdx) => (
+                        <div
+                          key={`${item.productId}_${itemIdx}`}
+                          className="flex items-center justify-between gap-3 text-xs sm:text-sm"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {item.imageUrl ? (
+                              <img
+                                src={item.imageUrl}
+                                alt={item.title}
+                                referrerPolicy="no-referrer"
+                                className="w-9 h-9 rounded-lg object-cover bg-slate-100 dark:bg-slate-800 shrink-0"
+                              />
+                            ) : (
+                              <div className="w-9 h-9 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0">
+                                <Package className="w-4 h-4 text-slate-400" aria-hidden="true" />
+                              </div>
+                            )}
+                            <span className="text-slate-800 dark:text-slate-200 font-medium truncate">
+                              {item.quantity} × {item.title}
+                            </span>
+                          </div>
+                          <span className="text-slate-700 dark:text-slate-300 font-medium tabular-nums shrink-0">
+                            {formatCurrencyCents(item.priceCents * item.quantity, order.currency)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+
+                    {(order.shippingAddress || order.shippingCity) && (
+                      <p className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">
+                          {[order.shippingAddress, order.shippingCity, order.shippingCountry]
+                            .filter(Boolean)
+                            .join(', ')}
+                        </span>
+                      </p>
+                    )}
+
+                    <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => void cancelMarketplaceOrderBuyer(order.id)}
-                          className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
+                          data-testid={`order-receipt-btn-${order.id}`}
+                          onClick={() => setReceiptOrder(order)}
+                          className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
                         >
-                          Cancel
+                          <Receipt className="w-3.5 h-3.5" aria-hidden="true" />
+                          <span>View Receipt</span>
                         </button>
-                      )}
-                    </div>
-                  </div>
-                  <div className="space-y-2">
-                    {order.items.map((item) => (
-                      <div key={item.productId} className="flex items-center justify-between gap-3 text-xs">
-                        <span className="text-slate-800 dark:text-slate-200 font-medium truncate">
-                          {item.quantity} × {item.title}
-                        </span>
-                        <span className="text-slate-600 dark:text-slate-400 tabular-nums shrink-0">
-                          {formatCurrencyCents(item.priceCents * item.quantity, order.currency)}
-                        </span>
+                        {order.storeOwnerUid && order.storeOwnerUid !== profile.uid && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleOpenInboxChat(order.storeOwnerUid || '')
+                            }
+                            className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Message seller</span>
+                          </button>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
+
+                      <div className="flex flex-wrap items-center gap-2 ml-auto">
+                        {isPaidOnlineOrderRequiringRefund(order) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (order.storeOwnerUid && order.storeOwnerUid !== profile.uid) {
+                                void handleOpenInboxChat(order.storeOwnerUid);
+                                setToastNotice(
+                                  `Message ${order.storeName} with order #${order.id.slice(-8).toUpperCase()} to request a refund.`
+                                );
+                              } else {
+                                setToastNotice(
+                                  'Paid online orders require a seller-issued refund to cancel.'
+                                );
+                              }
+                            }}
+                            className="min-h-[36px] px-3.5 rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/70 dark:bg-amber-950/30 hover:bg-amber-100 dark:hover:bg-amber-950/60 text-xs font-semibold text-amber-800 dark:text-amber-300 cursor-pointer"
+                          >
+                            Request refund
+                          </button>
+                        )}
+                        {cancellable && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              setPendingOrderAction({ type: 'cancel', order })
+                            }
+                            className="min-h-[36px] px-3.5 rounded-lg border border-rose-200 dark:border-rose-900 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-xs font-semibold text-rose-700 dark:text-rose-300 disabled:opacity-50 cursor-pointer"
+                          >
+                            Cancel order
+                          </button>
+                        )}
+                        {deletable && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() =>
+                              setPendingOrderAction({ type: 'delete', order })
+                            }
+                            className="min-h-[36px] px-3.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:border-rose-300 hover:text-rose-600 dark:hover:border-rose-800 dark:hover:text-rose-400 text-xs font-semibold text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <span>Delete order</span>
+                          </button>
+                        )}
+                        {order.status === 'SHIPPED' && (
+                          <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                            In transit · cancellation/deletion locked
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           )}
         </section>
       )}
 
       {/* =================================================================== */}
-      {/* SUBVIEW: MARKETPLACE HOME (Screenshot 6)                            */}
+      {/* SUBVIEW: DEDICATED FULL-PAGE SPLIT CHECKOUT                         */}
+      {/* =================================================================== */}
+      {subView === 'checkout' && (
+        <MarketplaceCheckoutView
+          storeName={activeBagStore?.name || bagItems[0]?.storeName || 'Looma Storefront'}
+          storeLogoUrl={activeBagStore?.logoUrl}
+          storeVerified={Boolean(activeBagStore?.verified)}
+          bagItems={bagItems}
+          bagCurrency={bagCurrency}
+          bagSubtotalCents={bagSubtotalCents}
+          shippingCents={shippingCents}
+          couponDiscountCents={couponDiscountCents}
+          bagTotalCents={bagTotalCents}
+          shippingName={shippingName}
+          onShippingNameChange={setShippingName}
+          customerEmail={checkoutEmail}
+          onCustomerEmailChange={(value) => {
+            checkoutEmailTouchedRef.current = true;
+            setCheckoutEmail(value);
+          }}
+          shippingPhone={shippingPhone}
+          onShippingPhoneChange={setShippingPhone}
+          shippingAddress={shippingAddress}
+          onShippingAddressChange={setShippingAddress}
+          shippingCity={shippingCity}
+          onShippingCityChange={setShippingCity}
+          shippingCountry={shippingCountry}
+          onShippingCountryChange={setShippingCountry}
+          shippingState={shippingState}
+          onShippingStateChange={setShippingState}
+          shippingPostalCode={shippingPostalCode}
+          onShippingPostalCodeChange={setShippingPostalCode}
+          orderNote={orderNote}
+          onOrderNoteChange={setOrderNote}
+          paymentMethod={paymentMethod}
+          onPaymentMethodChange={(nextMethod) => {
+            checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
+            setPaymentMethod(nextMethod);
+          }}
+          checkoutConfig={checkoutConfig}
+          checkoutConfigLoading={checkoutConfigLoading}
+          checkoutConfigError={checkoutConfigError}
+          onRetryCheckoutConfig={() => setCheckoutConfigReloadSeq((n) => n + 1)}
+          selectedProvider={selectedProvider}
+          onSelectedProviderChange={(nextProvider) => {
+            checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
+            setSelectedProvider(nextProvider);
+          }}
+          upstreamConfigured={Boolean(isFirebaseBacked && proxyStatus?.upstreamConfigured)}
+          couponInput={couponInput}
+          onCouponInputChange={(val) => {
+            setCouponInput(val);
+            if (couponError) setCouponError(null);
+          }}
+          appliedCoupon={appliedCoupon}
+          couponValidating={couponValidating}
+          couponError={couponError}
+          onApplyCoupon={handleApplyCoupon}
+          onRemoveCoupon={handleRemoveCoupon}
+          onUpdateQuantity={updateBagQuantity}
+          onRemoveItem={(productId) => {
+            checkoutAttemptKeyRef.current = createCheckoutAttemptKey('ord');
+            setBagItems((prev) => prev.filter((item) => item.productId !== productId));
+          }}
+          submittingOrder={submittingOrder}
+          checkoutError={checkoutError}
+          confirmedOrder={confirmedOrder}
+          pendingVerification={pendingVerification}
+          retryingVerification={retryingVerification}
+          onRetryVerification={handleRetryVerification}
+          onDismissVerification={handleDismissVerification}
+          codConfirmed={codConfirmed}
+          onCodConfirmedChange={setCodConfirmed}
+          onOpenReceipt={
+            confirmedOrder
+              ? () => {
+                  const matched =
+                    confirmedOrder.fullOrder ||
+                    orders.find((o) => o.id === confirmedOrder.id) ||
+                    null;
+                  if (matched) setReceiptOrder(matched);
+                }
+              : undefined
+          }
+          onSubmitOrder={handlePlaceOrder}
+          onBack={navigateBack}
+          onViewOrders={() => {
+            setConfirmedOrder(null);
+            navigateTo('orders');
+          }}
+          onContinueShopping={() => {
+            setConfirmedOrder(null);
+            setSubView('home');
+          }}
+          accountEmail={accountEmail}
+        />
+      )}
+
+      {/* =================================================================== */}
+      {/* SUBVIEW: MARKETPLACE HOME                                           */}
       {/* =================================================================== */}
       {subView === 'home' && (
-        <div className="w-full flex-1 flex flex-col">
-          {/* Top Header */}
-          <div className="px-4 sm:px-6 lg:px-8 pt-4 pb-2.5 flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              {hasActiveFilter && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedCategory('All');
-                    setSelectedStoreId('all');
-                    setSearchQuery('');
-                    setSearchDraft('');
-                    setLocalOnly(false);
-                    setSelectedCountry('ALL');
-                  }}
-                  aria-label="Reset Marketplace filters"
-                  className="min-h-[36px] min-w-[36px] rounded-full flex items-center justify-center text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  <ChevronLeft className="w-6 h-6" aria-hidden="true" />
-                </button>
-              )}
-              <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white">
-                Marketplace
-              </h1>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => navigateTo('search')}
-                aria-label="Search Marketplace"
-                className="min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-slate-800 dark:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <Search className="w-5 h-5" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setBagOpen(true)}
-                aria-label="Open Shopping Bag"
-                className="relative min-h-[40px] px-3 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white cursor-pointer"
-              >
-                <ShoppingBag className="w-4 h-4" aria-hidden="true" />
-                <span className="tabular-nums hidden sm:inline">Bag</span>
-                {bagCount > 0 && (
-                  <span className="w-5 h-5 rounded-full bg-blue-600 text-white text-[11px] font-bold flex items-center justify-center tabular-nums">
-                    {bagCount}
-                  </span>
-                )}
-              </button>
-            </div>
-          </div>
-
-          {/* Horizontal Action Buttons Bar: Inbox | Categories | Search | Orders */}
-          <div className="px-4 sm:px-6 lg:px-8 pb-3 flex items-center gap-2 overflow-x-auto no-scrollbar border-b border-slate-100 dark:border-slate-800/80">
-
-            <button
-              type="button"
-              onClick={() => {
-                if (!isAuthorized) {
-                  onRequireAuth?.();
-                  return;
-                }
-                navigateTo('inbox');
-              }}
-              className="min-h-[38px] px-4 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-white flex items-center gap-1.5 text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Inbox className="w-4 h-4 sm:hidden" aria-hidden="true" />
-              <span>Inbox</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => navigateTo('categories')}
-              className={`min-h-[38px] px-4 rounded-full flex items-center gap-1.5 text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
-                selectedCategory !== 'All'
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-white'
-              }`}
-            >
-              <LayoutGrid className="w-4 h-4 sm:hidden" aria-hidden="true" />
-              <span>Categories</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => navigateTo('search')}
-              className={`min-h-[38px] px-4 rounded-full flex items-center gap-1.5 text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer ${
-                searchQuery
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-white'
-              }`}
-            >
-              <span>Search</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                if (!isAuthorized) {
-                  onRequireAuth?.();
-                  return;
-                }
-                navigateTo('orders');
-              }}
-              className="min-h-[38px] px-4 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-white flex items-center gap-1.5 text-sm font-semibold whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <span>Orders</span>
-            </button>
-          </div>
-
-          {/* Active filter indicator strip when filtered */}
-          {hasActiveFilter && (
-            <div className="px-4 sm:px-6 lg:px-8 py-2.5 bg-slate-50 dark:bg-slate-900/60 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 flex-wrap text-slate-700 dark:text-slate-300 font-medium">
-                <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />
-                {selectedCategory !== 'All' && <span>Category: {selectedCategory}</span>}
-                {activeStore && <span>Storefront: {activeStore.name}</span>}
-                {selectedCountry !== 'ALL' && (
-                  <span>
-                    Country: {resolveCountryOption(selectedCountry)?.name || selectedCountry}
-                  </span>
-                )}
-                {localOnly && <span>Local only ({marketLocation})</span>}
-                {searchQuery && <span>Search: &ldquo;{searchQuery}&rdquo;</span>}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedCategory('All');
-                  setSelectedStoreId('all');
-                  setSearchQuery('');
-                  setSearchDraft('');
-                  setLocalOnly(false);
-                  setSelectedCountry('ALL');
-                }}
-                className="font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap"
-              >
-                Clear
-              </button>
-            </div>
-          )}
-
-          {/* Today's picks + Clickable Location · Radius header */}
-          <div className="px-4 sm:px-6 lg:px-8 py-3.5 flex items-center justify-between gap-3">
-            <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white">
-              {selectedCategory !== 'All'
-                ? selectedCategory
-                : activeStore
-                  ? activeStore.name
-                  : "Today's picks"}
-            </h2>
-            <button
-              type="button"
-              onClick={() => {
-                setLocationInput(marketLocation);
-                setCountryInput(selectedCountry);
-                setRadiusInput(radiusKm);
-                setLocationModalOpen(true);
-              }}
-              className="flex items-center gap-1 text-sm font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
-            >
-              <MapPin className="w-4 h-4" aria-hidden="true" />
-              <span>
-                {selectedCountry !== 'ALL'
-                  ? `${resolveCountryOption(selectedCountry)?.name || selectedCountry} · ${marketLocation}`
-                  : `${marketLocation} · ${radiusKm} km`}
-              </span>
-            </button>
-          </div>
-
-          {/* Product Grid */}
-          <div className="px-4 sm:px-6 lg:px-8 pb-8 flex-1">
-            {loading ? (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4 lg:gap-5">
-                {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => (
-                  <div key={n} className="space-y-2 animate-pulse">
-                    <div className="aspect-square rounded-lg bg-slate-100 dark:bg-slate-800" />
-                    <div className="h-3.5 w-3/4 rounded bg-slate-100 dark:bg-slate-800" />
-                  </div>
-                ))}
-              </div>
-            ) : filteredProducts.length === 0 ? (
-              <div className="py-16 text-center space-y-3">
-                <ShoppingBag className="w-9 h-9 mx-auto text-slate-400" aria-hidden="true" />
-                <div className="space-y-1">
-                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                    {hasActiveFilter
-                      ? 'No listings match your current filters'
-                      : 'No listings available yet'}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {hasActiveFilter
-                      ? 'Try clearing filters or browsing another category.'
-                      : 'Check back soon or browse published storefronts and categories.'}
-                  </p>
-                </div>
-                {hasActiveFilter && (
-                  <div className="flex items-center justify-center gap-2 pt-1">
+        <div className="w-full flex-1 flex flex-col bg-white dark:bg-slate-950">
+          {/* Modern Marketplace Header & Workspace Toolbar */}
+          <div className="border-b border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-950">
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 space-y-3.5">
+              <div className="flex items-center justify-between gap-4">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {hasActiveFilter && (
                     <button
                       type="button"
                       onClick={() => {
@@ -3650,24 +4878,682 @@ export function MarketplaceView({
                         setLocalOnly(false);
                         setSelectedCountry('ALL');
                       }}
-                      className="min-h-[38px] px-4 rounded-full border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
+                      aria-label="Reset Marketplace filters"
+                      className="min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
                     >
-                      Clear filters
+                      <ChevronLeft className="w-5 h-5" aria-hidden="true" />
+                    </button>
+                  )}
+                  <h1 className="font-display text-2xl sm:text-[1.75rem] font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
+                    Marketplace
+                  </h1>
+                </div>
+
+                {/* Inline Desktop Search */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const clean = searchDraft.trim();
+                    if (clean) {
+                      setRecentSearches((prev) => upsertRecentSearch(prev, clean));
+                    }
+                    setSearchQuery(clean);
+                  }}
+                  className="hidden md:flex flex-1 max-w-md relative"
+                >
+                  <Search
+                    className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={searchDraft}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSearchDraft(val);
+                      if (!val.trim()) setSearchQuery('');
+                    }}
+                    placeholder="Search products, categories, or storefronts..."
+                    aria-label="Search Marketplace listings"
+                    className="w-full min-h-[40px] pl-10 pr-9 rounded-xl bg-slate-100/90 dark:bg-slate-900 border border-transparent focus:border-blue-600/40 dark:focus:border-blue-400/50 focus:bg-white dark:focus:bg-slate-900 text-sm text-slate-900 dark:text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-600/15 transition-colors"
+                  />
+                  {searchDraft && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchDraft('');
+                        setSearchQuery('');
+                      }}
+                      aria-label="Clear search"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" aria-hidden="true" />
+                    </button>
+                  )}
+                </form>
+
+                {/* Right Utility Actions: Location + Bag */}
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => navigateTo('search')}
+                    aria-label="Open full search"
+                    className="md:hidden min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-900 cursor-pointer"
+                  >
+                    <Search className="w-4 h-4" aria-hidden="true" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocationInput(marketLocation);
+                      setCountryInput(selectedCountry);
+                      setRadiusInput(radiusKm);
+                      setLocationModalOpen(true);
+                    }}
+                    className="hidden sm:inline-flex min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-900 items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+                  >
+                    <MapPin className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+                    <span className="max-w-[140px] truncate">
+                      {selectedCountry !== 'ALL'
+                        ? resolveCountryOption(selectedCountry)?.name || selectedCountry
+                        : marketLocation}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setBagOpen(true)}
+                    aria-label="Open Shopping Bag"
+                    className="min-h-[40px] px-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 flex items-center gap-2 text-xs font-semibold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    <ShoppingBag className="w-4 h-4" aria-hidden="true" />
+                    <span>Bag</span>
+                    <span className="tabular-nums opacity-85">({bagCount})</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Clean Single-Line Navigation Links */}
+              <nav
+                aria-label="Marketplace sections"
+                className="flex items-center gap-6 overflow-x-auto no-scrollbar text-sm"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedCategory('All');
+                    setSelectedStoreId('all');
+                    setSearchQuery('');
+                    setSearchDraft('');
+                    setLocalOnly(false);
+                    setSelectedCountry('ALL');
+                  }}
+                  className={`py-1 font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
+                    !hasActiveFilter
+                      ? 'border-slate-900 dark:border-white text-slate-900 dark:text-white'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Explore
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigateTo('categories')}
+                  className={`py-1 font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
+                    selectedCategory !== 'All'
+                      ? 'border-blue-600 dark:border-blue-400 text-blue-600 dark:text-blue-400'
+                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  Categories
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isAuthorized) {
+                      onRequireAuth?.();
+                      return;
+                    }
+                    navigateTo('inbox');
+                  }}
+                  className="py-1 font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                >
+                  Inbox
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isAuthorized) {
+                      onRequireAuth?.();
+                      return;
+                    }
+                    navigateTo('orders');
+                  }}
+                  className="py-1 font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white tabular-nums"
+                >
+                  Orders{orders.length > 0 ? ` (${orders.length})` : ''}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!isAuthorized) {
+                      onRequireAuth?.();
+                      return;
+                    }
+                    navigateTo('account');
+                  }}
+                  className="py-1 font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white tabular-nums"
+                >
+                  Saved{savedListingIds.length > 0 ? ` (${savedListingIds.length})` : ''}
+                </button>
+              </nav>
+            </div>
+          </div>
+
+          {/* Main Marketplace Body */}
+          <div className="max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-10 flex-1">
+            {/* Editorial Split Hero (shown on unfiltered home only) */}
+            {!hasActiveFilter && (
+              <section
+                aria-label="Featured Marketplace Showcase"
+                className="rounded-2xl overflow-hidden border border-slate-200/90 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 grid grid-cols-1 lg:grid-cols-12 items-stretch"
+              >
+                <div className="lg:col-span-6 p-7 sm:p-10 lg:p-12 flex flex-col justify-center gap-5">
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    <span>Verified Storefronts</span>
+                    <span className="mx-2" aria-hidden="true">·</span>
+                    <span>Direct Checkout</span>
+                    <span className="mx-2" aria-hidden="true">·</span>
+                    <span>{stores.length > 0 ? `${stores.length} Active Shops` : 'Curated Goods'}</span>
+                  </p>
+
+                  <h2 className="font-display text-3xl sm:text-4xl lg:text-[2.5rem] font-bold tracking-tight text-slate-900 dark:text-white leading-[1.12] [text-wrap:balance]">
+                    Everyday essentials from independent storefronts.
+                  </h2>
+
+                  <p className="text-sm sm:text-base text-slate-600 dark:text-slate-400 leading-relaxed max-w-md">
+                    Shop vetted listings, chat directly with store owners, and complete checkout with transparent delivery and promo support.
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const el = document.getElementById('marketplace-catalog');
+                        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      }}
+                      className="min-h-[44px] px-5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 text-sm font-semibold transition-colors cursor-pointer inline-flex items-center gap-2 whitespace-nowrap"
+                    >
+                      <span>Shop collection</span>
+                      <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigateTo('categories')}
+                      className="min-h-[44px] px-5 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-800 text-slate-900 dark:text-white text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      Browse categories
                     </button>
                   </div>
-                )}
-              </div>
-            ) : (
-              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3 sm:gap-4 lg:gap-5">
-                {filteredProducts.map((product) => (
-                  <ProductSquareTile
-                    key={product.id}
-                    product={product}
-                    onSelect={openListingDetail}
-                  />
-                ))}
-              </div>
+                </div>
+
+                <div
+                  className="lg:col-span-6 relative min-h-[260px] sm:min-h-[320px] lg:min-h-[380px] bg-slate-900 overflow-hidden select-none group"
+                  onMouseEnter={() => setHeroSlidePaused(true)}
+                  onMouseLeave={() => setHeroSlidePaused(false)}
+                  onFocus={() => setHeroSlidePaused(true)}
+                  onBlur={() => setHeroSlidePaused(false)}
+                  data-testid="marketplace-hero-slideshow"
+                >
+                  {heroShowcaseProducts.length > 0 ? (
+                    <>
+                      {heroShowcaseProducts.map((prod, idx) => {
+                        const isActive = idx === safeHeroIndex;
+                        const isBefore = idx < safeHeroIndex;
+                        const priceText = formatCurrencyCents(prod.priceCents, prod.currency);
+                        return (
+                          <div
+                            key={prod.id}
+                            aria-hidden={!isActive}
+                            data-testid={isActive ? 'marketplace-hero-active-slide' : undefined}
+                            data-product-id={prod.id}
+                            className={`absolute inset-0 transition-[opacity,transform] duration-700 ease-out motion-reduce:transition-none ${
+                              isActive
+                                ? 'opacity-100 translate-x-0 z-10 pointer-events-auto'
+                                : isBefore
+                                  ? 'opacity-0 -translate-x-5 z-0 pointer-events-none'
+                                  : 'opacity-0 translate-x-5 z-0 pointer-events-none'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              tabIndex={isActive ? 0 : -1}
+                              onClick={() => openListingDetail(prod)}
+                              aria-label={`View featured product ${prod.title}`}
+                              className="w-full h-full block text-left relative cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
+                            >
+                              <img
+                                src={prod.imageUrl}
+                                alt={prod.title}
+                                referrerPolicy="no-referrer"
+                                onError={() => {
+                                  setFailedHeroProductIds((prev) =>
+                                    prev.includes(prod.id) ? prev : [...prev, prod.id]
+                                  );
+                                }}
+                                className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.03] motion-reduce:transition-none"
+                              />
+                              <div className="absolute inset-x-0 bottom-0 h-36 bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-transparent pointer-events-none" />
+                              <div className="absolute inset-x-0 bottom-0 p-4 sm:p-5 pr-24 flex flex-col gap-1 pointer-events-none">
+                                <p className="text-[11px] font-medium text-slate-200/90 truncate">
+                                  <span>{prod.storeName}</span>
+                                  {prod.category && (
+                                    <>
+                                      <span className="mx-1.5" aria-hidden="true">·</span>
+                                      <span>{prod.category}</span>
+                                    </>
+                                  )}
+                                </p>
+                                <p className="font-display text-base sm:text-lg font-bold text-white leading-snug truncate">
+                                  {prod.title}
+                                </p>
+                                <div className="flex items-center gap-3 text-xs sm:text-sm font-semibold text-white tabular-nums">
+                                  <span>{priceText}</span>
+                                  <span className="text-xs font-medium text-slate-200 inline-flex items-center gap-1 opacity-90 group-hover:opacity-100">
+                                    <span>View item</span>
+                                    <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                                  </span>
+                                </div>
+                              </div>
+                            </button>
+                          </div>
+                        );
+                      })}
+
+                      {heroShowcaseProducts.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setHeroSlideIndex(
+                                (prev) =>
+                                  (prev - 1 + heroShowcaseProducts.length) %
+                                  heroShowcaseProducts.length
+                              )
+                            }
+                            aria-label="Previous featured product"
+                            className="absolute left-3 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-slate-950/65 hover:bg-slate-950/85 text-white backdrop-blur-sm flex items-center justify-center transition-colors cursor-pointer"
+                          >
+                            <ChevronLeft className="w-4 h-4" aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setHeroSlideIndex(
+                                (prev) => (prev + 1) % heroShowcaseProducts.length
+                              )
+                            }
+                            aria-label="Next featured product"
+                            className="absolute right-3 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-slate-950/65 hover:bg-slate-950/85 text-white backdrop-blur-sm flex items-center justify-center transition-colors cursor-pointer"
+                          >
+                            <ChevronRight className="w-4 h-4" aria-hidden="true" />
+                          </button>
+
+                          <div
+                            className="absolute bottom-4 right-4 z-20 flex items-center gap-1.5"
+                            role="tablist"
+                            aria-label="Featured product slides"
+                          >
+                            {heroShowcaseProducts.map((prod, idx) => {
+                              const active = idx === safeHeroIndex;
+                              return (
+                                <button
+                                  key={prod.id}
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={active}
+                                  aria-label={`Show ${prod.title}`}
+                                  onClick={() => setHeroSlideIndex(idx)}
+                                  className={`h-1.5 rounded-full transition-all duration-300 cursor-pointer ${
+                                    active
+                                      ? 'w-5 bg-white'
+                                      : 'w-1.5 bg-white/45 hover:bg-white/75'
+                                  }`}
+                                />
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
+                    </>
+                  ) : (
+                    <img
+                      src={marketplaceHeroImg}
+                      alt="Curated marketplace objects including leather bag, brushed aluminum headphones, espresso cup, and minimalist watch on travertine stone"
+                      className="w-full h-full object-cover"
+                    />
+                  )}
+                </div>
+              </section>
             )}
+
+            {/* Category Filter Rail */}
+            <div className="space-y-4">
+              <div
+                role="tablist"
+                aria-label="Filter by category"
+                className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedCategory === 'All'}
+                  onClick={() => setSelectedCategory('All')}
+                  className={`min-h-[38px] px-4 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                    selectedCategory === 'All'
+                      ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                      : 'bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  All
+                </button>
+                {TOP_MARKETPLACE_CATEGORIES.map((cat) => {
+                  const active = selectedCategory === cat.name;
+                  return (
+                    <button
+                      key={cat.name}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => {
+                        setSelectedCategory(active ? 'All' : cat.name);
+                        setSelectedStoreId('all');
+                      }}
+                      className={`min-h-[38px] px-4 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                        active
+                          ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
+                          : 'bg-slate-100 dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {cat.name}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Active filter indicator strip when filtered */}
+              {hasActiveFilter && (
+                <div className="rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 px-4 py-2.5 flex items-center justify-between gap-3 text-xs">
+                  <div className="flex items-center gap-2 flex-wrap text-slate-700 dark:text-slate-300 font-medium">
+                    <SlidersHorizontal className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
+                    {selectedCategory !== 'All' && <span>Category: {selectedCategory}</span>}
+                    {activeStore && <span>Storefront: {activeStore.name}</span>}
+                    {selectedCountry !== 'ALL' && (
+                      <span>
+                        Country: {resolveCountryOption(selectedCountry)?.name || selectedCountry}
+                      </span>
+                    )}
+                    {localOnly && <span>Local only ({marketLocation})</span>}
+                    {searchQuery && <span>Search: &ldquo;{searchQuery}&rdquo;</span>}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedCategory('All');
+                      setSelectedStoreId('all');
+                      setSearchQuery('');
+                      setSearchDraft('');
+                      setLocalOnly(false);
+                      setSelectedCountry('ALL');
+                    }}
+                    className="font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap"
+                  >
+                    Clear filters
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Featured Storefronts Strip (unfiltered view with stores) */}
+            {!hasActiveFilter && stores.length > 0 && (() => {
+              const populatedStores = stores.filter((st) =>
+                products.some((p) => p.storeId === st.id)
+              );
+              const displayedStores = (
+                populatedStores.length > 0 ? populatedStores : stores
+              ).slice(0, 8);
+              return (
+                <section aria-label="Featured Storefronts" className="space-y-4">
+                  <div className="flex items-baseline justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+                        Featured storefronts
+                      </h2>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        Shop directly from verified businesses on Looma
+                      </p>
+                    </div>
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                      {displayedStores.length}{' '}
+                      {displayedStores.length === 1 ? 'store' : 'stores'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-stretch gap-3 overflow-x-auto no-scrollbar pb-1">
+                    {displayedStores.map((st) => {
+                      const count = products.filter((p) => p.storeId === st.id).length;
+                      return (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedStoreId(st.id);
+                            setSelectedCategory('All');
+                          }}
+                          className="min-w-[220px] max-w-[260px] p-3.5 rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-slate-300 dark:hover:border-slate-700 transition-colors flex items-center gap-3 text-left shrink-0 cursor-pointer"
+                        >
+                          <AvatarFallback
+                            src={st.logoUrl}
+                            name={st.name}
+                            sizeClass="w-10 h-10"
+                            textClass="text-xs"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1">
+                              <span className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                                {st.name}
+                              </span>
+                              {st.verified && <VerifiedBadge size={14} />}
+                            </div>
+                            <p className="text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                              {count > 0
+                                ? `${count} ${count === 1 ? 'item' : 'items'}${st.location ? ` · ${st.location}` : ''}`
+                                : st.tagline || st.location || 'Verified storefront'}
+                            </p>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })()}
+
+            {/* Product Catalog Grid & Storefront Map Section */}
+            <section id="marketplace-catalog" className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-baseline gap-2.5">
+                  <h2 className="font-display text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+                    {catalogViewMode === 'map'
+                      ? 'Storefront map'
+                      : selectedCategory !== 'All'
+                        ? selectedCategory
+                        : activeStore
+                          ? activeStore.name
+                          : "Today's picks"}
+                  </h2>
+                  {!loading && catalogViewMode === 'grid' && (
+                    <span className="text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                      {filteredProducts.length}{' '}
+                      {filteredProducts.length === 1 ? 'listing' : 'listings'}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-3">
+                  <div
+                    role="group"
+                    aria-label="Catalog display mode"
+                    data-testid="marketplace-view-mode-toggle"
+                    className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 p-0.5"
+                  >
+                    <button
+                      type="button"
+                      aria-pressed={catalogViewMode === 'grid'}
+                      onClick={() => setCatalogViewMode('grid')}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                        catalogViewMode === 'grid'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Grid</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={catalogViewMode === 'map'}
+                      onClick={() => setCatalogViewMode('map')}
+                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                        catalogViewMode === 'map'
+                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-2xs'
+                          : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      <MapIcon className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Map</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocationInput(marketLocation);
+                      setCountryInput(selectedCountry);
+                      setRadiusInput(radiusKm);
+                      setLocationModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap shrink-0 tabular-nums"
+                  >
+                    <MapPin className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>
+                      {selectedCountry !== 'ALL'
+                        ? `${resolveCountryOption(selectedCountry)?.name || selectedCountry} · ${marketLocation}`
+                        : `${marketLocation} · ${radiusKm} km`}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {catalogViewMode === 'map' ? (
+                <MarketplaceMapExplorer
+                  stores={stores}
+                  products={products}
+                  marketLocation={marketLocation}
+                  selectedCountry={selectedCountry}
+                  onSelectStorefront={(store) => {
+                    setSelectedStoreId(store.id);
+                    setSelectedCategory('All');
+                    setCatalogViewMode('grid');
+                  }}
+                  onOpenBusinessProfile={onOpenBusinessProfile}
+                  onClose={() => setCatalogViewMode('grid')}
+                />
+              ) : loading ? (
+                <ProductGridSkeletonRow count={8} />
+              ) : filteredProducts.length === 0 ? (
+                <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 py-16 px-6 text-center space-y-3">
+                  <ShoppingBag className="w-9 h-9 mx-auto text-slate-400" aria-hidden="true" />
+                  <div className="space-y-1">
+                    <p className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                      {hasActiveFilter
+                        ? 'No listings match your current filters'
+                        : 'No listings available yet'}
+                    </p>
+                    <p className="text-sm text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
+                      {hasActiveFilter
+                        ? 'Try clearing filters or browsing another category.'
+                        : 'Check back soon or browse published storefronts and categories.'}
+                    </p>
+                  </div>
+                  {hasActiveFilter && (
+                    <div className="pt-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCategory('All');
+                          setSelectedStoreId('all');
+                          setSearchQuery('');
+                          setSearchDraft('');
+                          setLocalOnly(false);
+                          setSelectedCountry('ALL');
+                        }}
+                        className="min-h-[40px] px-5 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-semibold cursor-pointer"
+                      >
+                        Clear filters
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-6">
+                  <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-5 sm:gap-6">
+                    {paginatedProducts.items.map((product, index) => (
+                      <ProductSquareTile
+                        key={product.id}
+                        product={product}
+                        priority={index < 4}
+                        bagQuantity={bagQuantityByProductId[product.id] || 0}
+                        onSelect={openListingDetail}
+                        onQuickAdd={(prod) => handleAddToBag(prod, 1)}
+                        isSaved={savedListingIds.includes(product.id)}
+                        onToggleSave={(prod) => {
+                          const already = savedListingIds.includes(prod.id);
+                          setSavedListingIds((prev) => toggleStringListItem(prev, prod.id));
+                          setToastNotice(
+                            already
+                              ? `Removed "${prod.title}" from Saved.`
+                              : `Saved "${prod.title}" to your Marketplace account.`
+                          );
+                        }}
+                      />
+                    ))}
+                  </div>
+
+                  {loadingMoreProducts && <ProductGridSkeletonRow count={4} />}
+
+                  {paginatedProducts.hasMore && (
+                    <div
+                      ref={marketplaceSentinelRef}
+                      data-testid="marketplace-infinite-sentinel"
+                      className="flex flex-col items-center gap-2 pt-2"
+                    >
+                      <button
+                        type="button"
+                        onClick={handleLoadMoreProducts}
+                        disabled={loadingMoreProducts}
+                        className="min-h-[44px] px-5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        {loadingMoreProducts
+                          ? 'Loading more listings...'
+                          : `Load more listings (${paginatedProducts.remaining} more)`}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
           </div>
         </div>
       )}
@@ -3720,13 +5606,30 @@ export function MarketplaceView({
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+              <label
+                htmlFor="marketplace-location-city-input"
+                className="text-xs font-semibold text-slate-700 dark:text-slate-300"
+              >
                 City or Neighborhood
               </label>
-              <input
-                type="text"
+              <PlacesAddressAutocompleteInput
+                id="marketplace-location-city-input"
+                testId="marketplace-location-city-input"
+                mode="city"
+                regionCode={countryInput}
                 value={locationInput}
-                onChange={(e) => setLocationInput(e.target.value)}
+                onChange={setLocationInput}
+                onPlaceSelected={(parsed) => {
+                  if (parsed.city) {
+                    setLocationInput(parsed.city);
+                  }
+                  const matchedCountry =
+                    resolveCountryOption(parsed.countryCode) ||
+                    resolveCountryOption(parsed.countryName);
+                  if (matchedCountry) {
+                    setCountryInput(matchedCountry.code);
+                  }
+                }}
                 placeholder="Enter city (e.g. Kade, Accra, San Francisco)"
                 className="w-full min-h-[42px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-sm"
               />
@@ -3841,19 +5744,19 @@ export function MarketplaceView({
       })()}
 
       {/* =================================================================== */}
-      {/* SHOPPING BAG & CHECKOUT SLIDE-OVER DRAWER                           */}
+      {/* SHOPPING BAG PREVIEW SLIDE-OVER DRAWER                              */}
       {/* =================================================================== */}
       {bagOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex justify-end"
           role="dialog"
           aria-modal="true"
-          aria-label="Shopping Bag and Checkout"
+          aria-label="Shopping Bag"
         >
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 h-full flex flex-col border-l border-slate-200 dark:border-slate-800 shadow-2xl">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+          <div className="w-full max-w-md bg-white dark:bg-slate-950 h-full flex flex-col border-l border-slate-200 dark:border-slate-800 shadow-2xl">
+            <div className="px-6 py-5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
               <div>
-                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                <h2 className="font-display text-lg font-bold text-slate-900 dark:text-white tabular-nums">
                   Shopping Bag ({bagCount})
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -3866,103 +5769,70 @@ export function MarketplaceView({
                 aria-label="Close shopping bag"
                 className="min-h-[40px] min-w-[40px] rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
               >
-                <X className="w-4 h-4" aria-hidden="true" />
+                <X className="w-5 h-5" aria-hidden="true" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-5 space-y-5">
-              {confirmedOrder ? (
-                <div className="rounded-2xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50/70 dark:bg-emerald-950/30 p-5 space-y-3">
-                  <div className="flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
-                    <CheckCircle2 className="w-5 h-5" aria-hidden="true" />
-                    <h3 className="font-display text-sm font-bold">
-                      Order #{confirmedOrder.id.slice(-8).toUpperCase()} Confirmed
-                    </h3>
+            <div className="flex-1 overflow-y-auto px-6 py-5">
+              {bagItems.length === 0 ? (
+                <div className="py-16 text-center space-y-3">
+                  <ShoppingBag className="w-10 h-10 mx-auto text-slate-400" aria-hidden="true" />
+                  <div className="space-y-1">
+                    <p className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                      Your bag is empty
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 max-w-xs mx-auto">
+                      Add products from any storefront to preview your order and proceed to checkout.
+                    </p>
                   </div>
-                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-                    Your order with <span className="font-semibold">{confirmedOrder.storeName}</span> for{' '}
-                    <span className="font-semibold tabular-nums">
-                      {formatCurrencyCents(confirmedOrder.totalCents, confirmedOrder.currency)}
-                    </span>{' '}
-                    has been recorded and sent to the storefront fulfillment queue.
-                  </p>
-                  <div className="flex items-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setBagOpen(false);
-                        setConfirmedOrder(null);
-                        navigateTo('orders');
-                      }}
-                      className="min-h-[40px] px-4 py-2 rounded-lg bg-slate-900 text-white dark:bg-white dark:text-slate-900 text-xs font-semibold cursor-pointer"
-                    >
-                      View My Orders
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setConfirmedOrder(null);
-                        setBagOpen(false);
-                      }}
-                      className="min-h-[40px] px-4 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
-                    >
-                      Continue Shopping
-                    </button>
-                  </div>
-                </div>
-              ) : bagItems.length === 0 ? (
-                <div className="py-12 text-center space-y-2">
-                  <ShoppingBag className="w-8 h-8 mx-auto text-slate-400" aria-hidden="true" />
-                  <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                    Your bag is empty
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    Add products from any published storefront to start checkout.
-                  </p>
                 </div>
               ) : (
-                <>
-                  <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {bagItems.map((item) => (
-                      <div key={item.productId} className="py-3 flex items-center gap-3">
-                        <div className="w-16 h-12 rounded-lg overflow-hidden bg-slate-100 dark:bg-slate-800 shrink-0">
-                          {item.imageUrl ? (
-                            <img
-                              src={item.imageUrl}
-                              alt={item.title}
-                              referrerPolicy="no-referrer"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : null}
-                        </div>
-                        <div className="flex-1 min-w-0">
-                          <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {bagItems.map((item) => (
+                    <div key={item.productId} className="py-4 first:pt-0 flex items-start gap-3.5">
+                      <div className="w-16 h-20 rounded-xl overflow-hidden bg-slate-100 dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 shrink-0 flex items-center justify-center">
+                        {item.imageUrl ? (
+                          <img
+                            src={item.imageUrl}
+                            alt={item.title}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <Package className="w-5 h-5 text-slate-400" aria-hidden="true" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0 space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white leading-snug line-clamp-2">
                             {item.title}
                           </p>
-                          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                            {formatCurrencyCents(item.priceCents, item.currency)}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => updateBagQuantity(item.productId, -1)}
-                            aria-label={`Decrease ${item.title} quantity`}
-                            className="w-7 h-7 rounded-md border border-slate-200 dark:border-slate-700 flex items-center justify-center cursor-pointer"
-                          >
-                            <Minus className="w-3 h-3" aria-hidden="true" />
-                          </button>
-                          <span className="w-6 text-center text-xs font-semibold tabular-nums">
-                            {item.quantity}
+                          <span className="text-sm font-semibold text-slate-900 dark:text-white tabular-nums shrink-0">
+                            {formatCurrencyCents(item.priceCents * item.quantity, item.currency)}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => updateBagQuantity(item.productId, 1)}
-                            aria-label={`Increase ${item.title} quantity`}
-                            className="w-7 h-7 rounded-md border border-slate-200 dark:border-slate-700 flex items-center justify-center cursor-pointer"
-                          >
-                            <Plus className="w-3 h-3" aria-hidden="true" />
-                          </button>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900">
+                            <button
+                              type="button"
+                              onClick={() => updateBagQuantity(item.productId, -1)}
+                              aria-label={`Decrease ${item.title} quantity`}
+                              className="w-8 h-8 flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer"
+                            >
+                              <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <span className="w-7 text-center text-xs font-semibold tabular-nums text-slate-900 dark:text-white">
+                              {item.quantity}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => updateBagQuantity(item.productId, 1)}
+                              aria-label={`Increase ${item.title} quantity`}
+                              className="w-8 h-8 flex items-center justify-center text-slate-700 dark:text-slate-200 cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
                           <button
                             type="button"
                             onClick={() =>
@@ -3971,174 +5841,127 @@ export function MarketplaceView({
                               )
                             }
                             aria-label={`Remove ${item.title}`}
-                            className="w-7 h-7 rounded-md text-slate-400 hover:text-rose-600 flex items-center justify-center cursor-pointer"
+                            className="w-8 h-8 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 flex items-center justify-center cursor-pointer transition-colors"
                           >
-                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            <Trash2 className="w-4 h-4" aria-hidden="true" />
                           </button>
                         </div>
                       </div>
-                    ))}
-                  </div>
-
-                  <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 p-4 space-y-1.5 text-xs tabular-nums">
-                    <div className="flex justify-between text-slate-600 dark:text-slate-400">
-                      <span>Subtotal</span>
-                      <span>{formatCurrencyCents(bagSubtotalCents, bagCurrency)}</span>
                     </div>
-                    <div className="flex justify-between text-slate-600 dark:text-slate-400">
-                      <span>Shipping</span>
-                      <span>
-                        {shippingCents === 0
-                          ? 'Free'
-                          : formatCurrencyCents(shippingCents, bagCurrency)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between pt-2 border-t border-slate-200 dark:border-slate-800 text-sm font-bold text-slate-900 dark:text-white">
-                      <span>Total</span>
-                      <span>{formatCurrencyCents(bagTotalCents, bagCurrency)}</span>
-                    </div>
-                  </div>
-
-                  <form id="marketplace-checkout-form" onSubmit={handlePlaceOrder} className="space-y-3">
-                    <h3 className="font-display text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-                      Delivery &amp; Payment
-                    </h3>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <input
-                        type="text"
-                        required
-                        value={shippingName}
-                        onChange={(e) => setShippingName(e.target.value)}
-                        placeholder="Recipient full name"
-                        className="min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-                      />
-                      <input
-                        type="tel"
-                        required
-                        value={shippingPhone}
-                        onChange={(e) => setShippingPhone(e.target.value)}
-                        placeholder="Phone number"
-                        className="min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-                      />
-                    </div>
-                    <input
-                      type="text"
-                      required
-                      value={shippingAddress}
-                      onChange={(e) => setShippingAddress(e.target.value)}
-                      placeholder="Street address & apartment"
-                      className="w-full min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-                    />
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <input
-                        type="text"
-                        required
-                        value={shippingCity}
-                        onChange={(e) => setShippingCity(e.target.value)}
-                        placeholder="City / Town"
-                        className="min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-                      />
-                      <select
-                        value={shippingCountry}
-                        onChange={(e) => setShippingCountry(e.target.value)}
-                        aria-label="Shipping country"
-                        required
-                        className="min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-                      >
-                        {COUNTRY_OPTIONS.map((c) => (
-                          <option key={c.code} value={c.code}>
-                            {c.name} ({c.code})
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <input
-                        type="text"
-                        value={shippingState}
-                        onChange={(e) => setShippingState(e.target.value)}
-                        placeholder="State / Region (optional)"
-                        className="min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-                      />
-                      <input
-                        type="text"
-                        value={shippingPostalCode}
-                        onChange={(e) => setShippingPostalCode(e.target.value)}
-                        placeholder="Postal / ZIP code (optional)"
-                        className="min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-                      />
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <select
-                        value={paymentMethod}
-                        onChange={(e) => setPaymentMethod(e.target.value as PaymentMethod)}
-                        aria-label="Payment method"
-                        className="min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-                      >
-                        {proxyStatus?.upstreamConfigured &&
-                          (!checkoutConfig || checkoutConfig.activeProviders.length > 0) && (
-                            <option value="card">Card / Mobile Money (Online)</option>
-                          )}
-                        <option value="cod">Cash on Delivery (COD)</option>
-                        <option value="wallet">Direct Invoice / Wallet</option>
-                      </select>
-                      {paymentMethod === 'card' &&
-                      checkoutConfig &&
-                      checkoutConfig.activeProviders.length > 0 ? (
-                        <select
-                          value={selectedProvider || checkoutConfig.activeProvider}
-                          onChange={(e) =>
-                            setSelectedProvider(e.target.value as PaymentProviderId)
-                          }
-                          aria-label="Payment gateway provider"
-                          className="min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs"
-                        >
-                          {checkoutConfig.activeProviders.map((prov) => (
-                            <option key={prov.provider} value={prov.provider}>
-                              {prov.provider.toUpperCase()} — {prov.name}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <div className="min-h-[40px] px-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-500 dark:text-slate-400 flex items-center">
-                          {paymentMethod === 'card' &&
-                          checkoutConfig &&
-                          checkoutConfig.activeProviders.length === 0
-                            ? 'No online gateway configured for this store; use COD.'
-                            : 'Secured order settlement'}
-                        </div>
-                      )}
-                    </div>
-                    <textarea
-                      rows={2}
-                      value={orderNote}
-                      onChange={(e) => setOrderNote(e.target.value)}
-                      placeholder="Delivery instructions or sizing notes (optional)"
-                      className="w-full p-3 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 text-xs resize-none"
-                    />
-
-                    {checkoutError && (
-                      <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
-                        {checkoutError}
-                      </p>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={submittingOrder}
-                      className="w-full min-h-[44px] px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors disabled:opacity-50 cursor-pointer"
-                    >
-                      {submittingOrder
-                        ? 'Processing Order...'
-                        : `Place Order · ${formatCurrencyCents(bagTotalCents, bagCurrency)}`}
-                    </button>
-                  </form>
-                </>
+                  ))}
+                </div>
               )}
+            </div>
+
+            {bagItems.length > 0 && (
+              <div className="px-6 py-5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 space-y-4">
+                <div className="space-y-1.5 text-sm tabular-nums">
+                  <div className="flex items-center justify-between text-slate-600 dark:text-slate-400">
+                    <span>Subtotal</span>
+                    <span className="font-semibold text-slate-900 dark:text-white">
+                      {formatCurrencyCents(bagSubtotalCents, bagCurrency)}
+                    </span>
+                  </div>
+                  {appliedCoupon && couponDiscountCents > 0 && (
+                    <div className="flex items-center justify-between text-emerald-700 dark:text-emerald-400 text-xs font-medium">
+                      <span>Promo ({appliedCoupon.code})</span>
+                      <span>-{formatCurrencyCents(couponDiscountCents, bagCurrency)}</span>
+                    </div>
+                  )}
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Shipping and promo codes calculated at checkout.
+                  </p>
+                </div>
+
+                <div className="space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBagOpen(false);
+                      setCheckoutError(null);
+                      setConfirmedOrder(null);
+                      navigateTo('checkout');
+                    }}
+                    className="w-full min-h-[48px] px-5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold transition-colors cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    <span>Proceed to Checkout</span>
+                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBagOpen(false)}
+                    className="w-full min-h-[42px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-white dark:hover:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+                  >
+                    Continue shopping
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* IN-APP ORDER CANCEL / DELETE CONFIRMATION DIALOG                    */}
+      {/* =================================================================== */}
+      {pendingOrderAction && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={
+            pendingOrderAction.type === 'cancel'
+              ? 'Confirm order cancellation'
+              : 'Confirm order deletion'
+          }
+          data-testid="order-action-confirm-modal"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
+            <div className="space-y-1.5">
+              <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                {pendingOrderAction.type === 'cancel'
+                  ? `Cancel Order #${pendingOrderAction.order.id.slice(-8).toUpperCase()}?`
+                  : `Delete Order #${pendingOrderAction.order.id.slice(-8).toUpperCase()}?`}
+              </h3>
+              <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                {pendingOrderAction.type === 'cancel'
+                  ? `This will cancel your order with ${pendingOrderAction.order.storeName} (${formatCurrencyCents(pendingOrderAction.order.totalCents, pendingOrderAction.order.currency)}) and notify the seller.`
+                  : `This removes order #${pendingOrderAction.order.id.slice(-8).toUpperCase()} from your Marketplace order history. Seller, receipt, and refund records remain preserved.`}
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={Boolean(orderActionSubmittingId)}
+                onClick={() => setPendingOrderAction(null)}
+                className="min-h-[40px] px-4 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                Keep order
+              </button>
+              <button
+                type="button"
+                data-testid="confirm-order-action-btn"
+                disabled={Boolean(orderActionSubmittingId)}
+                onClick={() => void handleConfirmBuyerOrderAction()}
+                className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {orderActionSubmittingId
+                  ? 'Processing...'
+                  : pendingOrderAction.type === 'cancel'
+                    ? 'Yes, cancel order'
+                    : 'Yes, delete order'}
+              </button>
             </div>
           </div>
         </div>
       )}
+
+      <OrderReceiptModal
+        order={receiptOrder}
+        onClose={() => setReceiptOrder(null)}
+      />
     </div>
+    </LoomaMapsProvider>
   );
 }

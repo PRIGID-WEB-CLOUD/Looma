@@ -1,4 +1,5 @@
 import type {
+  CartItem,
   MarketplaceInboxFilter,
   MarketplaceInboxRole,
   MarketplaceOrder,
@@ -326,23 +327,201 @@ export function mergeMarketplaceOrders(
   firestoreOrders: MarketplaceOrder[]
 ): MarketplaceOrder[] {
   const merged = new Map<string, MarketplaceOrder>();
-  for (const order of firestoreOrders) {
-    merged.set(order.id, order);
+  const refToKey = new Map<string, string>();
+
+  const makeOrderKey = (order: MarketplaceOrder, index: number): string => {
+    const cleanId = (order.id || '').trim();
+    if (cleanId) return cleanId;
+    const cleanRef = (order.paymentReference || '').trim();
+    if (cleanRef) return `ref:${order.storeId}:${cleanRef}`;
+    return `anon:${order.storeId}:${order.createdAtMs}:${index}`;
+  };
+
+  const makeRefKey = (order: MarketplaceOrder): string | null => {
+    const cleanRef = (order.paymentReference || '').trim();
+    if (!cleanRef) return null;
+    return `${(order.storeId || '').trim()}::${cleanRef}`;
+  };
+
+  for (let i = 0; i < firestoreOrders.length; i++) {
+    const order = firestoreOrders[i];
+    const key = makeOrderKey(order, i);
+    const refKey = makeRefKey(order);
+    const matchedKey = refKey ? refToKey.get(refKey) : undefined;
+    const targetKey = matchedKey || key;
+    if (!merged.has(targetKey)) {
+      merged.set(targetKey, order);
+      if (refKey) refToKey.set(refKey, targetKey);
+    }
   }
-  for (const upstream of upstreamOrders) {
-    const existing = merged.get(upstream.id);
+
+  for (let i = 0; i < upstreamOrders.length; i++) {
+    const upstream = upstreamOrders[i];
+    const key = makeOrderKey(upstream, i);
+    const refKey = makeRefKey(upstream);
+    const matchedKey = refKey ? refToKey.get(refKey) : undefined;
+    const targetKey = merged.has(key) ? key : matchedKey || key;
+    const existing = merged.get(targetKey);
     if (existing) {
-      merged.set(upstream.id, {
+      merged.set(targetKey, {
         ...existing,
         ...upstream,
+        id: upstream.id || existing.id,
         storeBusinessProfileId:
           upstream.storeBusinessProfileId || existing.storeBusinessProfileId,
       });
     } else {
-      merged.set(upstream.id, upstream);
+      merged.set(targetKey, upstream);
+    }
+    if (refKey) {
+      refToKey.set(refKey, targetKey);
     }
   }
+
   return Array.from(merged.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+}
+
+export function buildSingleProductBuyNowBag(
+  product: MarketplaceProduct,
+  quantity: number = 1
+): CartItem[] {
+  if (product.stock <= 0) return [];
+  const safeQty = Math.max(1, Math.min(Math.round(quantity) || 1, Math.max(1, product.stock)));
+  return [
+    {
+      productId: product.id,
+      storeId: product.storeId,
+      storeName: product.storeName,
+      title: product.title,
+      priceCents: product.priceCents,
+      currency: product.currency,
+      imageUrl: product.imageUrl,
+      quantity: safeQty,
+      maxStock: product.stock,
+    },
+  ];
+}
+
+export function getMarketplaceBagStorageKey(uid?: string | null): string {
+  const cleanUid = (uid || '').trim() || 'guest';
+  return `looma_marketplace_bag_v2_${cleanUid}`;
+}
+
+export function readMarketplaceBag(uid?: string | null): CartItem[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(getMarketplaceBagStorageKey(uid));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as CartItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeMarketplaceBag(
+  uid: string | null | undefined,
+  items: CartItem[]
+): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(
+      getMarketplaceBagStorageKey(uid),
+      JSON.stringify(items)
+    );
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function addProductToMarketplaceBag(
+  prev: CartItem[],
+  product: Pick<
+    MarketplaceProduct,
+    'id' | 'storeId' | 'storeName' | 'title' | 'priceCents' | 'currency' | 'imageUrl' | 'stock'
+  >,
+  quantity: number = 1,
+  options: { variantId?: string; variantLabel?: string } = {}
+): { items: CartItem[]; switchedStore: boolean } {
+  if (product.stock <= 0) {
+    return { items: prev, switchedStore: false };
+  }
+  const safeQty = Math.max(1, Math.min(Math.floor(quantity) || 1, Math.max(1, product.stock)));
+  const itemTitle = options.variantLabel
+    ? `${product.title} (${options.variantLabel})`
+    : product.title;
+  const nextEntry: CartItem = {
+    productId: product.id,
+    ...(options.variantId ? { variantId: options.variantId } : {}),
+    ...(options.variantLabel ? { variantLabel: options.variantLabel } : {}),
+    storeId: product.storeId,
+    storeName: product.storeName,
+    title: itemTitle,
+    priceCents: product.priceCents,
+    currency: product.currency,
+    imageUrl: product.imageUrl,
+    quantity: safeQty,
+    maxStock: product.stock,
+  };
+
+  if (prev.length > 0 && prev[0].storeId !== product.storeId) {
+    return { items: [nextEntry], switchedStore: true };
+  }
+
+  const existing = prev.find(
+    (item) =>
+      item.productId === product.id &&
+      (item.variantId || '') === (options.variantId || '')
+  );
+  if (existing) {
+    return {
+      items: prev.map((item) =>
+        item.productId === product.id &&
+        (item.variantId || '') === (options.variantId || '')
+          ? {
+              ...item,
+              quantity: Math.min(item.quantity + safeQty, Math.max(1, product.stock)),
+            }
+          : item
+      ),
+      switchedStore: false,
+    };
+  }
+
+  return { items: [...prev, nextEntry], switchedStore: false };
+}
+
+export function getProductBagQuantity(
+  items: readonly Pick<CartItem, 'productId' | 'quantity'>[],
+  productId: string
+): number {
+  if (!productId) return 0;
+  let total = 0;
+  for (const item of items) {
+    if (item.productId === productId && Number.isFinite(item.quantity) && item.quantity > 0) {
+      total += item.quantity;
+    }
+  }
+  return total;
+}
+
+export function getBagQuantityMap(
+  items: readonly Pick<CartItem, 'productId' | 'quantity'>[]
+): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const item of items) {
+    if (!item.productId || !Number.isFinite(item.quantity) || item.quantity <= 0) continue;
+    counts[item.productId] = (counts[item.productId] || 0) + item.quantity;
+  }
+  return counts;
+}
+
+export function createCheckoutAttemptKey(prefix: string = 'chk'): string {
+  const cleanPrefix = prefix.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 12) || 'chk';
+  if (typeof globalThis.crypto !== 'undefined' && typeof globalThis.crypto.randomUUID === 'function') {
+    return `${cleanPrefix}_${globalThis.crypto.randomUUID().replace(/-/g, '').slice(0, 24)}`;
+  }
+  return `${cleanPrefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
 export function upsertRecentSearch(
@@ -689,3 +868,214 @@ export function resolveMarketplaceInboxEntries(params: {
     .filter((entry) => matchesInboxStatusFilter(entry, filter))
     .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
 }
+
+export interface MarketplaceAppliedCoupon {
+  code: string;
+  type: 'PERCENTAGE' | 'FIXED';
+  value: number;
+  discountCents: number;
+  description?: string | null;
+}
+
+export function computeMarketplaceCouponDiscountCents(
+  subtotalCents: number,
+  coupon: (Pick<MarketplaceAppliedCoupon, 'type' | 'value'> & { discountCents?: number }) | null | undefined
+): number {
+  const safeSubtotal = Math.max(0, Math.round(subtotalCents));
+  if (!coupon || safeSubtotal <= 0) return 0;
+
+  if (typeof coupon.discountCents === 'number' && Number.isFinite(coupon.discountCents)) {
+    return Math.min(safeSubtotal, Math.max(0, Math.round(coupon.discountCents)));
+  }
+
+  if (coupon.type === 'PERCENTAGE') {
+    const pct = Math.max(0, Math.min(100, Number(coupon.value) || 0));
+    const majorSubtotal = safeSubtotal / 100;
+    const majorDiscount = Math.min(majorSubtotal, Math.floor((majorSubtotal * pct) / 100));
+    return Math.min(safeSubtotal, Math.round(majorDiscount * 100));
+  }
+
+  const fixedCents = Math.max(0, Math.round((Number(coupon.value) || 0) * 100));
+  return Math.min(safeSubtotal, fixedCents);
+}
+
+export function computeMarketplaceCheckoutTotalCents(
+  subtotalCents: number,
+  shippingCents: number,
+  discountCents: number = 0
+): number {
+  const safeSubtotal = Math.max(0, Math.round(subtotalCents));
+  const safeShipping = Math.max(0, Math.round(shippingCents));
+  const safeDiscount = Math.min(safeSubtotal, Math.max(0, Math.round(discountCents)));
+  return Math.max(0, safeSubtotal + safeShipping - safeDiscount);
+}
+
+export function selectHeroShowcaseProducts(
+  products: MarketplaceProduct[],
+  options: { maxItems?: number; excludeIds?: string[] } = {}
+): MarketplaceProduct[] {
+  const maxItems = Math.max(1, Math.min(12, options.maxItems ?? 6));
+  const excluded = new Set(options.excludeIds || []);
+  const candidates = products.filter(
+    (p) =>
+      p.status === 'ACTIVE' &&
+      !excluded.has(p.id) &&
+      typeof p.imageUrl === 'string' &&
+      p.imageUrl.trim().length > 0
+  );
+
+  const ranked = [...candidates].sort((a, b) => {
+    const aInStock = a.stock > 0 ? 1 : 0;
+    const bInStock = b.stock > 0 ? 1 : 0;
+    if (aInStock !== bInStock) return bInStock - aInStock;
+
+    const aFeat = a.featured ? 1 : 0;
+    const bFeat = b.featured ? 1 : 0;
+    if (aFeat !== bFeat) return bFeat - aFeat;
+
+    return (b.updatedAtMs || 0) - (a.updatedAtMs || 0);
+  });
+
+  const seenUrls = new Set<string>();
+  const result: MarketplaceProduct[] = [];
+  for (const prod of ranked) {
+    const key = prod.imageUrl.trim();
+    if (seenUrls.has(key)) continue;
+    seenUrls.add(key);
+    result.push(prod);
+    if (result.length >= maxItems) break;
+  }
+  return result;
+}
+
+export function isPaidOnlineOrderRequiringRefund(
+  order: Pick<MarketplaceOrder, 'status' | 'paymentStatus' | 'paymentMethod' | 'paymentProvider'>
+): boolean {
+  const isCancellableStage = order.status === 'PENDING' || order.status === 'CONFIRMED';
+  const isPaidOnline =
+    order.paymentStatus === 'paid' &&
+    (order.paymentMethod === 'card' || Boolean(order.paymentProvider));
+  return isCancellableStage && isPaidOnline;
+}
+
+export function canBuyerCancelOrder(
+  order: Pick<MarketplaceOrder, 'status'> &
+    Partial<Pick<MarketplaceOrder, 'paymentStatus' | 'paymentMethod' | 'paymentProvider'>>
+): boolean {
+  if (order.status !== 'PENDING' && order.status !== 'CONFIRMED') return false;
+  if (
+    order.paymentStatus === 'paid' &&
+    (order.paymentMethod === 'card' || Boolean(order.paymentProvider))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function canBuyerDeleteOrder(
+  order: Pick<MarketplaceOrder, 'status'> &
+    Partial<Pick<MarketplaceOrder, 'paymentStatus'>>
+): boolean {
+  return (
+    order.status === 'CANCELLED' ||
+    order.status === 'REFUNDED' ||
+    order.status === 'DELIVERED' ||
+    order.paymentStatus === 'refunded'
+  );
+}
+
+const RAW_DB_ERROR_PATTERN =
+  /failed query:|delete\s+from\b|insert\s+into\b|select\s+.+\s+from\b|update\s+["`\w]+\s+set\b|params:|buyer_firebase_uid|foreign key constraint|violates\s+[\w\s]+constraint|sqlstate|postgres|drizzle/i;
+
+export function sanitizeBuyerOrderErrorMessage(
+  rawMessage: unknown,
+  fallback: string = "Couldn't delete this order"
+): string {
+  if (typeof rawMessage !== 'string') return fallback;
+  const trimmed = rawMessage.trim();
+  if (!trimmed) return fallback;
+  if (RAW_DB_ERROR_PATTERN.test(trimmed)) return fallback;
+  return trimmed;
+}
+
+export function applyBuyerOrderCancelled(
+  orders: MarketplaceOrder[],
+  orderId: string,
+  nowMs: number = Date.now()
+): MarketplaceOrder[] {
+  const cleanId = orderId.trim();
+  if (!cleanId) return orders;
+  return orders.map((order) =>
+    order.id === cleanId
+      ? {
+          ...order,
+          status: 'CANCELLED',
+          updatedAtMs: Math.max(order.updatedAtMs || 0, nowMs),
+        }
+      : order
+  );
+}
+
+export function removeMarketplaceOrderById(
+  orders: MarketplaceOrder[],
+  orderId: string
+): MarketplaceOrder[] {
+  const cleanId = orderId.trim();
+  if (!cleanId) return orders;
+  return orders.filter((order) => order.id !== cleanId);
+}
+
+export function filterVisibleBuyerOrders(
+  orders: MarketplaceOrder[],
+  options: {
+    cancelledOrderIds?: Iterable<string>;
+    deletedOrderIds?: Iterable<string>;
+  }
+): MarketplaceOrder[] {
+  const deletedSet = new Set(options.deletedOrderIds || []);
+  const cancelledSet = new Set(options.cancelledOrderIds || []);
+  return orders
+    .filter((order) => !deletedSet.has(order.id))
+    .map((order) =>
+      cancelledSet.has(order.id) && canBuyerCancelOrder(order)
+        ? { ...order, status: 'CANCELLED' as const }
+        : order
+    );
+}
+
+export function getLocalPreviewOrdersStorageKey(uid: string): string {
+  const cleanUid = (uid || '').trim() || 'guest';
+  return `looma_marketplace_local_orders_v1_${cleanUid}`;
+}
+
+export function readLocalPreviewOrders(uid: string): MarketplaceOrder[] {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(getLocalPreviewOrdersStorageKey(uid));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? (parsed as MarketplaceOrder[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeLocalPreviewOrders(uid: string, orders: MarketplaceOrder[]): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(
+      getLocalPreviewOrdersStorageKey(uid),
+      JSON.stringify(orders.slice(0, 50))
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function saveLocalPreviewOrder(uid: string, order: MarketplaceOrder): MarketplaceOrder[] {
+  const existing = readLocalPreviewOrders(uid);
+  const next = mergeMarketplaceOrders([order], existing);
+  writeLocalPreviewOrders(uid, next);
+  return next;
+}
+

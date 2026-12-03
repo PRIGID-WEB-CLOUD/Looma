@@ -3,6 +3,7 @@ import { pool } from "@workspace/db";
 import { logger } from "./lib/logger";
 import { ensureDefaults } from "./routes/channels";
 import { loadBrandingCache } from "./services/mailer";
+import { ensureCategoryHierarchySchema } from "./lib/marketplaceCategories";
 
 const rawPort = process.env["PORT"];
 
@@ -58,6 +59,7 @@ async function migrateLegacyMerchantRoles() {
 
 async function start() {
   await migrateLegacyMerchantRoles();
+  await ensureCategoryHierarchySchema();
 
   await loadBrandingCache().catch((err) => {
     logger.error({ err }, "Failed to load branding cache during startup");

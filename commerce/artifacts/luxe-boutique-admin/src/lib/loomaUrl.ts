@@ -5,12 +5,31 @@ export interface ResolveLoomaUrlOptions {
   currentHostname?: string;
 }
 
+function isPlaceholderHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return (
+    host === "example.com" ||
+    host.endsWith(".example.com") ||
+    host === "example.org" ||
+    host.endsWith(".example.org") ||
+    host === "example.net" ||
+    host.endsWith(".example.net") ||
+    host === "yourstore.com" ||
+    host.endsWith(".yourstore.com") ||
+    host === "yourdomain.com" ||
+    host.endsWith(".yourdomain.com")
+  );
+}
+
 export function cleanHttpBaseUrl(raw?: string | null): string {
   const trimmed = (raw || "").trim().replace(/\/+$/, "");
   if (!trimmed) return "";
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return "";
+    }
+    if (isPlaceholderHostname(parsed.hostname)) {
       return "";
     }
     return parsed.origin + (parsed.pathname === "/" ? "" : parsed.pathname.replace(/\/+$/, ""));
@@ -36,7 +55,8 @@ export function isSameOriginLoomaHost(hostname?: string): boolean {
   return (
     host === "localhost" ||
     host === "127.0.0.1" ||
-    host.endsWith(".workers.dev")
+    host.endsWith(".workers.dev") ||
+    host.endsWith(".run.app")
   );
 }
 
@@ -76,7 +96,7 @@ export function resolveLoomaBaseUrl(
 }
 
 export function resolveLoomaTargetUrl(
-  path: "/profile" | "/marketplace" | "/",
+  path: "/profile" | "/marketplace" | "/" | "/business-workspace",
   options?: ResolveLoomaUrlOptions
 ): string | null {
   const base = resolveLoomaBaseUrl(options);
@@ -85,6 +105,10 @@ export function resolveLoomaTargetUrl(
   }
   const normalizedPath = path === "/" ? "/" : path.startsWith("/") ? path : `/${path}`;
   return `${base}${normalizedPath}`;
+}
+
+export function getLoomaWorkspaceUrl(): string | null {
+  return resolveLoomaTargetUrl("/business-workspace") || resolveLoomaTargetUrl("/profile");
 }
 
 export function getLoomaProfileUrl(): string | null {
@@ -98,3 +122,4 @@ export function getLoomaMarketplaceUrl(): string | null {
 export function getLoomaHomeUrl(): string | null {
   return resolveLoomaTargetUrl("/");
 }
+

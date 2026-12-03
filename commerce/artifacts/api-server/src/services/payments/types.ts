@@ -1,4 +1,4 @@
-export type PaymentProviderType = "stripe" | "paystack" | "flutterwave";
+export type PaymentProviderType = "stripe" | "paystack" | "flutterwave" | "loomapay";
 
 export type PaymentConnectionStatus =
   | "NOT_CONNECTED"
@@ -14,6 +14,8 @@ export interface ProviderAccountInfo {
   accountName?: string;
   accountEmail?: string;
   accountCurrency?: string;
+  iconUrl?: string;
+  logoUrl?: string;
   livemode: boolean;
   raw?: Record<string, unknown>;
 }
@@ -50,6 +52,13 @@ export interface DecryptedConnection {
   connectedAt: Date | null;
 }
 
+export interface CheckoutCustomerIdentity {
+  model: "looma_account" | "guest_checkout";
+  loomaUserId?: string | null;
+  customerId?: string | null;
+  businessProfileId?: string | null;
+}
+
 export interface InitializePaymentParams {
   storeId: string;
   orderId?: string;
@@ -59,6 +68,12 @@ export interface InitializePaymentParams {
   baseCurrency?: string; // store's native pricing currency (defaults to "USD")
   customerEmail: string;
   customerName?: string;
+  customerPhone?: string;
+  note?: string;
+  shippingFeeMinor?: number;
+  discountMinor?: number;
+  checkoutSource?: "looma_commerce" | "external_checkout";
+  customerIdentity?: CheckoutCustomerIdentity;
   items?: Array<{ name: string; quantity: number; price: number; productId?: string }>;
   shippingAddress?: Record<string, unknown>;
   billingAddress?: Record<string, unknown>;
@@ -71,9 +86,14 @@ export interface InitializePaymentResult {
   authorizationUrl?: string;
   clientSecret?: string;
   publishableKey?: string;
+  iconUrl?: string;
+  logoUrl?: string;
   reference: string;
   provider: PaymentProviderType;
   providerTransactionId?: string;
+  chargedAmount?: number; // exact minor units sent to provider
+  chargedCurrency?: string; // exact ISO currency sent to provider
+  providerAccountId?: string | null;
   raw: Record<string, unknown>;
 }
 
@@ -91,6 +111,8 @@ export interface VerifyPaymentResult {
   amount: number; // in minor units
   currency: string;
   status: string; // e.g. "paid", "failed", "processing"
+  storeId?: string;
+  providerAccountId?: string | null;
   customerEmail?: string;
   paymentMethod?: string;
   raw: Record<string, unknown>;
@@ -104,6 +126,9 @@ export interface RefundParams {
   amount: number; // in minor units
   currency: string;
   reason?: string;
+  userId?: string;
+  ipAddress?: string;
+  userAgent?: string;
 }
 
 export interface RefundResult {
@@ -117,16 +142,24 @@ export interface RefundResult {
 
 export interface WebhookEventResult {
   handled: boolean;
+  duplicate?: boolean;
   provider: PaymentProviderType;
   eventId: string;
   eventType: string;
   reference?: string;
   providerTransactionId?: string;
-  status?: "paid" | "failed" | "refunded" | "processing";
+  providerAccountId?: string | null;
+  status?: "paid" | "failed" | "refunded" | "processing" | "disputed";
   amount?: number;
   currency?: string;
   storeId?: string;
   raw: Record<string, unknown>;
+}
+
+export interface WebhookVerificationOptions {
+  secretOverride?: string;
+  expectedAccountId?: string | null;
+  toleranceSeconds?: number;
 }
 
 export interface ProviderCapability {
@@ -149,6 +182,11 @@ export interface IPaymentProvider {
   initializePayment(storeId: string, connection: DecryptedConnection, params: InitializePaymentParams): Promise<InitializePaymentResult>;
   verifyPayment(storeId: string, connection: DecryptedConnection, params: VerifyPaymentParams): Promise<VerifyPaymentResult>;
   processRefund(storeId: string, connection: DecryptedConnection, params: RefundParams): Promise<RefundResult>;
-  handleWebhook(rawBody: string, signature: string | undefined, headers: Record<string, string | string[] | undefined>, secretOverride?: string): Promise<WebhookEventResult>;
+  handleWebhook(
+    rawBody: string,
+    signature: string | undefined,
+    headers: Record<string, string | string[] | undefined>,
+    secretOrOptions?: string | WebhookVerificationOptions
+  ): Promise<WebhookEventResult>;
   disconnect(storeId: string, connection: DecryptedConnection): Promise<void>;
 }

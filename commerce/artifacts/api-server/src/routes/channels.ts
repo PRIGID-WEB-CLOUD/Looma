@@ -1,8 +1,9 @@
 import { Router, type Response } from "express";
-import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, createHmac } from "crypto";
+import { randomUUID, createHmac } from "crypto";
 import { requireAdmin } from "../middleware/requireAdmin";
 import { logger } from "../lib/logger";
 import { eventBus } from "../lib/eventBus";
+import { encryptCredential, decryptCredential, getVaultEncryptionKey } from "../services/credentialVault";
 import {
   db,
   channelCredentialsTable,
@@ -45,31 +46,16 @@ const credentialSchemas = Object.fromEntries(
   ]),
 ) as unknown as Record<typeof CHANNELS[number], z.ZodType<Record<string, string | undefined>>>;
 
-export function encryptionKey() {
-  const secret = process.env.CREDENTIAL_ENCRYPTION_KEY || "luxe-boutique-default-secret-key-32b";
-  return createHash("sha256").update(secret).digest();
+export function encryptionKey(): Buffer {
+  return getVaultEncryptionKey();
 }
 
 export function encryptSecret(value: string) {
-  const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", encryptionKey(), iv);
-  const ciphertext = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
-  return `enc:v1:${iv.toString("base64url")}:${cipher.getAuthTag().toString("base64url")}:${ciphertext.toString("base64url")}`;
+  return encryptCredential(value);
 }
 
 export function decryptSecret(value: string) {
-  if (!value.startsWith("enc:v1:")) return value;
-  const [, , ivText, tagText, ciphertextText] = value.split(":");
-  const iv = Buffer.from(ivText, "base64url");
-  const tag = Buffer.from(tagText, "base64url");
-  const ciphertext = Buffer.from(ciphertextText, "base64url");
-  try {
-    const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
-  } catch {
-    throw new Error("Unable to decrypt channel credential. Verify CREDENTIAL_ENCRYPTION_KEY.");
-  }
+  return decryptCredential(value);
 }
 
 function maskSecret(value: string) {

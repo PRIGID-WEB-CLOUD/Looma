@@ -1,11 +1,24 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const loaded = loadEnv(mode, process.cwd(), '');
+  const mapsKey = (
+    process.env.VITE_GOOGLE_MAPS_API_KEY ||
+    loaded.VITE_GOOGLE_MAPS_API_KEY ||
+    process.env.GOOGLE_MAPS_API_KEY ||
+    loaded.GOOGLE_MAPS_API_KEY ||
+    ''
+  ).trim();
   return {
+    define: mapsKey
+      ? {
+          'import.meta.env.VITE_GOOGLE_MAPS_API_KEY': JSON.stringify(mapsKey),
+        }
+      : undefined,
     plugins: [
       react(),
       tailwindcss(),
@@ -60,11 +73,35 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/.*/i,
-              handler: 'NetworkOnly',
+              urlPattern: /^\/api\/uploads\/.*/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'looma-media-uploads-cache',
+                expiration: {
+                  maxEntries: 160,
+                  maxAgeSeconds: 60 * 60 * 24 * 14,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
             },
             {
-              urlPattern: /^https:\/\/(?:firestore|identitytoolkit|securetoken)\.googleapis\.com\/.*/i,
+              urlPattern: /^https:\/\/[a-z0-9-]+\.r2\.dev\/.*/i,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'looma-r2-media-cache',
+                expiration: {
+                  maxEntries: 200,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: /^\/api\/.*/i,
               handler: 'NetworkOnly',
             },
             {
@@ -116,15 +153,30 @@ export default defineConfig(() => {
         },
         output: {
           manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            if (
+              id.includes('node_modules/react/') ||
+              id.includes('node_modules/react-dom/') ||
+              id.includes('node_modules/scheduler/')
+            ) {
+              return 'vendor-react';
+            }
             if (
               id.includes('node_modules/firebase') ||
               id.includes('node_modules/@firebase')
             ) {
               return 'vendor-firebase';
             }
+            if (id.includes('node_modules/@vis.gl/react-google-maps')) {
+              return 'vendor-maps';
+            }
+            if (id.includes('node_modules/@tanstack/')) {
+              return 'vendor-query';
+            }
             if (
               id.includes('node_modules/lucide-react') ||
-              id.includes('node_modules/motion')
+              id.includes('node_modules/motion') ||
+              id.includes('node_modules/react-icons')
             ) {
               return 'vendor-ui';
             }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { ImagePlus } from 'lucide-react';
 import type { BusinessProfile, PlatformMode } from '../types/business';
 import type {
@@ -18,9 +18,12 @@ import {
   normalizeHashtag,
   POST_CATEGORIES,
 } from '../utils/socialLogic';
+import { planVideoPreloadTargets } from '../utils/performanceLogic';
+import { syncVideoPreloadHints } from '../utils/routePrefetch';
 import { Avatar } from './Avatar';
 import { MediaViewerModal } from './MediaViewerModal';
 import { PostCard } from './PostCard';
+import { FeedPostSkeleton } from './SkeletonScreens';
 import { StoriesStrip } from './StoriesStrip';
 
 interface FeedViewProps {
@@ -74,7 +77,7 @@ export function FeedView({
   bookmarkedPostIds,
   followedUserIds = [],
   shareThreads = [],
-  categories = POST_CATEGORIES,
+  categories = [],
   searchQuery: externalSearchQuery,
   onSearchQueryChange,
   onOpenComposer,
@@ -97,6 +100,7 @@ export function FeedView({
 }: FeedViewProps) {
   const [internalQuery, setInternalQuery] = useState('');
   const searchQuery = externalSearchQuery !== undefined ? externalSearchQuery : internalQuery;
+  const deferredSearchQuery = useDeferredValue(searchQuery);
   const setSearchQuery = (q: string) => {
     if (onSearchQueryChange) onSearchQueryChange(q);
     else setInternalQuery(q);
@@ -105,45 +109,163 @@ export function FeedView({
   const [sortOrder, setSortOrder] = useState<FeedSortOrder>('latest');
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [activeFeedIndex, setActiveFeedIndex] = useState(0);
   const [activeMediaPostId, setActiveMediaPostId] = useState<string | null>(null);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const snapStreamRef = useRef<HTMLDivElement | null>(null);
+  const loadingMoreRef = useRef(false);
+  const loadMoreTimerRef = useRef<number | null>(null);
 
-  const { items, filteredTotal, hasMore } = filterAndSortFeed({
-    posts,
-    pageSize: PAGE_SIZE,
-    visibleCount,
-    filter: feedFilter,
-    sortOrder,
-    searchQuery,
-    followedUserIds,
-    currentUserId: profile.uid,
-  });
+  const { items, filteredTotal, hasMore } = useMemo(
+    () =>
+      filterAndSortFeed({
+        posts,
+        pageSize: PAGE_SIZE,
+        visibleCount,
+        filter: feedFilter,
+        sortOrder,
+        searchQuery: deferredSearchQuery,
+        followedUserIds,
+        currentUserId: profile.uid,
+      }),
+    [
+      posts,
+      visibleCount,
+      feedFilter,
+      sortOrder,
+      deferredSearchQuery,
+      followedUserIds,
+      profile.uid,
+    ]
+  );
 
   const mediaEntries = useMemo(() => filterMediaPosts(posts), [posts]);
 
-  useEffect(() => {
-    setVisibleCount(PAGE_SIZE);
-  }, [searchQuery, feedFilter, sortOrder]);
+  const videoPreloadPlan = useMemo(() => {
+    const conn =
+      typeof navigator !== 'undefined'
+        ? (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } })
+            .connection || null
+        : null;
+    return planVideoPreloadTargets(items, activeFeedIndex, {
+      lookahead: 2,
+      connection: conn,
+    });
+  }, [items, activeFeedIndex]);
 
   useEffect(() => {
-    if (!hasMore || !sentinelRef.current) return;
+    syncVideoPreloadHints(videoPreloadPlan.preloadUrls);
+    return () => {
+      syncVideoPreloadHints([]);
+    };
+  }, [videoPreloadPlan.preloadUrls]);
+
+  useEffect(() => {
+    setVisibleCount(PAGE_SIZE);
+    setActiveFeedIndex(0);
+    loadingMoreRef.current = false;
+    setLoadingMore(false);
+    if (loadMoreTimerRef.current !== null) {
+      window.clearTimeout(loadMoreTimerRef.current);
+      loadMoreTimerRef.current = null;
+    }
+  }, [deferredSearchQuery, feedFilter, sortOrder]);
+
+  useEffect(() => {
+    return () => {
+      if (loadMoreTimerRef.current !== null) {
+        window.clearTimeout(loadMoreTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasMore) return;
+
+    const triggerLoadMore = () => {
+      if (loadingMoreRef.current) return;
+      loadingMoreRef.current = true;
+      setLoadingMore(true);
+      if (loadMoreTimerRef.current !== null) {
+        window.clearTimeout(loadMoreTimerRef.current);
+      }
+      loadMoreTimerRef.current = window.setTimeout(() => {
+        setVisibleCount((prev) => Math.min(filteredTotal, prev + PAGE_SIZE));
+        loadingMoreRef.current = false;
+        setLoadingMore(false);
+        loadMoreTimerRef.current = null;
+      }, 100);
+    };
+
+    const checkSentinelPosition = () => {
+      const node = sentinelRef.current;
+      if (!node || loadingMoreRef.current) return;
+      const rect = node.getBoundingClientRect();
+      const viewportHeight =
+        window.innerHeight || document.documentElement.clientHeight || 800;
+      if (rect.top <= viewportHeight + 360) {
+        triggerLoadMore();
+      }
+    };
+
+    checkSentinelPosition();
+
     const node = sentinelRef.current;
-    const observer = new IntersectionObserver(
+    let observer: IntersectionObserver | null = null;
+    if (node && typeof IntersectionObserver !== 'undefined') {
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            triggerLoadMore();
+          }
+        },
+        { root: null, rootMargin: '360px 0px', threshold: 0 }
+      );
+      observer.observe(node);
+    }
+
+    window.addEventListener('scroll', checkSentinelPosition, { passive: true });
+    window.addEventListener('resize', checkSentinelPosition, { passive: true });
+
+    return () => {
+      if (observer) observer.disconnect();
+      window.removeEventListener('scroll', checkSentinelPosition);
+      window.removeEventListener('resize', checkSentinelPosition);
+    };
+  }, [hasMore, items.length, filteredTotal]);
+
+  // Track active post index in viewport for smart lookahead video preloading
+  useEffect(() => {
+    const container = snapStreamRef.current;
+    if (!container || typeof IntersectionObserver === 'undefined') return;
+    const cards = Array.from(container.querySelectorAll<HTMLElement>('[data-feed-index]'));
+    if (cards.length === 0) return;
+
+    const cardObserver = new IntersectionObserver(
       (entries) => {
-        if (entries[0]?.isIntersecting) {
-          setLoadingMore(true);
-          window.requestAnimationFrame(() => {
-            setVisibleCount((prev) => prev + PAGE_SIZE);
-            setLoadingMore(false);
-          });
+        let bestIdx: number | null = null;
+        let bestRatio = 0;
+        for (const entry of entries) {
+          if (entry.isIntersecting && entry.intersectionRatio > bestRatio) {
+            const idx = Number((entry.target as HTMLElement).dataset.feedIndex);
+            if (Number.isFinite(idx)) {
+              bestRatio = entry.intersectionRatio;
+              bestIdx = idx;
+            }
+          }
+        }
+        if (bestIdx !== null) {
+          setActiveFeedIndex(bestIdx);
         }
       },
-      { root: null, rootMargin: '240px' }
+      { root: null, threshold: [0.35, 0.65] }
     );
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [hasMore, items.length]);
+
+    for (const card of cards) {
+      cardObserver.observe(card);
+    }
+    return () => cardObserver.disconnect();
+  }, [items.length]);
 
   useEffect(() => {
     const container = snapStreamRef.current;
@@ -173,7 +295,7 @@ export function FeedView({
   }, [items]);
 
   const categoryList = useMemo(
-    () => mergeCategoryNames(categories, POST_CATEGORIES),
+    () => mergeCategoryNames(categories, []),
     [categories]
   );
 
@@ -386,43 +508,52 @@ export function FeedView({
           data-testid="snap-feed-container"
           className="space-y-4 sm:space-y-5"
         >
-          {items.map((post) => (
-            <PostCard
-              key={post.id}
-              post={post}
-              currentUserId={profile.uid}
-              canManageBusinessIds={canManageBusinessIds}
-              canManagePost={
-                post.authorId === profile.uid ||
-                (post.authorType === 'business' &&
-                  Boolean(post.businessProfileId) &&
-                  canManageBusinessIds.includes(post.businessProfileId!))
-              }
-              categories={categoryList}
-              isLiked={likedPostIds.includes(post.id)}
-              isBookmarked={bookmarkedPostIds.includes(post.id)}
-              comments={commentsByPost[post.id] || []}
-              shareThreads={shareThreads}
-              onToggleLike={onToggleLike}
-              onToggleBookmark={onToggleBookmark}
-              onAddComment={onAddComment}
-              onOpenComments={onOpenComments}
-              onUpdatePost={onUpdatePost}
-              onDeletePost={onDeletePost}
-              onDeleteComment={onDeleteComment}
-              onShareToStory={storiesEnabled ? onShareToStory : undefined}
-              onShareToChat={onShareToChat}
-              onReportPost={onReportPost}
-              onAuthorClick={onAuthorClick}
-              onSelectHashtag={applyHashtagFilter}
-              onMentionClick={onMentionClick}
-              onOpenMedia={(clickedPost) => setActiveMediaPostId(clickedPost.id)}
-            />
+          {items.map((post, index) => (
+            <div key={post.id} data-feed-index={index}>
+              <PostCard
+                post={post}
+                isPriorityImage={index === 0}
+                videoPreloadTier={videoPreloadPlan.tierByPostId[post.id] || 'metadata'}
+                currentUserId={profile.uid}
+                canManageBusinessIds={canManageBusinessIds}
+                canManagePost={
+                  post.authorId === profile.uid ||
+                  (post.authorType === 'business' &&
+                    Boolean(post.businessProfileId) &&
+                    canManageBusinessIds.includes(post.businessProfileId!))
+                }
+                categories={categoryList}
+                isLiked={likedPostIds.includes(post.id)}
+                isBookmarked={bookmarkedPostIds.includes(post.id)}
+                comments={commentsByPost[post.id] || []}
+                shareThreads={shareThreads}
+                onToggleLike={onToggleLike}
+                onToggleBookmark={onToggleBookmark}
+                onAddComment={onAddComment}
+                onOpenComments={onOpenComments}
+                onUpdatePost={onUpdatePost}
+                onDeletePost={onDeletePost}
+                onDeleteComment={onDeleteComment}
+                onShareToStory={storiesEnabled ? onShareToStory : undefined}
+                onShareToChat={onShareToChat}
+                onReportPost={onReportPost}
+                onAuthorClick={onAuthorClick}
+                onSelectHashtag={applyHashtagFilter}
+                onMentionClick={onMentionClick}
+                onOpenMedia={(clickedPost) => setActiveMediaPostId(clickedPost.id)}
+              />
+            </div>
           ))}
 
+          {loadingMore && <FeedPostSkeleton />}
+
           {/* Infinite Scroll Sentinel */}
-          <div ref={sentinelRef} className="py-5 text-center">
-            {hasMore ? (
+          {hasMore && (
+            <div
+              ref={sentinelRef}
+              data-testid="feed-infinite-sentinel"
+              className="py-5 text-center"
+            >
               <button
                 type="button"
                 onClick={() => setVisibleCount((prev) => prev + PAGE_SIZE)}
@@ -432,14 +563,8 @@ export function FeedView({
                   ? 'Loading more posts...'
                   : `Load more (${items.length} of ${filteredTotal})`}
               </button>
-            ) : (
-              filteredTotal > 0 && (
-                <p className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
-                  Showing all {filteredTotal} posts
-                </p>
-              )
-            )}
-          </div>
+            </div>
+          )}
         </div>
       )}
 

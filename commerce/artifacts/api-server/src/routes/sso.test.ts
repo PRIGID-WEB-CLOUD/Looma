@@ -353,8 +353,9 @@ test("Commerce SSO lifecycle: issue-code, exchange, cookie + X-Seller-Token auth
     assert.equal(crossTenantStats.status, 403);
     assert.equal(((await crossTenantStats.json()) as { code?: string }).code, "TENANT_SESSION_MISMATCH");
 
-    // 6. Invite Viewer & check GET /api/team inviteToken redaction + PUT /team/:id validation + /users/bulk block
-    const inviteViewerRes = await fetch(`${baseUrl}/api/team/invite`, {
+    // 6. Business-Profile-linked store rejects local /api/team/invite bypass (403) & redacts inviteToken for non-Owner roles
+    const { teamMembersTable } = await import("@workspace/db");
+    const blockedLocalInvite = await fetch(`${baseUrl}/api/team/invite`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -366,11 +367,21 @@ test("Commerce SSO lifecycle: issue-code, exchange, cookie + X-Seller-Token auth
         role: "Viewer",
       }),
     });
-    assert.equal(inviteViewerRes.status, 201);
-    const invitedViewer = (await inviteViewerRes.json()) as { id: string; inviteToken: string };
-    assert.ok(invitedViewer.inviteToken);
+    assert.equal(blockedLocalInvite.status, 403);
 
-    const badRoleUpdateRes = await fetch(`${baseUrl}/api/team/${invitedViewer.id}`, {
+    // Seed a legacy pending viewer row directly to verify PUT /team/:id validation and inviteToken redaction
+    const seededViewerId = `tm_viewer_${randomUUID()}`;
+    await db.insert(teamMembersTable).values({
+      id: seededViewerId,
+      storeId: "store-test-1",
+      email: "viewer@example.com",
+      name: "Store Viewer",
+      role: "Viewer",
+      status: "pending",
+      inviteToken: "secret_legacy_invite_token_123",
+    });
+
+    const badRoleUpdateRes = await fetch(`${baseUrl}/api/team/${seededViewerId}`, {
       method: "PUT",
       headers: {
         "Content-Type": "application/json",

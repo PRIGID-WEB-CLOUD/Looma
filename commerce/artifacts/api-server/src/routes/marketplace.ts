@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   db,
@@ -8,17 +8,40 @@ import {
   productsTable,
   productVariantsTable,
   categoriesTable,
+  couponsTable,
   reviewsTable,
   appSettingsTable,
   ordersTable,
   orderItemsTable,
+  teamMembersTable,
 } from "@workspace/db";
 import { sanitizeTenantSlug } from "@workspace/tenant-routing";
 import { verifyFirebaseIdToken, type VerifiedFirebaseUser } from "../services/firebaseAuth";
 import { enqueueOutboxEvent, processPendingOutbox } from "../services/firestoreSyncWorker";
 import { enqueueProductOutboxSnapshot, restoreOrderInventoryTx } from "../services/inventoryService";
+import { computeServerShippingCents } from "../services/payments/paymentSecurity";
+import { paymentService } from "../services/payments";
+import { createRateLimiter, extractClientIp } from "../middleware/rateLimit";
+import {
+  dispatchOrderConfirmationNotifications,
+  dispatchOrderStatusNotifications,
+} from "../services/orderNotifications";
+import { logger } from "../lib/logger";
+import {
+  BUYER_ORDER_DELETE_ERRORS,
+  isOrderDeletableByBuyer,
+  logAndFormatBuyerOrderDeleteError,
+} from "../lib/buyerOrderDelete";
 
 const router = Router();
+
+const offlineOrderRateLimiter = createRateLimiter({
+  bucket: "marketplace_offline_order",
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 8,
+  message: "Too many offline order requests. Please wait before placing another order.",
+  keyGenerator: (req) => `${extractClientIp(req)}:${String(req.body?.storeId || "any")}`,
+});
 
 function isStorePubliclyVisible(store: any): boolean {
   return (
@@ -38,6 +61,38 @@ function isStoreOwnedByUid(store: any, uid: string | null): boolean {
 
 function isStoreSuspended(store: any): boolean {
   return !store || store.status === "suspended" || store.publishStatus === "SUSPENDED";
+}
+
+type StoreManagerRole = "owner" | "admin" | "editor" | null;
+
+async function resolveStoreManagerRole(store: any, user: VerifiedFirebaseUser): Promise<StoreManagerRole> {
+  if (!store || !user) return null;
+  if (isStoreOwnedByUid(store, user.uid)) return "owner";
+  if (!user.email) return null;
+  const normalizedEmail = user.email.trim().toLowerCase();
+  const [member] = await db
+    .select({ role: teamMembersTable.role, status: teamMembersTable.status })
+    .from(teamMembersTable)
+    .where(and(eq(teamMembersTable.storeId, store.id), sql`lower(${teamMembersTable.email}) = ${normalizedEmail}`))
+    .limit(1);
+  if (!member) return null;
+  if ((member.status || "").trim().toLowerCase() !== "active") return null;
+  const r = (member.role || "").trim().toLowerCase();
+  if (r === "owner") return "owner";
+  if (r === "business" || r === "admin") return "admin";
+  if (r === "editor") return "editor";
+  return null;
+}
+
+async function isStoreManagedByUser(
+  store: any,
+  user: VerifiedFirebaseUser,
+  options?: { allowEditor?: boolean }
+): Promise<boolean> {
+  const role = await resolveStoreManagerRole(store, user);
+  if (!role) return false;
+  if (role === "editor" && options?.allowEditor === false) return false;
+  return true;
 }
 
 async function tryVerifyOptionalFirebaseUid(req: Request): Promise<string | null> {
@@ -174,9 +229,15 @@ router.get("/marketplace/products", async (req: Request, res: Response) => {
       }
     }
 
-    const categoryMap = new Map<string, string>();
+    const categoryById = new Map<string, { id: string; name: string; parentId: string | null }>();
     for (const cat of categories) {
-      if (cat.id && cat.name) categoryMap.set(cat.id, cat.name);
+      if (cat.id && cat.name) {
+        categoryById.set(cat.id, {
+          id: cat.id,
+          name: cat.name,
+          parentId: (cat as { parentId?: string | null }).parentId ?? null,
+        });
+      }
     }
 
     const variantsByProduct = new Map<string, any[]>();
@@ -214,7 +275,10 @@ router.get("/marketplace/products", async (req: Request, res: Response) => {
       .map((p: any) => {
         const store = visibleStoresById.get(p.storeId)!;
         const prodVariants = variantsByProduct.get(p.id) || [];
-        const categoryName = p.categoryId ? categoryMap.get(p.categoryId) || "General" : "General";
+        const assignedCat = p.categoryId ? categoryById.get(p.categoryId) : undefined;
+        const parentCat = assignedCat?.parentId ? categoryById.get(assignedCat.parentId) : undefined;
+        const categoryName = parentCat ? parentCat.name : assignedCat?.name || "General";
+        const subcategoryName = parentCat && assignedCat ? assignedCat.name : undefined;
         const priceNumber = Number(p.price || 0);
         const priceCents = Math.round(priceNumber * 100);
         const compareAtNumber = p.compareAtPrice != null ? Number(p.compareAtPrice) : null;
@@ -249,6 +313,7 @@ router.get("/marketplace/products", async (req: Request, res: Response) => {
           name: p.name,
           description: p.description || "",
           category: categoryName,
+          ...(subcategoryName ? { subcategory: subcategoryName } : {}),
           categoryId: p.categoryId || null,
           price: priceNumber,
           priceCents,
@@ -282,7 +347,9 @@ router.get("/marketplace/products", async (req: Request, res: Response) => {
           if (!matchesStore) return false;
         }
         if (categoryFilter && categoryFilter !== "all") {
-          if (item.category.toLowerCase() !== categoryFilter) return false;
+          const matchesMother = item.category.toLowerCase() === categoryFilter;
+          const matchesSub = Boolean(item.subcategory && item.subcategory.toLowerCase() === categoryFilter);
+          if (!matchesMother && !matchesSub) return false;
         }
         if (countryFilter && countryFilter !== "all") {
           const matchesCountry =
@@ -292,7 +359,7 @@ router.get("/marketplace/products", async (req: Request, res: Response) => {
           if (!matchesCountry) return false;
         }
         if (searchFilter) {
-          const hay = `${item.title} ${item.description} ${item.category} ${item.storeName} ${item.tags} ${item.country} ${item.location}`.toLowerCase();
+          const hay = `${item.title} ${item.description} ${item.category} ${item.subcategory || ""} ${item.storeName} ${item.tags} ${item.country} ${item.location}`.toLowerCase();
           if (!hay.includes(searchFilter)) return false;
         }
         return true;
@@ -346,7 +413,18 @@ router.get("/marketplace/products/:id", async (req: Request, res: Response) => {
     ]);
 
     const settings = Object.fromEntries(settingsRows.map((r: any) => [r.key, r.value]));
-    const categoryName = catRows[0]?.name || "General";
+    const assignedCat = catRows[0];
+    let parentCat: typeof assignedCat | undefined;
+    if (assignedCat?.parentId) {
+      const [foundParent] = await db
+        .select()
+        .from(categoriesTable)
+        .where(and(eq(categoriesTable.id, assignedCat.parentId), eq(categoriesTable.storeId, store.id)))
+        .limit(1);
+      parentCat = foundParent;
+    }
+    const categoryName = parentCat ? parentCat.name : assignedCat?.name || "General";
+    const subcategoryName = parentCat && assignedCat ? assignedCat.name : undefined;
     const priceNumber = Number(product.price || 0);
     const compareAtNumber = product.compareAtPrice != null ? Number(product.compareAtPrice) : null;
     const compareAtPriceCents =
@@ -380,6 +458,7 @@ router.get("/marketplace/products/:id", async (req: Request, res: Response) => {
         name: product.name,
         description: product.description || "",
         category: categoryName,
+        ...(subcategoryName ? { subcategory: subcategoryName } : {}),
         categoryId: product.categoryId || null,
         price: priceNumber,
         priceCents: Math.round(priceNumber * 100),
@@ -611,7 +690,17 @@ router.get("/marketplace/orders/mine", async (req: Request, res: Response) => {
     const storeFilter = typeof req.query.store === "string" ? req.query.store.trim().toLowerCase() : "";
 
     const [orders, stores] = await Promise.all([
-      db.select().from(ordersTable).where(eq(ordersTable.buyerFirebaseUid, verified.uid)).orderBy(desc(ordersTable.createdAt)).catch(() => []),
+      db
+        .select()
+        .from(ordersTable)
+        .where(
+          and(
+            eq(ordersTable.buyerFirebaseUid, verified.uid),
+            isNull(ordersTable.deletedByBuyerAt)
+          )
+        )
+        .orderBy(desc(ordersTable.createdAt))
+        .catch(() => []),
       db.select().from(storesTable).catch(() => []),
     ]);
 
@@ -698,7 +787,10 @@ const offlineOrderSchema = z.object({
   customerName: z.string().trim().min(1).max(120),
   customerEmail: z.string().trim().toLowerCase().email().optional(),
   paymentMethod: z.enum(["cod", "wallet"]).default("cod"),
+  codConfirmed: z.boolean().optional(),
   shippingCents: z.number().int().min(0).max(500000).optional().default(0),
+  couponCode: z.string().trim().max(64).optional(),
+  idempotencyKey: z.string().trim().max(128).optional(),
   note: z.string().trim().max(500).optional().default(""),
   shippingAddress: z.record(z.string().trim().max(500)),
   items: z
@@ -713,7 +805,7 @@ const offlineOrderSchema = z.object({
     .max(50),
 });
 
-router.post("/marketplace/orders/offline", async (req: Request, res: Response) => {
+router.post("/marketplace/orders/offline", offlineOrderRateLimiter, async (req: Request, res: Response) => {
   const verified = await requireVerifiedFirebaseUser(
     req,
     res,
@@ -740,11 +832,107 @@ router.post("/marketplace/orders/offline", async (req: Request, res: Response) =
       )
       .limit(1);
 
-    if (!store || isStoreSuspended(store)) {
-      return res.status(404).json({ error: "Storefront not found or unavailable." });
+    if (!store || !isStorePubliclyVisible(store)) {
+      return res.status(403).json({ error: "Storefront is not published or unavailable for checkout." });
+    }
+
+    // Enforce store-configurable COD / Direct Invoice abuse controls
+    const codPolicy = await paymentService.getStoreCodPolicy(store.id);
+    if (data.paymentMethod === "cod" && !codPolicy.enabled) {
+      return res.status(403).json({ error: "Cash on Delivery is disabled for this storefront." });
+    }
+    if (data.paymentMethod === "wallet" && !codPolicy.walletEnabled) {
+      return res.status(403).json({ error: "Direct Invoice checkout is disabled for this storefront." });
+    }
+    if (data.paymentMethod === "cod") {
+      if (data.codConfirmed !== true) {
+        return res.status(400).json({
+          error: "Please confirm your Cash on Delivery commitment before placing this order.",
+        });
+      }
+      const phoneDigits = String(data.shippingAddress?.phone || "").replace(/\D/g, "");
+      if (phoneDigits.length < 7) {
+        return res.status(400).json({
+          error: "A valid phone number (at least 7 digits) is required for Cash on Delivery orders.",
+        });
+      }
+      if (codPolicy.allowedCountries.length > 0) {
+        const buyerCountry = String(
+          data.shippingAddress?.countryCode || data.shippingAddress?.country || ""
+        )
+          .trim()
+          .toUpperCase();
+        if (!codPolicy.allowedCountries.includes(buyerCountry)) {
+          return res.status(403).json({
+            error: `Cash on Delivery is only available in: ${codPolicy.allowedCountries.join(", ")}.`,
+          });
+        }
+      }
+    }
+
+    const openOfflineOrders = await db
+      .select({ id: ordersTable.id })
+      .from(ordersTable)
+      .where(
+        and(
+          eq(ordersTable.storeId, store.id),
+          eq(ordersTable.buyerFirebaseUid, verified.uid),
+          eq(ordersTable.status, "PENDING"),
+          eq(ordersTable.paymentStatus, "PENDING"),
+          inArray(ordersTable.paymentMethod, ["cod", "wallet"])
+        )
+      )
+      .limit(codPolicy.maxPendingPerBuyer + 1);
+
+    if (openOfflineOrders.length >= codPolicy.maxPendingPerBuyer) {
+      return res.status(429).json({
+        error: `You already have ${openOfflineOrders.length} pending unpaid order(s) with this storefront (limit: ${codPolicy.maxPendingPerBuyer}). Please complete or cancel an existing order first.`,
+      });
+    }
+
+    const rawHeaderIdempotencyKey = typeof req.headers["x-idempotency-key"] === "string"
+      ? req.headers["x-idempotency-key"].trim()
+      : "";
+    const idempotencyRef = (data.idempotencyKey || rawHeaderIdempotencyKey || "").trim().slice(0, 128) || null;
+
+    if (idempotencyRef) {
+      const [existingOrder] = await db
+        .select()
+        .from(ordersTable)
+        .where(
+          and(
+            eq(ordersTable.storeId, store.id),
+            eq(ordersTable.buyerFirebaseUid, verified.uid),
+            eq(ordersTable.paymentReference, idempotencyRef)
+          )
+        )
+        .limit(1);
+      if (existingOrder) {
+        return res.status(200).json({
+          success: true,
+          alreadyCreated: true,
+          order: mapMarketplaceOrderResponse(existingOrder, store),
+        });
+      }
     }
 
     const created = await db.transaction(async (tx) => {
+      if (idempotencyRef) {
+        const [existingTxOrder] = await tx
+          .select()
+          .from(ordersTable)
+          .where(
+            and(
+              eq(ordersTable.storeId, store.id),
+              eq(ordersTable.buyerFirebaseUid, verified.uid),
+              eq(ordersTable.paymentReference, idempotencyRef)
+            )
+          )
+          .limit(1);
+        if (existingTxOrder) {
+          return existingTxOrder;
+        }
+      }
       let subtotal = 0;
       const authoritativeItems: Array<{
         productId: string;
@@ -836,7 +1024,91 @@ router.post("/marketplace/orders/offline", async (req: Request, res: Response) =
         });
       }
 
-      const shippingFee = Math.max(0, data.shippingCents) / 100;
+      let discount = 0;
+      if (data.couponCode?.trim()) {
+        const normalizedCode = data.couponCode.trim().toUpperCase();
+        const [coupon] = await tx
+          .select()
+          .from(couponsTable)
+          .where(and(eq(couponsTable.storeId, store.id), eq(couponsTable.code, normalizedCode)))
+          .limit(1);
+
+        if (!coupon || !coupon.active || (coupon.expiresAt && coupon.expiresAt <= new Date())) {
+          throw Object.assign(new Error("Coupon code not found or expired."), { statusCode: 400 });
+        }
+        if (coupon.maxUses != null && coupon.usedCount >= coupon.maxUses) {
+          throw Object.assign(new Error("Coupon usage limit reached."), { statusCode: 400 });
+        }
+        if (subtotal < Number(coupon.minOrderAmount)) {
+          throw Object.assign(new Error(`Minimum order amount is ${coupon.minOrderAmount}.`), {
+            statusCode: 400,
+          });
+        }
+
+        const [claimedCoupon] = await tx
+          .update(couponsTable)
+          .set({ usedCount: sql`${couponsTable.usedCount} + 1`, updatedAt: new Date() })
+          .where(
+            and(
+              eq(couponsTable.id, coupon.id),
+              eq(couponsTable.storeId, store.id),
+              eq(couponsTable.active, true),
+              or(isNull(couponsTable.expiresAt), gt(couponsTable.expiresAt, new Date())),
+              or(isNull(couponsTable.maxUses), lt(couponsTable.usedCount, couponsTable.maxUses))
+            )
+          )
+          .returning();
+
+        if (!claimedCoupon) {
+          throw Object.assign(new Error("Coupon usage limit reached."), { statusCode: 409 });
+        }
+
+        discount =
+          coupon.discountType === "PERCENTAGE"
+            ? Math.min(subtotal, Math.floor((subtotal * Number(coupon.discountValue)) / 100))
+            : Math.min(subtotal, Number(coupon.discountValue));
+      }
+
+      // Compute shipping server-side from store settings; ignore client-supplied shippingCents
+      const shippingRows = await tx
+        .select()
+        .from(appSettingsTable)
+        .where(
+          and(
+            eq(appSettingsTable.storeId, store.id),
+            inArray(appSettingsTable.key, ["shipping_fee_cents", "free_shipping_threshold_cents"])
+          )
+        );
+      const shippingMap = Object.fromEntries(shippingRows.map((s) => [s.key, s.value]));
+      const serverShippingCents = computeServerShippingCents(Math.round(subtotal * 100), {
+        shippingFeeCents: shippingMap["shipping_fee_cents"],
+        freeShippingThresholdCents: shippingMap["free_shipping_threshold_cents"],
+      });
+      const shippingFee = serverShippingCents / 100;
+      const computedTotal = Math.max(0, subtotal + shippingFee - discount);
+      if (
+        data.paymentMethod === "cod" &&
+        codPolicy.maxOrderCents > 0 &&
+        Math.round(computedTotal * 100) > codPolicy.maxOrderCents
+      ) {
+        const currencyLabel = (store.currency || "USD").toUpperCase();
+        const maxFormatted = (codPolicy.maxOrderCents / 100).toFixed(2);
+        throw Object.assign(
+          new Error(
+            `Cash on Delivery orders cannot exceed ${currencyLabel} ${maxFormatted}. Please pay online instead.`
+          ),
+          { statusCode: 400 }
+        );
+      }
+
+      const resolvedCustomerEmail = (data.customerEmail || verified.email || "").trim().toLowerCase();
+      if (!resolvedCustomerEmail) {
+        throw Object.assign(
+          new Error("A valid customer email address is required to place an order."),
+          { statusCode: 400 }
+        );
+      }
+
       const orderId = randomUUID();
       const [orderRow] = await tx
         .insert(ordersTable)
@@ -846,10 +1118,11 @@ router.post("/marketplace/orders/offline", async (req: Request, res: Response) =
           businessProfileId: store.businessProfileId || null,
           buyerFirebaseUid: verified.uid,
           customerName: data.customerName,
-          customerEmail: data.customerEmail || verified.email || "buyer@looma.app",
-          total: subtotal + shippingFee,
+          customerEmail: resolvedCustomerEmail,
+          total: computedTotal,
           shippingCents: Math.round(shippingFee * 100),
           paymentMethod: data.paymentMethod,
+          paymentReference: idempotencyRef,
           note: data.note,
           status: "PENDING",
           paymentStatus: "PENDING",
@@ -885,12 +1158,16 @@ router.post("/marketplace/orders/offline", async (req: Request, res: Response) =
           eventType: "ORDER_CREATED",
           payload: {
             id: orderId,
+            storeName: store.name,
+            currency: (store.currency || "USD").toUpperCase(),
             businessProfileId: store.businessProfileId || null,
             buyerFirebaseUid: verified.uid,
             customerName: orderRow.customerName,
             total: orderRow.total,
             status: orderRow.status,
             paymentStatus: orderRow.paymentStatus,
+            paymentMethod: orderRow.paymentMethod,
+            paymentReference: orderRow.paymentReference,
           },
         },
         tx as any
@@ -900,6 +1177,20 @@ router.post("/marketplace/orders/offline", async (req: Request, res: Response) =
     });
 
     processPendingOutbox({ storeId: store.id }).catch(() => {});
+
+    void dispatchOrderConfirmationNotifications({
+      id: created.id,
+      storeId: store.id,
+      customerName: created.customerName,
+      customerEmail: created.customerEmail,
+      total: created.total,
+      status: created.status,
+      paymentMethod: created.paymentMethod,
+      paymentReference: created.paymentReference,
+      currency: (store.currency || "USD").toUpperCase(),
+      items: created.items,
+      shippingAddress: created.shippingAddress,
+    });
 
     return res.status(201).json({
       success: true,
@@ -966,8 +1257,17 @@ router.put("/marketplace/orders/:id/status", async (req: Request, res: Response)
       .where(eq(storesTable.id, existingOrder.storeId))
       .limit(1);
 
-    if (!store || !isStoreOwnedByUid(store, verified.uid)) {
-      return res.status(403).json({ error: "Forbidden: you do not own this order's storefront." });
+    const managerRole = store ? await resolveStoreManagerRole(store, verified) : null;
+    if (!store || !managerRole || managerRole === "editor") {
+      return res.status(403).json({
+        error: "Forbidden: only storefront owners and business admins can update order or payment status.",
+      });
+    }
+
+    if (mappedPaymentStatus === "REFUNDED" && managerRole !== "owner") {
+      return res.status(403).json({
+        error: "Forbidden: only the storefront owner can mark orders as refunded.",
+      });
     }
 
     const updatedOrder = await db.transaction(async (tx) => {
@@ -1008,12 +1308,16 @@ router.put("/marketplace/orders/:id/status", async (req: Request, res: Response)
           eventType: "ORDER_UPDATED",
           payload: {
             id: row.id,
+            storeName: store.name,
+            currency: (store.currency || "USD").toUpperCase(),
             businessProfileId: row.businessProfileId,
             buyerFirebaseUid: row.buyerFirebaseUid,
             customerName: row.customerName,
             total: row.total,
             status: row.status,
             paymentStatus: row.paymentStatus,
+            paymentMethod: row.paymentMethod,
+            paymentReference: row.paymentReference,
           },
         },
         tx as any
@@ -1022,7 +1326,41 @@ router.put("/marketplace/orders/:id/status", async (req: Request, res: Response)
       return row;
     });
 
+    if (mappedPaymentStatus && mappedPaymentStatus !== existingOrder.paymentStatus) {
+      await paymentService.logAudit({
+        storeId: store.id,
+        userId: verified.uid,
+        action: "MANUAL_ORDER_PAYMENT_STATUS_UPDATED",
+        provider: updatedOrder.paymentProvider || updatedOrder.paymentMethod || "manual",
+        details: {
+          orderId: updatedOrder.id,
+          actorEmail: verified.email || null,
+          actorRole: managerRole,
+          previousPaymentStatus: existingOrder.paymentStatus,
+          newPaymentStatus: mappedPaymentStatus,
+        },
+        ipAddress: extractClientIp(req),
+        userAgent: req.get("user-agent"),
+      }).catch(() => {});
+    }
+
     processPendingOutbox({ storeId: store.id }).catch(() => {});
+
+    if (mappedStatus && mappedStatus !== existingOrder.status) {
+      void dispatchOrderStatusNotifications({
+        id: updatedOrder.id,
+        storeId: store.id,
+        customerName: updatedOrder.customerName,
+        customerEmail: updatedOrder.customerEmail,
+        total: updatedOrder.total,
+        status: updatedOrder.status,
+        paymentMethod: updatedOrder.paymentMethod,
+        paymentReference: updatedOrder.paymentReference,
+        currency: (store.currency || "USD").toUpperCase(),
+        items: updatedOrder.items,
+        shippingAddress: updatedOrder.shippingAddress,
+      });
+    }
 
     return res.json({
       success: true,
@@ -1030,6 +1368,202 @@ router.put("/marketplace/orders/:id/status", async (req: Request, res: Response)
     });
   } catch (err: any) {
     return res.status(500).json({ error: err?.message || "Failed to update order." });
+  }
+});
+
+router.post("/marketplace/orders/:id/cancel", async (req: Request, res: Response) => {
+  const verified = await requireVerifiedFirebaseUser(
+    req,
+    res,
+    "Authentication required to cancel an order."
+  );
+  if (!verified) return;
+
+  const orderId = String(req.params.id || "").trim();
+  if (!orderId) {
+    return res.status(400).json({ error: "Order ID is required." });
+  }
+
+  try {
+    const [existingOrder] = await db
+      .select()
+      .from(ordersTable)
+      .where(eq(ordersTable.id, orderId))
+      .limit(1);
+
+    if (!existingOrder) {
+      return res.status(404).json({ error: "Order not found." });
+    }
+
+    if (existingOrder.buyerFirebaseUid !== verified.uid) {
+      return res.status(403).json({ error: "Forbidden: you can only cancel your own orders." });
+    }
+
+    const currentStatus = String(existingOrder.status || "").toUpperCase();
+    if (currentStatus === "CANCELLED") {
+      const [store] = await db
+        .select()
+        .from(storesTable)
+        .where(eq(storesTable.id, existingOrder.storeId))
+        .limit(1);
+      return res.json({
+        success: true,
+        order: mapMarketplaceOrderResponse(existingOrder, store),
+      });
+    }
+    if (currentStatus === "SHIPPED" || currentStatus === "DELIVERED") {
+      return res.status(409).json({
+        error: "Orders that have already been shipped or delivered cannot be cancelled.",
+      });
+    }
+
+    const currentPaymentStatus = String(existingOrder.paymentStatus || "").toUpperCase();
+    const isOnlinePaidOrder =
+      currentPaymentStatus === "PAID" &&
+      (existingOrder.paymentMethod === "card" || Boolean(existingOrder.paymentProvider));
+    if (isOnlinePaidOrder) {
+      return res.status(409).json({
+        error:
+          "Paid online orders require a seller-issued refund to cancel. Please message the seller to request cancellation and refund.",
+      });
+    }
+
+    const [store] = await db
+      .select()
+      .from(storesTable)
+      .where(eq(storesTable.id, existingOrder.storeId))
+      .limit(1);
+
+    const updatedOrder = await db.transaction(async (tx) => {
+      const wasRestored =
+        existingOrder.status === "CANCELLED" ||
+        existingOrder.status === "REFUNDED" ||
+        existingOrder.paymentStatus === "REFUNDED" ||
+        existingOrder.paymentStatus === "FAILED";
+
+      const [row] = await tx
+        .update(ordersTable)
+        .set({ status: "CANCELLED" })
+        .where(and(eq(ordersTable.id, orderId), eq(ordersTable.buyerFirebaseUid, verified.uid)))
+        .returning();
+
+      if (!wasRestored) {
+        const touchedProducts = await restoreOrderInventoryTx(tx as any, row.id, row.storeId);
+        for (const prodId of touchedProducts) {
+          await enqueueProductOutboxSnapshot(prodId, row.storeId, "PRODUCT_UPSERTED", tx as any);
+        }
+      }
+
+      await enqueueOutboxEvent(
+        {
+          aggregateType: "ORDER",
+          aggregateId: row.id,
+          storeId: row.storeId,
+          eventType: "ORDER_UPDATED",
+          payload: {
+            id: row.id,
+            storeName: store?.name,
+            currency: (store?.currency || "USD").toUpperCase(),
+            businessProfileId: row.businessProfileId,
+            buyerFirebaseUid: row.buyerFirebaseUid,
+            customerName: row.customerName,
+            total: row.total,
+            status: row.status,
+            paymentStatus: row.paymentStatus,
+            paymentMethod: row.paymentMethod,
+            paymentReference: row.paymentReference,
+          },
+        },
+        tx as any
+      );
+
+      return row;
+    });
+
+    processPendingOutbox({ storeId: updatedOrder.storeId }).catch(() => {});
+
+    void dispatchOrderStatusNotifications({
+      id: updatedOrder.id,
+      storeId: updatedOrder.storeId,
+      customerName: updatedOrder.customerName,
+      customerEmail: updatedOrder.customerEmail,
+      total: updatedOrder.total,
+      status: updatedOrder.status,
+      paymentMethod: updatedOrder.paymentMethod,
+      paymentReference: updatedOrder.paymentReference,
+      currency: (store?.currency || "USD").toUpperCase(),
+      items: updatedOrder.items,
+      shippingAddress: updatedOrder.shippingAddress,
+    });
+
+    return res.json({
+      success: true,
+      order: mapMarketplaceOrderResponse(updatedOrder, store),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err?.message || "Failed to cancel order." });
+  }
+});
+
+router.delete("/marketplace/orders/:id", async (req: Request, res: Response) => {
+  const verified = await requireVerifiedFirebaseUser(
+    req,
+    res,
+    "Authentication required to delete an order."
+  );
+  if (!verified) return;
+
+  const orderId = String(req.params.id || "").trim();
+  if (!orderId) {
+    return res
+      .status(BUYER_ORDER_DELETE_ERRORS.MISSING_ID.status)
+      .json(BUYER_ORDER_DELETE_ERRORS.MISSING_ID.body);
+  }
+
+  try {
+    const [existingOrder] = await db
+      .select()
+      .from(ordersTable)
+      .where(eq(ordersTable.id, orderId))
+      .limit(1);
+
+    if (!existingOrder) {
+      return res
+        .status(BUYER_ORDER_DELETE_ERRORS.NOT_FOUND.status)
+        .json(BUYER_ORDER_DELETE_ERRORS.NOT_FOUND.body);
+    }
+
+    if (existingOrder.buyerFirebaseUid !== verified.uid) {
+      return res
+        .status(BUYER_ORDER_DELETE_ERRORS.FORBIDDEN.status)
+        .json(BUYER_ORDER_DELETE_ERRORS.FORBIDDEN.body);
+    }
+
+    if (!isOrderDeletableByBuyer(existingOrder)) {
+      return res
+        .status(BUYER_ORDER_DELETE_ERRORS.NOT_DELETABLE.status)
+        .json(BUYER_ORDER_DELETE_ERRORS.NOT_DELETABLE.body);
+    }
+
+    if (!existingOrder.deletedByBuyerAt) {
+      await db
+        .update(ordersTable)
+        .set({ deletedByBuyerAt: new Date() })
+        .where(
+          and(
+            eq(ordersTable.id, existingOrder.id),
+            eq(ordersTable.buyerFirebaseUid, verified.uid)
+          )
+        );
+    }
+
+    return res.json({
+      success: true,
+      deletedOrderId: orderId,
+    });
+  } catch (err: any) {
+    const formatted = logAndFormatBuyerOrderDeleteError(err, orderId, logger);
+    return res.status(formatted.status).json(formatted.body);
   }
 });
 

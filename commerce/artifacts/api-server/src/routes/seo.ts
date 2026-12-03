@@ -22,20 +22,47 @@ async function resolveSeoStore(req: TenantRequest) {
   return null;
 }
 
-function getEffectiveHost(req: TenantRequest, store?: { slug: string; customDomain: string | null } | null): string {
-  const host = req.get("x-forwarded-host") || req.get("host");
-  if (host) return host;
-  if (store?.customDomain) return store.customDomain.replace(/^https?:\/\//, "").replace(/\/.*$/, "");
-  if (store?.slug) return `${store.slug}.prigidcommerce.com`;
-  return "prigidcommerce.com";
+function getBasePlatformDomain(): string {
+  const configured = (
+    process.env.PUBLIC_STOREFRONT_DOMAIN ||
+    process.env.PUBLIC_APP_URL ||
+    process.env.APP_URL ||
+    "prigidcommerce.com"
+  ).trim();
+  try {
+    const parsed = configured.includes("://") ? new URL(configured) : new URL(`https://${configured}`);
+    return parsed.hostname.toLowerCase();
+  } catch {
+    return "prigidcommerce.com";
+  }
+}
+
+function getCanonicalStoreOrigin(store?: { slug: string; customDomain: string | null } | null): string {
+  if (store?.customDomain) {
+    const cleanDomain = store.customDomain
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .replace(/\/.*$/, "")
+      .replace(/[^a-z0-9.-]/g, "");
+    if (cleanDomain) {
+      return `https://${cleanDomain}`;
+    }
+  }
+  const baseDomain = getBasePlatformDomain();
+  if (store?.slug) {
+    const cleanSlug = store.slug.trim().toLowerCase().replace(/[^a-z0-9-]/g, "");
+    if (cleanSlug) {
+      return `https://${cleanSlug}.${baseDomain}`;
+    }
+  }
+  return `https://${baseDomain}`;
 }
 
 // ── GET /robots.txt & /api/robots.txt ───────────────────────────────────────
 seoRouter.get(["/robots.txt", "/api/robots.txt"], async (req: TenantRequest, res: Response) => {
   const store = await resolveSeoStore(req).catch(() => null);
-  const host = getEffectiveHost(req, store);
-  const protocol = req.protocol || "https";
-  const baseUrl = `${protocol}://${host}`;
+  const baseUrl = getCanonicalStoreOrigin(store);
 
   const content = `User-agent: *
 Allow: /
@@ -57,9 +84,7 @@ seoRouter.get(["/sitemap.xml", "/api/sitemap.xml"], async (req: TenantRequest, r
   try {
     const store = await resolveSeoStore(req).catch(() => null);
     const storeId = store?.id || req.storeId;
-    const host = getEffectiveHost(req, store);
-    const protocol = req.protocol || "https";
-    const baseUrl = `${protocol}://${host}`;
+    const baseUrl = getCanonicalStoreOrigin(store);
 
     if (!storeId) {
       // Master domain: list only SaaS landing & marketplace routes (never leak tenant products)
