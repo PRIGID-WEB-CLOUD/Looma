@@ -4,6 +4,8 @@ import {
   GoogleAuthProvider,
   OAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   sendEmailVerification,
@@ -140,13 +142,41 @@ export async function testFirestoreConnection(): Promise<boolean> {
 }
 
 export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+  try {
+    const result = await signInWithPopup(auth, googleProvider);
+    return result.user;
+  } catch (err: any) {
+    if (
+      err?.code === 'auth/popup-blocked' ||
+      err?.code === 'auth/popup-closed-by-user' ||
+      err?.code === 'auth/cancelled-popup-request' ||
+      (typeof window !== 'undefined' && /capacitor|android|iphone|ipad/i.test(window.navigator.userAgent))
+    ) {
+      await signInWithRedirect(auth, googleProvider);
+      const res = await getRedirectResult(auth);
+      if (res?.user) return res.user;
+    }
+    throw err;
+  }
 }
 
 export async function signInWithApple(): Promise<User> {
-  const result = await signInWithPopup(auth, appleProvider);
-  return result.user;
+  try {
+    const result = await signInWithPopup(auth, appleProvider);
+    return result.user;
+  } catch (err: any) {
+    if (
+      err?.code === 'auth/popup-blocked' ||
+      err?.code === 'auth/popup-closed-by-user' ||
+      err?.code === 'auth/cancelled-popup-request' ||
+      (typeof window !== 'undefined' && /capacitor|android|iphone|ipad/i.test(window.navigator.userAgent))
+    ) {
+      await signInWithRedirect(auth, appleProvider);
+      const res = await getRedirectResult(auth);
+      if (res?.user) return res.user;
+    }
+    throw err;
+  }
 }
 
 export async function signInWithEmail(email: string, pass: string): Promise<User> {
