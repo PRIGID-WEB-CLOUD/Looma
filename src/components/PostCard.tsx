@@ -864,12 +864,19 @@ export function PostCard({
               )}
               <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
                 <div className="min-w-0">
-                  <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                    {parsedVideo.displayTitle}
-                  </p>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                    {parsedVideo.subtitle}
-                  </p>
+                  {post.mediaTitle ? (
+                    <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                      {post.mediaTitle}
+                    </p>
+                  ) : null}
+                  {parsedVideo.subtitle &&
+                  !/cloudflare|r2\.dev|r2-storage|direct video|image preview/i.test(
+                    parsedVideo.subtitle
+                  ) ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      {parsedVideo.subtitle}
+                    </p>
+                  ) : null}
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   <button
@@ -923,11 +930,16 @@ export function PostCard({
               </div>
               <div className="min-w-0">
                 <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-                  {parsedAudio.displayTitle}
+                  {post.mediaTitle || (parsedAudio.displayTitle && parsedAudio.displayTitle !== 'Audio Track' ? parsedAudio.displayTitle : 'Audio Note')}
                 </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                  {parsedAudio.subtitle}
-                </p>
+                {parsedAudio.subtitle &&
+                !/cloudflare|r2\.dev|r2-storage|direct audio/i.test(
+                  parsedAudio.subtitle
+                ) ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                    {parsedAudio.subtitle}
+                  </p>
+                ) : null}
               </div>
             </div>
             <div className="flex items-center gap-1 shrink-0">

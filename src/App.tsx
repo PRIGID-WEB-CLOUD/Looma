@@ -177,6 +177,12 @@ const CommentThreadView = lazy(() =>
 const AdminApp = lazy(() => import('../admin/AdminApp'));
 const LandingPageApp = lazy(() => import('../landingpage/LandingPageApp'));
 import { isAllowlistedAdminEmail } from '../admin/adminLogic';
+import {
+  getSessionStoryAds,
+  loadHiddenAdIds,
+  persistHiddenAdId,
+} from './services/ads';
+import type { ServedAd } from './utils/adFeedLogic';
 
 export default function App() {
   const store = useSocialStore();
@@ -329,6 +335,24 @@ function AppContent({ store }: { store: ReturnType<typeof useSocialStore> }) {
   const [activeStoryAuthorId, setActiveStoryAuthorId] = useState<string | null>(
     null
   );
+  const [storyAds, setStoryAds] = useState<ServedAd[]>([]);
+  const [hiddenStoryAdIds, setHiddenStoryAdIds] = useState<Set<string>>(() =>
+    loadHiddenAdIds()
+  );
+
+  useEffect(() => {
+    if (!activeStoryAuthorId || storyAds.length > 0) return;
+    let cancelled = false;
+    void getSessionStoryAds().then((ads) => {
+      if (!cancelled && ads.length > 0) {
+        setStoryAds(ads);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStoryAuthorId, storyAds.length]);
+
   const [activeChatId, setActiveChatId] = useState<string | null>(null);
   const [activeBusinessChatId, setActiveBusinessChatId] = useState<string | null>(null);
 
@@ -2705,9 +2729,12 @@ function AppContent({ store }: { store: ReturnType<typeof useSocialStore> }) {
                 pushPermission={store.pushPermission}
                 onEnablePush={store.enablePushNotifications}
                 onMarkRead={(id) => {
-                  const annId = extractAnnouncementIdFromNotificationId(id);
-                  if (annId) {
-                    persistReadAnnouncements([annId]);
+                  const targetNotif = activityNotifications.find((n) => n.id === id);
+                  if (targetNotif?.isAnnouncement) {
+                    const annId = targetNotif.announcementId || extractAnnouncementIdFromNotificationId(id);
+                    if (annId) {
+                      persistReadAnnouncements([annId]);
+                    }
                   } else {
                     store.markNotificationRead(id);
                   }
@@ -2722,9 +2749,12 @@ function AppContent({ store }: { store: ReturnType<typeof useSocialStore> }) {
                   store.markAllNotificationsRead();
                 }}
                 onDeleteNotification={(id) => {
-                  const annId = extractAnnouncementIdFromNotificationId(id);
-                  if (annId) {
-                    persistDeletedAnnouncements([annId]);
+                  const targetNotif = activityNotifications.find((n) => n.id === id);
+                  if (targetNotif?.isAnnouncement) {
+                    const annId = targetNotif.announcementId || extractAnnouncementIdFromNotificationId(id);
+                    if (annId) {
+                      persistDeletedAnnouncements([annId]);
+                    }
                   } else {
                     return store.deleteNotification(id);
                   }
@@ -3065,6 +3095,15 @@ function AppContent({ store }: { store: ReturnType<typeof useSocialStore> }) {
             activeAuthorId={activeStoryAuthorId}
             currentUid={store.profile.uid}
             canManageBusinessIds={canManageBusinessIds}
+            storyAds={storyAds}
+            hiddenAdIds={hiddenStoryAdIds}
+            onHideAd={(ad) => {
+              const nextHidden = persistHiddenAdId(ad.campaignId);
+              setHiddenStoryAdIds(new Set(nextHidden));
+              setStoryAds((prev) =>
+                prev.filter((item) => item.campaignId !== ad.campaignId)
+              );
+            }}
             onClose={() => setActiveStoryAuthorId(null)}
             onSelectAuthor={(authorId) => setActiveStoryAuthorId(authorId)}
             onMarkViewed={store.markStoryViewed}

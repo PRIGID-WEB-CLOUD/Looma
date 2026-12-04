@@ -354,42 +354,83 @@ export function useSocialStore() {
 
   const [remotePosts, setRemotePosts] = useState<Post[]>([]);
   const [localPosts, setLocalPosts] = useState<Post[]>(() => {
+    const seedPosts: Post[] = [
+      {
+        id: 'post_seed_1',
+        authorId: 'creator_sophia',
+        authorName: 'Sophia Chen',
+        authorHandle: 'sophia.studio',
+        authorAvatar: '/images/avatar_maya_1794518947315.jpg',
+        authorVerified: true,
+        caption:
+          'Morning architectural walk around the pavilion #Design #Architecture. Loving the light and clean lines.',
+        category: 'Architecture',
+        imageUrl: '/images/post_architecture_1794518948238.jpg',
+        likesCount: 24,
+        commentsCount: 3,
+        createdAtMs: Date.now() - 1000 * 60 * 60 * 2,
+        updatedAtMs: Date.now() - 1000 * 60 * 60 * 2,
+      },
+      {
+        id: 'post_seed_2',
+        authorId: 'creator_marcus',
+        authorName: 'Marcus Vance',
+        authorHandle: 'marcus.vance',
+        authorAvatar: '/images/avatar_kenji_1794518947553.jpg',
+        caption:
+          'Capturing dawn mist in the Cascade Mountains. Nature never ceases to amaze me. #Photography #Travel',
+        category: 'Photography',
+        imageUrl: '/images/post_alpine_trail_1794518949014.jpg',
+        likesCount: 42,
+        commentsCount: 7,
+        createdAtMs: Date.now() - 1000 * 60 * 60 * 5,
+        updatedAtMs: Date.now() - 1000 * 60 * 60 * 5,
+      },
+      {
+        id: 'post_seed_3',
+        authorId: 'creator_elena',
+        authorName: 'Elena Rostova',
+        authorHandle: 'elena.art',
+        authorAvatar: '/images/avatar_elena_1794518948136.jpg',
+        authorVerified: true,
+        caption:
+          'Afternoon coffee and sketchbook session at the studio cafe. Finding inspiration in minimal spaces. #Design #Art',
+        category: 'Design',
+        imageUrl: '/images/post_cafe_workspace_1794518949649.jpg',
+        likesCount: 38,
+        commentsCount: 5,
+        createdAtMs: Date.now() - 1000 * 60 * 60 * 8,
+        updatedAtMs: Date.now() - 1000 * 60 * 60 * 8,
+      },
+      {
+        id: 'post_seed_4',
+        authorId: 'creator_kenji',
+        authorName: 'Kenji Sato',
+        authorHandle: 'kenji.sound',
+        authorAvatar: '/images/avatar_kenji_1794518947553.jpg',
+        caption:
+          'Testing the acoustic resonance in the newly refurbished pavilion hall. The reverberation profile is pristine. #Music #Acoustics',
+        category: 'Music',
+        imageUrl: '/images/post_architecture_1794518948238.jpg',
+        likesCount: 19,
+        commentsCount: 2,
+        createdAtMs: Date.now() - 1000 * 60 * 60 * 12,
+        updatedAtMs: Date.now() - 1000 * 60 * 60 * 12,
+      },
+    ];
+
     const stored = stripDemoPosts(readStorage<Post[]>(STORAGE_KEYS.POSTS, []));
-    if (stored.length > 0) return stored;
+    if (stored.length > 0) {
+      const hasCustomPost = stored.some((p) => !p.id.startsWith('post_seed_'));
+      if (!hasCustomPost && stored.length < seedPosts.length) {
+        const storedIds = new Set(stored.map((p) => p.id));
+        const missing = seedPosts.filter((p) => !storedIds.has(p.id));
+        return [...stored, ...missing];
+      }
+      return stored;
+    }
     if (autostart) {
-      return [
-        {
-          id: 'post_seed_1',
-          authorId: 'creator_sophia',
-          authorName: 'Sophia Chen',
-          authorHandle: 'sophia.studio',
-          authorAvatar: '/images/avatar_maya_1794518947315.jpg',
-          authorVerified: true,
-          caption:
-            'Morning architectural walk around the pavilion #Design #Architecture. Loving the light and clean lines.',
-          category: 'Architecture',
-          imageUrl: '/images/post_architecture_1794518948238.jpg',
-          likesCount: 24,
-          commentsCount: 3,
-          createdAtMs: Date.now() - 1000 * 60 * 60 * 2,
-          updatedAtMs: Date.now() - 1000 * 60 * 60 * 2,
-        },
-        {
-          id: 'post_seed_2',
-          authorId: 'creator_marcus',
-          authorName: 'Marcus Vance',
-          authorHandle: 'marcus.vance',
-          authorAvatar: '/images/avatar_kenji_1794518947553.jpg',
-          caption:
-            'Capturing dawn mist in the Cascade Mountains. Nature never ceases to amaze me. #Photography #Travel',
-          category: 'Photography',
-          imageUrl: '/images/post_alpine_trail_1794518949014.jpg',
-          likesCount: 42,
-          commentsCount: 7,
-          createdAtMs: Date.now() - 1000 * 60 * 60 * 5,
-          updatedAtMs: Date.now() - 1000 * 60 * 60 * 5,
-        },
-      ];
+      return seedPosts;
     }
     return [];
   });
@@ -4910,9 +4951,7 @@ export function useSocialStore() {
         const next = prev.map((n) =>
           n.id === notificationId ? { ...n, read: true } : n
         );
-        if (!firebaseUser) {
-          writeStorage(STORAGE_KEYS.NOTIFICATIONS, next);
-        }
+        writeStorage(STORAGE_KEYS.NOTIFICATIONS, next);
         return next;
       });
       setActiveToast((prev) => (prev?.id === notificationId ? null : prev));
@@ -4920,7 +4959,15 @@ export function useSocialStore() {
         updateDoc(
           doc(db, 'users', firebaseUser.uid, 'notifications', notificationId),
           { read: true }
-        ).catch(() => {});
+        ).catch((err) => {
+          if (!isTransientFirestoreError(err)) {
+            handleFirestoreError(
+              err,
+              OperationType.UPDATE,
+              `users/${firebaseUser.uid}/notifications/${notificationId}`
+            );
+          }
+        });
       }
     },
     [firebaseUser]
@@ -5093,9 +5140,7 @@ export function useSocialStore() {
   const markAllNotificationsRead = useCallback(async () => {
     setRawNotifications((prev) => {
       const next = prev.map((n) => ({ ...n, read: true }));
-      if (!firebaseUser) {
-        writeStorage(STORAGE_KEYS.NOTIFICATIONS, next);
-      }
+      writeStorage(STORAGE_KEYS.NOTIFICATIONS, next);
       return next;
     });
     setActiveToast(null);
@@ -5109,7 +5154,15 @@ export function useSocialStore() {
             { read: true }
           );
         });
-      batch.commit().catch(() => {});
+      batch.commit().catch((err) => {
+        if (!isTransientFirestoreError(err)) {
+          handleFirestoreError(
+            err,
+            OperationType.UPDATE,
+            `users/${firebaseUser.uid}/notifications`
+          );
+        }
+      });
     }
   }, [firebaseUser, notifications]);
 

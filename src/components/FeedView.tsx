@@ -20,10 +20,24 @@ import {
 } from '../utils/socialLogic';
 import { planVideoPreloadTargets } from '../utils/performanceLogic';
 import { syncVideoPreloadHints } from '../utils/routePrefetch';
+import {
+  computeRequiredFeedAdSlots,
+  DEFAULT_FEED_AD_CADENCE,
+  interleaveAdsIntoFeed,
+  type ServedAd,
+} from '../utils/adFeedLogic';
+import {
+  ensureFeedAdsForSlotCount,
+  getCachedFeedAds,
+  getSessionReelAds,
+  loadHiddenAdIds,
+  persistHiddenAdId,
+} from '../services/ads';
 import { Avatar } from './Avatar';
 import { MediaViewerModal } from './MediaViewerModal';
 import { PostCard } from './PostCard';
 import { FeedPostSkeleton } from './SkeletonScreens';
+import { SponsoredFeedCard, type AdReportReason } from './SponsoredFeedCard';
 import { StoriesStrip } from './StoriesStrip';
 
 interface FeedViewProps {
@@ -111,6 +125,10 @@ export function FeedView({
   const [loadingMore, setLoadingMore] = useState(false);
   const [activeFeedIndex, setActiveFeedIndex] = useState(0);
   const [activeMediaPostId, setActiveMediaPostId] = useState<string | null>(null);
+  const [feedAds, setFeedAds] = useState<ServedAd[]>(() => getCachedFeedAds());
+  const [reelAds, setReelAds] = useState<ServedAd[]>([]);
+  const [hiddenAdIds, setHiddenAdIds] = useState<Set<string>>(() => loadHiddenAdIds());
+  const fetchedAdSlotTargetRef = useRef(0);
   const sentinelRef = useRef<HTMLDivElement | null>(null);
   const snapStreamRef = useRef<HTMLDivElement | null>(null);
   const loadingMoreRef = useRef(false);
@@ -152,6 +170,66 @@ export function FeedView({
       connection: conn,
     });
   }, [items, activeFeedIndex]);
+
+  const requiredFeedAdSlots = computeRequiredFeedAdSlots(
+    items.length,
+    DEFAULT_FEED_AD_CADENCE
+  );
+
+  // Fetch ads once per newly unlocked page of posts (not on unrelated post-count changes)
+  useEffect(() => {
+    if (requiredFeedAdSlots <= fetchedAdSlotTargetRef.current) return;
+    fetchedAdSlotTargetRef.current = requiredFeedAdSlots;
+    let cancelled = false;
+    void ensureFeedAdsForSlotCount(requiredFeedAdSlots, 'general').then((ads) => {
+      if (!cancelled) {
+        setFeedAds(ads);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [requiredFeedAdSlots]);
+
+  // Fetch session Reel/Media ads once when MediaViewerModal opens
+  useEffect(() => {
+    if (!activeMediaPostId || reelAds.length > 0) return;
+    let cancelled = false;
+    void getSessionReelAds().then((ads) => {
+      if (!cancelled && ads.length > 0) {
+        setReelAds(ads);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMediaPostId, reelAds.length]);
+
+  const timelineEntries = useMemo(
+    () =>
+      interleaveAdsIntoFeed(
+        items,
+        feedAds,
+        DEFAULT_FEED_AD_CADENCE,
+        hiddenAdIds
+      ),
+    [items, feedAds, hiddenAdIds]
+  );
+
+  const handleHideAd = (ad: ServedAd) => {
+    const nextHidden = persistHiddenAdId(ad.campaignId);
+    setHiddenAdIds(new Set(nextHidden));
+    setFeedAds((prev) => prev.filter((item) => item.campaignId !== ad.campaignId));
+    setReelAds((prev) => prev.filter((item) => item.campaignId !== ad.campaignId));
+  };
+
+  const handleReportAd = async (
+    _ad: ServedAd,
+    _reason: AdReportReason,
+    _details: string
+  ) => {
+    // Report handled client-side + campaign hidden immediately in handleHideAd
+  };
 
   useEffect(() => {
     syncVideoPreloadHints(videoPreloadPlan.preloadUrls);
@@ -270,7 +348,9 @@ export function FeedView({
   useEffect(() => {
     const container = snapStreamRef.current;
     if (!container || typeof IntersectionObserver === 'undefined') return;
-    const videos = Array.from(container.querySelectorAll('video'));
+    const videos = Array.from(
+      container.querySelectorAll<HTMLVideoElement>('video:not([data-sponsored-video="true"])')
+    );
     if (videos.length === 0) return;
 
     const observer = new IntersectionObserver(
@@ -508,42 +588,56 @@ export function FeedView({
           data-testid="snap-feed-container"
           className="space-y-4 sm:space-y-5"
         >
-          {items.map((post, index) => (
-            <div key={post.id} data-feed-index={index}>
-              <PostCard
-                post={post}
-                isPriorityImage={index === 0}
-                videoPreloadTier={videoPreloadPlan.tierByPostId[post.id] || 'metadata'}
-                currentUserId={profile.uid}
-                canManageBusinessIds={canManageBusinessIds}
-                canManagePost={
-                  post.authorId === profile.uid ||
-                  (post.authorType === 'business' &&
-                    Boolean(post.businessProfileId) &&
-                    canManageBusinessIds.includes(post.businessProfileId!))
-                }
-                categories={categoryList}
-                isLiked={likedPostIds.includes(post.id)}
-                isBookmarked={bookmarkedPostIds.includes(post.id)}
-                comments={commentsByPost[post.id] || []}
-                shareThreads={shareThreads}
-                onToggleLike={onToggleLike}
-                onToggleBookmark={onToggleBookmark}
-                onAddComment={onAddComment}
-                onOpenComments={onOpenComments}
-                onUpdatePost={onUpdatePost}
-                onDeletePost={onDeletePost}
-                onDeleteComment={onDeleteComment}
-                onShareToStory={storiesEnabled ? onShareToStory : undefined}
-                onShareToChat={onShareToChat}
-                onReportPost={onReportPost}
-                onAuthorClick={onAuthorClick}
-                onSelectHashtag={applyHashtagFilter}
-                onMentionClick={onMentionClick}
-                onOpenMedia={(clickedPost) => setActiveMediaPostId(clickedPost.id)}
-              />
-            </div>
-          ))}
+          {timelineEntries.map((entry) =>
+            entry.kind === 'ad' ? (
+              <div key={`ad-${entry.ad.requestId}-${entry.slotIndex}`}>
+                <SponsoredFeedCard
+                  ad={entry.ad}
+                  onHideAd={handleHideAd}
+                  onReportAd={handleReportAd}
+                />
+              </div>
+            ) : (
+              <div key={entry.post.id} data-feed-index={entry.postIndex}>
+                <PostCard
+                  post={entry.post}
+                  isPriorityImage={entry.postIndex === 0}
+                  videoPreloadTier={
+                    videoPreloadPlan.tierByPostId[entry.post.id] || 'metadata'
+                  }
+                  currentUserId={profile.uid}
+                  canManageBusinessIds={canManageBusinessIds}
+                  canManagePost={
+                    entry.post.authorId === profile.uid ||
+                    (entry.post.authorType === 'business' &&
+                      Boolean(entry.post.businessProfileId) &&
+                      canManageBusinessIds.includes(entry.post.businessProfileId!))
+                  }
+                  categories={categoryList}
+                  isLiked={likedPostIds.includes(entry.post.id)}
+                  isBookmarked={bookmarkedPostIds.includes(entry.post.id)}
+                  comments={commentsByPost[entry.post.id] || []}
+                  shareThreads={shareThreads}
+                  onToggleLike={onToggleLike}
+                  onToggleBookmark={onToggleBookmark}
+                  onAddComment={onAddComment}
+                  onOpenComments={onOpenComments}
+                  onUpdatePost={onUpdatePost}
+                  onDeletePost={onDeletePost}
+                  onDeleteComment={onDeleteComment}
+                  onShareToStory={storiesEnabled ? onShareToStory : undefined}
+                  onShareToChat={onShareToChat}
+                  onReportPost={onReportPost}
+                  onAuthorClick={onAuthorClick}
+                  onSelectHashtag={applyHashtagFilter}
+                  onMentionClick={onMentionClick}
+                  onOpenMedia={(clickedPost) =>
+                    setActiveMediaPostId(clickedPost.id)
+                  }
+                />
+              </div>
+            )
+          )}
 
           {loadingMore && <FeedPostSkeleton />}
 
@@ -576,6 +670,9 @@ export function FeedView({
         canManageBusinessIds={canManageBusinessIds}
         likedPostIds={likedPostIds}
         bookmarkedPostIds={bookmarkedPostIds}
+        reelAds={reelAds}
+        hiddenAdIds={hiddenAdIds}
+        onHideAd={handleHideAd}
         onClose={() => setActiveMediaPostId(null)}
         onSelectPostId={(postId) => setActiveMediaPostId(postId)}
         onToggleLike={onToggleLike}

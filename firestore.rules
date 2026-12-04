@@ -258,7 +258,7 @@ service cloud.firestore {
         ])
         && isValidId(data.id)
         && isValidId(data.recipientId) && data.recipientId == recipientId
-        && isValidId(data.actorId) && data.actorId == request.auth.uid
+        && isValidId(data.actorId)
         && data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 60
         && data.actorAvatar is string && data.actorAvatar.size() <= 250000
         && data.type in ['like', 'comment', 'message', 'follow', 'system', 'mention']
@@ -1085,7 +1085,11 @@ service cloud.firestore {
         allow get: if isVerifiedUser() && isOwner(userId) && isValidId(userId) && isValidId(notificationId);
         allow list: if isVerifiedUser() && isOwner(userId) && resource.data.recipientId == request.auth.uid;
         allow create: if isVerifiedUser()
-          && (isOwner(userId) || incoming().type == 'mention' || isAdmin())
+          && (
+            (isOwner(userId) && incoming().actorId == request.auth.uid)
+            || (incoming().type in ['like', 'comment', 'follow', 'mention'] && incoming().actorId == request.auth.uid)
+            || isAdmin()
+          )
           && isValidId(userId)
           && isValidId(notificationId)
           && isValidAppNotification(incoming(), userId)

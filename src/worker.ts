@@ -110,6 +110,19 @@ import {
   ensureAutomatedSsoSecretProvisioned,
   loadLocalSecretFile,
 } from './services/ssoSecretService.js';
+import {
+  AD_TOKEN_TTL_SECONDS,
+  AdEventReplayGuard,
+  buildLoomaPlacementSlots,
+  deduplicateAds,
+  extractCloudflareCountry,
+  inferDeviceCategory,
+  parseExcludeIdsParam,
+  sanitizeServedAd,
+  type AdEventType,
+  type LoomaAdEventTokenPayload,
+  type ServedAd,
+} from './utils/adFeedLogic.ts';
 
 export interface WorkerEnv {
   ASSETS?: Fetcher;
@@ -139,6 +152,9 @@ export interface WorkerEnv {
   COMMERCE_SERVICE?: Fetcher;
   COMMERCE_INTERNAL_SSO_SECRET?: string;
   COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET?: string;
+  LOOMA_ADS_SERVICE?: Fetcher;
+  LOOMA_ADS_URL?: string;
+  LOOMA_ADAPTER_KEY?: string;
   GOOGLE_MAPS_API_KEY?: string;
   VITE_GOOGLE_MAPS_API_KEY?: string;
 }
@@ -199,6 +215,7 @@ interface UploadTicketPayload {
 }
 
 const rateLimiter = new InMemoryRateLimiter();
+const adEventReplayGuard = new AdEventReplayGuard(10_000);
 const consumedUploadTickets = new Map<string, number>();
 const recentCallSessionCache = new Map<
   string,
@@ -2966,6 +2983,335 @@ export function createWorkerApp() {
     return forwardCommerceRequest(c, '/api/commerce');
   });
 
+  // --- Looma Advertising Publisher Proxy Routes (Cloudflare Worker + Service Binding) ---
+  app.get('/api/feed/ad', async (c) => {
+    const clientIp =
+      c.req.header('cf-connecting-ip') ||
+      c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'unknown-ip';
+    const rate = rateLimiter.check(`ad_serve:${clientIp}`, 90, 60_000);
+    if (!rate.allowed) {
+      return c.json({ filled: false, ads: [] });
+    }
+
+    const adapterKey = cleanCallsEnvValue(c.env.LOOMA_ADAPTER_KEY);
+    if (!c.env.LOOMA_ADS_SERVICE || !adapterKey) {
+      return c.json({ filled: false, ads: [] });
+    }
+
+    // Never trust country from query string; read strictly from Cloudflare request.cf.country
+    const rawReq = c.req.raw as Request & { cf?: { country?: unknown } };
+    const country = extractCloudflareCountry(rawReq.cf?.country);
+    const userAgent = (c.req.header('user-agent') || 'LoomaApp/1.0').slice(0, 512);
+    const rawCategory = (c.req.query('category') || 'general').trim();
+    const category = /^[a-zA-Z0-9_-]{1,50}$/.test(rawCategory) ? rawCategory : 'general';
+    const deviceCategory = inferDeviceCategory(c.req.query('deviceCategory'), userAgent);
+
+    const parsedLimit = Number(c.req.query('limit') || '1');
+    const limit = Number.isFinite(parsedLimit)
+      ? Math.max(1, Math.min(5, Math.floor(parsedLimit)))
+      : 1;
+    const parsedOffset = Number(c.req.query('offset') || '0');
+    const offset = Number.isFinite(parsedOffset)
+      ? Math.max(0, Math.min(100, Math.floor(parsedOffset)))
+      : 0;
+    const excludedIds = parseExcludeIdsParam(c.req.query('excludeIds'));
+    const rawSessionId = (c.req.query('sessionId') || '').trim();
+    const sessionId =
+      rawSessionId && /^[a-zA-Z0-9_.:-]{4,120}$/.test(rawSessionId)
+        ? rawSessionId
+        : `sess_${generateCryptoTokenHex(10)}`;
+
+    const upstreamLimit = Math.min(5, limit + Math.min(2, excludedIds.size));
+    const slots = buildLoomaPlacementSlots(upstreamLimit, offset);
+
+    try {
+      const upstreamReq = new Request('https://looma-ads.internal/api/v1/looma/feed/ads', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Looma-Adapter-Key': adapterKey,
+          'User-Agent': userAgent,
+          ...(clientIp !== 'unknown-ip'
+            ? {
+                'CF-Connecting-IP': clientIp,
+                'X-Forwarded-For': clientIp,
+              }
+            : {}),
+        },
+        body: JSON.stringify({
+          slots,
+          country,
+          language: 'en',
+          deviceCategory,
+          os: deviceCategory === 'mobile' ? 'MobileWeb' : 'Web',
+          browser: 'LoomaWeb',
+          feedCategory: category,
+          consentGranted: true,
+          sessionId,
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
+
+      const upstreamRes = (await c.env.LOOMA_ADS_SERVICE.fetch(
+        upstreamReq as unknown as Parameters<Fetcher['fetch']>[0]
+      )) as unknown as Response;
+
+      if (!upstreamRes.ok) {
+        return c.json({ filled: false, ads: [] });
+      }
+
+      const payload = (await upstreamRes.json()) as {
+        decisions?: unknown[];
+        ads?: unknown[];
+      };
+      const rawItems = Array.isArray(payload?.decisions)
+        ? payload.decisions.filter(
+            (d): d is Record<string, unknown> =>
+              Boolean(d && typeof d === 'object' && (d as Record<string, unknown>).filled !== false)
+          )
+        : Array.isArray(payload?.ads)
+          ? payload.ads
+          : [];
+
+      const adsBaseUrl = cleanCallsEnvValue(c.env.LOOMA_ADS_URL);
+      const sanitized: ServedAd[] = [];
+      for (const item of rawItems) {
+        const clean = sanitizeServedAd(item, { mediaBaseUrl: adsBaseUrl });
+        if (clean) {
+          sanitized.push(clean);
+        }
+      }
+
+      const uniqueAds = deduplicateAds(sanitized, excludedIds).slice(0, limit);
+      if (uniqueAds.length === 0) {
+        return c.json({ filled: false, ads: [] });
+      }
+
+      const edgeSecret = await deriveHmacSecret(c.env, 'looma-ad-event');
+      const nowSec = Math.floor(Date.now() / 1000);
+      const exp = nowSec + AD_TOKEN_TTL_SECONDS;
+
+      const wrapToken = async (
+        eventType: AdEventType,
+        upstreamToken: string | undefined,
+        requestId: string,
+        campaignId: string
+      ): Promise<string | undefined> => {
+        if (!upstreamToken) return undefined;
+        const claims: LoomaAdEventTokenPayload = {
+          kind: 'looma-ad-event',
+          eventType,
+          jti: generateCryptoTokenHex(12),
+          requestId,
+          campaignId,
+          upstreamToken,
+          exp,
+        };
+        return signScopedHmacToken(claims, edgeSecret);
+      };
+
+      const signedAds = await Promise.all(
+        uniqueAds.map(async (ad) => {
+          if (!ad.tracking) return ad;
+          const [impressionToken, clickToken, videoToken, conversionToken] =
+            await Promise.all([
+              wrapToken('view', ad.tracking.impressionToken, ad.requestId, ad.campaignId),
+              wrapToken('click', ad.tracking.clickToken, ad.requestId, ad.campaignId),
+              wrapToken('video_complete', ad.tracking.videoToken, ad.requestId, ad.campaignId),
+              wrapToken('conversion', ad.tracking.conversionToken, ad.requestId, ad.campaignId),
+            ]);
+          return {
+            ...ad,
+            tracking: {
+              impressionToken: impressionToken || '',
+              clickToken: clickToken || '',
+              ...(videoToken ? { videoToken } : {}),
+              ...(conversionToken ? { conversionToken } : {}),
+            },
+          };
+        })
+      );
+
+      return c.json({
+        filled: signedAds.length > 0,
+        ads: signedAds,
+      });
+    } catch {
+      return c.json({ filled: false, ads: [] });
+    }
+  });
+
+  app.post('/api/feed/ad/event', async (c) => {
+    const clientIp =
+      c.req.header('cf-connecting-ip') ||
+      c.req.header('x-forwarded-for')?.split(',')[0]?.trim() ||
+      'unknown-ip';
+    const burst = rateLimiter.check(`ad_event_burst:${clientIp}`, 8, 5_000);
+    const sustained = rateLimiter.check(`ad_event_ip:${clientIp}`, 30, 60_000);
+    if (!burst.allowed || !sustained.allowed) {
+      return c.json(
+        { recorded: false, error: 'Too many ad event requests. Please slow down.' },
+        429
+      );
+    }
+
+    const adapterKey = cleanCallsEnvValue(c.env.LOOMA_ADAPTER_KEY);
+    if (!c.env.LOOMA_ADS_SERVICE || !adapterKey) {
+      return c.json({ recorded: false, error: 'Ad tracking service unavailable.' }, 503);
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      body = (await c.req.json()) as Record<string, unknown>;
+    } catch {
+      return c.json({ recorded: false, error: 'Invalid JSON request payload.' }, 400);
+    }
+
+    const eventType = typeof body.type === 'string' ? body.type.trim() : '';
+    const validEventTypes: AdEventType[] = ['view', 'click', 'conversion', 'video_complete'];
+    if (!validEventTypes.includes(eventType as AdEventType)) {
+      return c.json({ recorded: false, error: 'Unsupported ad event type.' }, 400);
+    }
+    const typedEvent = eventType as AdEventType;
+
+    const token = typeof body.token === 'string' ? body.token.trim() : '';
+    if (!token || token.length > 8192) {
+      return c.json({ recorded: false, error: 'Signed ad event token is required.' }, 400);
+    }
+
+    const edgeSecret = await deriveHmacSecret(c.env, 'looma-ad-event');
+    const claims = await verifyScopedHmacToken<LoomaAdEventTokenPayload>(token, edgeSecret);
+    if (!claims) {
+      return c.json({ recorded: false, error: 'Invalid or expired ad event token.' }, 401);
+    }
+
+    if (
+      claims.kind !== 'looma-ad-event' ||
+      claims.eventType !== typedEvent ||
+      !claims.jti ||
+      !claims.requestId ||
+      !claims.upstreamToken
+    ) {
+      return c.json({ recorded: false, error: 'Ad event token claim mismatch.' }, 401);
+    }
+
+    if (typeof body.requestId === 'string' && body.requestId.trim() && body.requestId.trim() !== claims.requestId) {
+      return c.json({ recorded: false, error: 'Ad event requestId mismatch.' }, 400);
+    }
+
+    const consumeCheck = adEventReplayGuard.tryConsume(
+      typedEvent,
+      claims.jti,
+      claims.requestId,
+      claims.exp * 1000
+    );
+    if (!consumeCheck.accepted) {
+      return c.json(
+        { recorded: false, duplicate: true, error: 'Ad event token has already been used.' },
+        409
+      );
+    }
+
+    const userAgent = (c.req.header('user-agent') || 'LoomaApp/1.0').slice(0, 512);
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.slice(0, 120) : undefined;
+    const watchedMs = Number.isFinite(Number(body.watchedMs)) ? Math.max(0, Math.round(Number(body.watchedMs))) : undefined;
+
+    let upstreamPath: string;
+    let upstreamPayload: Record<string, unknown>;
+    switch (typedEvent) {
+      case 'view':
+        upstreamPath = '/api/v1/ad/impression';
+        upstreamPayload = {
+          impressionToken: claims.upstreamToken,
+          viewable: true,
+          ...(sessionId ? { sessionId } : {}),
+        };
+        break;
+      case 'click':
+        upstreamPath = '/api/v1/ad/click';
+        upstreamPayload = {
+          clickToken: claims.upstreamToken,
+          ...(sessionId ? { sessionId } : {}),
+        };
+        break;
+      case 'conversion':
+        upstreamPath = '/api/v1/ad/conversion';
+        upstreamPayload = {
+          conversionToken: claims.upstreamToken,
+          ...(sessionId ? { sessionId } : {}),
+        };
+        break;
+      case 'video_complete':
+        upstreamPath = '/api/v1/ad/video-event';
+        upstreamPayload = {
+          videoToken: claims.upstreamToken,
+          eventName: 'complete',
+          ...(watchedMs !== undefined ? { watchedMs } : {}),
+        };
+        break;
+    }
+
+    try {
+      const upstreamReq = new Request(`https://looma-ads.internal${upstreamPath}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Looma-Adapter-Key': adapterKey,
+          'User-Agent': userAgent,
+          ...(clientIp !== 'unknown-ip'
+            ? {
+                'CF-Connecting-IP': clientIp,
+                'X-Forwarded-For': clientIp,
+              }
+            : {}),
+        },
+        body: JSON.stringify(upstreamPayload),
+        signal: AbortSignal.timeout(5000),
+      });
+
+      const upstreamRes = (await c.env.LOOMA_ADS_SERVICE.fetch(
+        upstreamReq as unknown as Parameters<Fetcher['fetch']>[0]
+      )) as unknown as Response;
+
+      let upstreamData: Record<string, unknown> = {};
+      try {
+        upstreamData = (await upstreamRes.json()) as Record<string, unknown>;
+      } catch {
+        upstreamData = {};
+      }
+
+      if (!upstreamRes.ok) {
+        return c.json(
+          {
+            recorded: false,
+            error:
+              typeof upstreamData.error === 'string'
+                ? upstreamData.error
+                : 'Upstream ad event rejected.',
+          },
+          upstreamRes.status >= 400 && upstreamRes.status < 500
+            ? (upstreamRes.status as 400 | 401 | 403 | 404 | 409 | 429)
+            : 502
+        );
+      }
+
+      if (upstreamData.duplicate === true) {
+        return c.json(
+          { recorded: false, duplicate: true, error: 'Duplicate ad event rejected upstream.' },
+          409
+        );
+      }
+
+      return c.json({
+        recorded: upstreamData.recorded !== false,
+        duplicate: false,
+      });
+    } catch {
+      return c.json({ recorded: false, error: 'Ad event delivery timed out.' }, 504);
+    }
+  });
+
   // Server-side link metadata preview extractor for text + link posts
   const linkPreviewCache = new Map<string, { expiresAt: number; data: LinkPreviewMetadata }>();
 
@@ -3204,4 +3550,5 @@ const workerApp = createWorkerApp();
 
 export default {
   fetch: workerApp.fetch,
+  scheduled: async () => {},
 };

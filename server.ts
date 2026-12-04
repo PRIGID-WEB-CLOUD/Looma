@@ -63,6 +63,27 @@ function buildNodeWorkerEnv(): WorkerEnv {
     COMMERCE_API_URL: process.env.COMMERCE_API_URL,
     COMMERCE_INTERNAL_SSO_SECRET: process.env.COMMERCE_INTERNAL_SSO_SECRET,
     COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET: process.env.COMMERCE_INTERNAL_SSO_PREVIOUS_SECRET,
+    LOOMA_ADS_URL: process.env.LOOMA_ADS_URL || 'https://looma-ads.prigidcollection.workers.dev',
+    LOOMA_ADAPTER_KEY: process.env.LOOMA_ADAPTER_KEY,
+    LOOMA_ADS_SERVICE: {
+      fetch: (input: RequestInfo | URL | Request, init?: RequestInit) => {
+        const base = (process.env.LOOMA_ADS_URL || 'https://looma-ads.prigidcollection.workers.dev')
+          .trim()
+          .replace(/\/+$/, '');
+        const rawUrl =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const parsed = new URL(rawUrl, base);
+        const target = `${base}${parsed.pathname}${parsed.search}`;
+        if (input instanceof Request) {
+          return fetch(new Request(target, input), init);
+        }
+        return fetch(target, init);
+      },
+    },
     GOOGLE_MAPS_API_KEY: process.env.GOOGLE_MAPS_API_KEY,
     VITE_GOOGLE_MAPS_API_KEY: process.env.VITE_GOOGLE_MAPS_API_KEY,
   };

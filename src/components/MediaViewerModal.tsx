@@ -7,8 +7,12 @@ import {
   Copy,
   Download,
   ExternalLink,
+  EyeOff,
+  Flag,
+  Globe,
   Heart,
   ImageOff,
+  MoreHorizontal,
   Music,
   PictureInPicture2,
   PlusCircle,
@@ -21,6 +25,15 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import type { Post } from '../types/social';
+import { reportAdEvent } from '../services/ads';
+import {
+  AD_VIEWABILITY_DWELL_MS,
+  isStrictHttpsUrl,
+  pickReelAdAfterIndex,
+  sanitizeServedAd,
+  type ServedAd,
+} from '../utils/adFeedLogic';
+import type { AdReportReason } from './SponsoredFeedCard';
 import {
   canSharePostToStory,
   cyclePlaybackSpeed,
@@ -48,6 +61,9 @@ interface MediaViewerModalProps {
   canManageBusinessIds?: string[];
   likedPostIds?: string[];
   bookmarkedPostIds?: string[];
+  reelAds?: ServedAd[];
+  hiddenAdIds?: Set<string>;
+  onHideAd?: (ad: ServedAd) => void;
   onClose: () => void;
   onSelectPostId: (postId: string) => void;
   onToggleLike?: (post: Post) => void;
@@ -66,6 +82,9 @@ export function MediaViewerModal({
   canManageBusinessIds = [],
   likedPostIds = [],
   bookmarkedPostIds = [],
+  reelAds = [],
+  hiddenAdIds,
+  onHideAd,
   onClose,
   onSelectPostId,
   onToggleLike,
@@ -85,8 +104,29 @@ export function MediaViewerModal({
   const [sharingToStory, setSharingToStory] = useState(false);
   const [sharedToStory, setSharedToStory] = useState(false);
 
+  const [activeReelAd, setActiveReelAd] = useState<{
+    ad: ServedAd;
+    afterIndex: number;
+  } | null>(null);
+  const [adMenuOpen, setAdMenuOpen] = useState(false);
+  const [adReportOpen, setAdReportOpen] = useState(false);
+  const [adReportReason, setAdReportReason] = useState<AdReportReason>('misleading');
+  const [adReportDetails, setAdReportDetails] = useState('');
+  const [adMuted, setAdMuted] = useState(true);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const adVideoRef = useRef<HTMLVideoElement | null>(null);
+  const adMenuRef = useRef<HTMLDivElement | null>(null);
+  const shownReelBoundariesRef = useRef<Set<number>>(new Set());
+
+  const validReelAds = useMemo(
+    () =>
+      reelAds
+        .map((ad) => sanitizeServedAd(ad))
+        .filter((ad): ad is ServedAd => Boolean(ad)),
+    [reelAds]
+  );
 
   const activeIndex = useMemo(() => {
     if (!entries.length) return -1;
@@ -109,6 +149,77 @@ export function MediaViewerModal({
   }, [activePostId, open]);
 
   useEffect(() => {
+    if (!open) {
+      setActiveReelAd(null);
+      setAdMenuOpen(false);
+      setAdReportOpen(false);
+      shownReelBoundariesRef.current.clear();
+    }
+  }, [open]);
+
+  // Viewability (1.5s continuous) + muted video autoplay/pause for Sponsored Reel slides
+  useEffect(() => {
+    if (!open || !activeReelAd) {
+      if (adVideoRef.current && !adVideoRef.current.paused) {
+        adVideoRef.current.pause();
+      }
+      return;
+    }
+
+    const currentAd = activeReelAd.ad;
+    const vid = adVideoRef.current;
+    if (vid && document.visibilityState === 'visible') {
+      vid.muted = adMuted;
+      void vid.play().catch(() => {});
+    }
+
+    let timerId: number | null = window.setTimeout(() => {
+      timerId = null;
+      if (document.visibilityState === 'visible') {
+        void reportAdEvent({
+          type: 'view',
+          token: currentAd.tracking?.impressionToken,
+          requestId: currentAd.requestId,
+        });
+      }
+    }, AD_VIEWABILITY_DWELL_MS);
+
+    const onVisibilityChange = () => {
+      const el = adVideoRef.current;
+      if (document.visibilityState !== 'visible') {
+        if (timerId !== null) {
+          window.clearTimeout(timerId);
+          timerId = null;
+        }
+        if (el && !el.paused) el.pause();
+      } else if (el) {
+        el.muted = adMuted;
+        void el.play().catch(() => {});
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (adVideoRef.current && !adVideoRef.current.paused) {
+        adVideoRef.current.pause();
+      }
+    };
+  }, [open, activeReelAd, adMuted]);
+
+  useEffect(() => {
+    if (!adMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (adMenuRef.current && !adMenuRef.current.contains(e.target as Node)) {
+        setAdMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [adMenuOpen]);
+
+  useEffect(() => {
     if (videoRef.current) {
       videoRef.current.playbackRate = playbackSpeed;
       videoRef.current.muted = muted;
@@ -121,6 +232,41 @@ export function MediaViewerModal({
     }
   }, [playbackSpeed, muted, loopMedia, activePostId]);
 
+  const handleStep = (delta: -1 | 1) => {
+    if (activeReelAd) {
+      const originIdx = activeReelAd.afterIndex;
+      setActiveReelAd(null);
+      setAdMenuOpen(false);
+      setAdReportOpen(false);
+      if (delta === 1) {
+        const nextIdx = stepMediaIndex(originIdx, 1, entries.length);
+        if (entries[nextIdx]) {
+          onSelectPostId(entries[nextIdx].post.id);
+        }
+      }
+      return;
+    }
+
+    if (delta === 1) {
+      const candidateAd = pickReelAdAfterIndex(
+        activeIndex,
+        entries.length,
+        validReelAds,
+        hiddenAdIds
+      );
+      if (candidateAd && !shownReelBoundariesRef.current.has(activeIndex)) {
+        shownReelBoundariesRef.current.add(activeIndex);
+        setActiveReelAd({ ad: candidateAd, afterIndex: activeIndex });
+        return;
+      }
+    }
+
+    const targetIdx = stepMediaIndex(activeIndex, delta, entries.length);
+    if (targetIdx !== activeIndex && entries[targetIdx]) {
+      onSelectPostId(entries[targetIdx].post.id);
+    }
+  };
+
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -129,26 +275,293 @@ export function MediaViewerModal({
         onClose();
         return;
       }
-      if (entries.length > 1 && e.key === 'ArrowLeft' && activeIndex > 0) {
+      if (entries.length > 1 && e.key === 'ArrowLeft' && (activeReelAd || activeIndex > 0)) {
         e.preventDefault();
-        const prevIdx = stepMediaIndex(activeIndex, -1, entries.length);
-        onSelectPostId(entries[prevIdx].post.id);
+        handleStep(-1);
       }
       if (
         entries.length > 1 &&
         e.key === 'ArrowRight' &&
-        activeIndex < entries.length - 1
+        (activeReelAd || activeIndex < entries.length - 1)
       ) {
         e.preventDefault();
-        const nextIdx = stepMediaIndex(activeIndex, 1, entries.length);
-        onSelectPostId(entries[nextIdx].post.id);
+        handleStep(1);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, entries, activeIndex, onClose, onSelectPostId]);
+  });
 
-  if (!open || !activeEntry || !resolvedMedia) return null;
+  if (!open) return null;
+
+  const advancePastReelAd = (afterIdx: number) => {
+    setActiveReelAd(null);
+    setAdMenuOpen(false);
+    setAdReportOpen(false);
+    const nextIdx = stepMediaIndex(afterIdx, 1, entries.length);
+    if (entries[nextIdx]) {
+      onSelectPostId(entries[nextIdx].post.id);
+    }
+  };
+
+  if (activeReelAd) {
+    const { ad, afterIndex } = activeReelAd;
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Sponsored reel by ${ad.advertiserName}`}
+        data-testid="reel-sponsored-ad"
+        className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md text-white flex flex-col"
+      >
+        <header className="px-4 sm:px-6 py-3 border-b border-white/10 flex items-center justify-between gap-3 shrink-0">
+          <a
+            href={ad.destinationUrl}
+            target="_blank"
+            rel="noopener noreferrer sponsored"
+            onClick={() =>
+              void reportAdEvent({
+                type: 'click',
+                token: ad.tracking?.clickToken,
+                requestId: ad.requestId,
+              })
+            }
+            className="flex items-center gap-3 min-w-0 text-left"
+          >
+            <Avatar src={undefined} name={ad.advertiserName} size="md" shape="business" />
+            <div className="min-w-0">
+              <p className="text-sm font-semibold text-white truncate">{ad.advertiserName}</p>
+              <p className="text-xs text-slate-400 inline-flex items-center gap-1.5">
+                <span>Sponsored</span>
+                <span aria-hidden="true">·</span>
+                <Globe className="w-3 h-3" aria-hidden="true" />
+              </p>
+            </div>
+          </a>
+
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            {ad.mediaType === 'video' && (
+              <button
+                type="button"
+                onClick={() => setAdMuted((m) => !m)}
+                aria-label={adMuted ? 'Unmute video ad' : 'Mute video ad'}
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+              >
+                {adMuted ? (
+                  <VolumeX className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <Volume2 className="w-4 h-4" aria-hidden="true" />
+                )}
+              </button>
+            )}
+
+            <div ref={adMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setAdMenuOpen((prev) => !prev)}
+                aria-haspopup="menu"
+                aria-expanded={adMenuOpen}
+                aria-label={`Ad options for ${ad.advertiserName}`}
+                className="min-h-[40px] min-w-[40px] rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+              >
+                <MoreHorizontal className="w-4 h-4" aria-hidden="true" />
+              </button>
+              {adMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Sponsored reel options"
+                  className="absolute right-0 top-full mt-1.5 w-48 rounded-2xl bg-slate-900 border border-white/15 shadow-2xl p-1.5 z-50 space-y-0.5"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onHideAd?.(ad);
+                      advancePastReelAd(afterIndex);
+                    }}
+                    className="w-full min-h-[40px] px-3 rounded-xl text-left text-xs font-medium text-white hover:bg-white/10 flex items-center gap-2.5 cursor-pointer"
+                  >
+                    <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Hide ad</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setAdMenuOpen(false);
+                      setAdReportOpen(true);
+                    }}
+                    className="w-full min-h-[40px] px-3 rounded-xl text-left text-xs font-medium text-rose-300 hover:bg-rose-950/60 flex items-center gap-2.5 cursor-pointer"
+                  >
+                    <Flag className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Report ad</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close media viewer"
+              className="min-h-[40px] min-w-[40px] rounded-xl bg-white/15 hover:bg-white/25 flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-5 h-5" aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+
+        <div className="relative flex-1 min-h-0 flex items-center justify-center p-4 sm:p-8 overflow-auto">
+          <button
+            type="button"
+            onClick={() => setActiveReelAd(null)}
+            aria-label="Previous media post"
+            className="absolute left-3 sm:left-5 top-1/2 -translate-y-1/2 z-10 min-h-[44px] min-w-[44px] rounded-full bg-black/60 hover:bg-black/80 border border-white/15 flex items-center justify-center cursor-pointer"
+          >
+            <ChevronLeft className="w-6 h-6" aria-hidden="true" />
+          </button>
+
+          {ad.mediaUrl && isStrictHttpsUrl(ad.mediaUrl) ? (
+            ad.mediaType === 'video' ? (
+              <video
+                ref={adVideoRef}
+                src={ad.mediaUrl}
+                controls
+                autoPlay
+                playsInline
+                muted={adMuted}
+                loop
+                onEnded={() =>
+                  void reportAdEvent({
+                    type: 'video_complete',
+                    token: ad.tracking?.videoToken,
+                    requestId: ad.requestId,
+                  })
+                }
+                className="max-w-full max-h-full rounded-2xl bg-black shadow-2xl"
+              />
+            ) : (
+              <img
+                src={ad.mediaUrl}
+                alt={ad.title}
+                referrerPolicy="no-referrer"
+                className="max-w-full max-h-full object-contain rounded-xl"
+              />
+            )
+          ) : (
+            <div className="max-w-lg rounded-2xl bg-slate-900 border border-white/10 p-8 text-center space-y-2">
+              <p className="text-lg font-bold text-white">{ad.title}</p>
+              {ad.description && (
+                <p className="text-sm text-slate-300">{ad.description}</p>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => advancePastReelAd(afterIndex)}
+            aria-label="Next media post"
+            className="absolute right-3 sm:right-5 top-1/2 -translate-y-1/2 z-10 min-h-[44px] min-w-[44px] rounded-full bg-black/60 hover:bg-black/80 border border-white/15 flex items-center justify-center cursor-pointer"
+          >
+            <ChevronRight className="w-6 h-6" aria-hidden="true" />
+          </button>
+        </div>
+
+        <footer className="px-4 sm:px-6 py-3.5 border-t border-white/10 bg-slate-950/90 shrink-0">
+          <div className="max-w-5xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-semibold text-white truncate">{ad.title}</p>
+              {ad.description && (
+                <p className="text-xs text-slate-300 truncate">{ad.description}</p>
+              )}
+            </div>
+            <a
+              href={ad.destinationUrl}
+              target="_blank"
+              rel="noopener noreferrer sponsored"
+              onClick={() =>
+                void reportAdEvent({
+                  type: 'click',
+                  token: ad.tracking?.clickToken,
+                  requestId: ad.requestId,
+                })
+              }
+              className="min-h-[40px] px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 shrink-0"
+            >
+              <span>{ad.ctaText || 'Learn more'}</span>
+              <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+            </a>
+          </div>
+        </footer>
+
+        {adReportOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Report sponsored reel"
+            className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4"
+          >
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                onHideAd?.(ad);
+                advancePastReelAd(afterIndex);
+              }}
+              className="w-full max-w-md rounded-2xl bg-slate-900 border border-white/15 p-5 space-y-4 text-white"
+            >
+              <div className="flex items-center justify-between">
+                <h4 className="font-display text-base font-bold">Report ad</h4>
+                <button
+                  type="button"
+                  onClick={() => setAdReportOpen(false)}
+                  aria-label="Close report dialog"
+                  className="min-h-[36px] min-w-[36px] rounded-xl hover:bg-white/10 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" aria-hidden="true" />
+                </button>
+              </div>
+              <select
+                value={adReportReason}
+                onChange={(e) => setAdReportReason(e.target.value as AdReportReason)}
+                className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white"
+              >
+                <option value="misleading">Misleading or scam</option>
+                <option value="inappropriate">Inappropriate or offensive</option>
+                <option value="repetitive">Repetitive or irrelevant</option>
+                <option value="spam">Spam</option>
+                <option value="other">Other</option>
+              </select>
+              <textarea
+                value={adReportDetails}
+                onChange={(e) => setAdReportDetails(e.target.value)}
+                rows={3}
+                maxLength={400}
+                placeholder="Additional details (optional)..."
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white resize-none"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAdReportOpen(false)}
+                  className="min-h-[40px] px-4 rounded-xl border border-slate-700 text-xs font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="min-h-[40px] px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-xs font-semibold cursor-pointer"
+                >
+                  Submit & Hide Ad
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (!activeEntry || !resolvedMedia) return null;
 
   const { post } = activeEntry;
   const isLiked = likedPostIds.includes(post.id);
@@ -209,12 +622,6 @@ export function MediaViewerModal({
     }
   };
 
-  const handleStep = (delta: -1 | 1) => {
-    const targetIdx = stepMediaIndex(activeIndex, delta, entries.length);
-    if (targetIdx !== activeIndex && entries[targetIdx]) {
-      onSelectPostId(entries[targetIdx].post.id);
-    }
-  };
 
   return (
     <div
@@ -512,9 +919,14 @@ export function MediaViewerModal({
                 <h2 className="text-base font-bold text-white truncate">
                   {resolvedMedia.title}
                 </h2>
-                <p className="text-xs text-slate-400 truncate mt-0.5">
-                  {resolvedMedia.subtitle}
-                </p>
+                {resolvedMedia.subtitle &&
+                !/cloudflare|r2\.dev|r2-storage|direct audio|image preview/i.test(
+                  resolvedMedia.subtitle
+                ) ? (
+                  <p className="text-xs text-slate-400 truncate mt-0.5">
+                    {resolvedMedia.subtitle}
+                  </p>
+                ) : null}
               </div>
             </div>
             {mediaError ? (
@@ -580,7 +992,11 @@ export function MediaViewerModal({
               </div>
             ) : (
               <p className="text-sm font-medium text-slate-300 truncate">
-                {resolvedMedia.title}
+                {resolvedMedia.title &&
+                resolvedMedia.title !== 'Image Link' &&
+                resolvedMedia.title !== 'Video Clip'
+                  ? resolvedMedia.title
+                  : `${post.authorName}'s ${resolvedMedia.kind === 'video' ? 'video' : 'photo'}`}
               </p>
             )}
           </div>

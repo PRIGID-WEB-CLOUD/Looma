@@ -32,12 +32,17 @@
     {
       "binding": "COMMERCE_SERVICE",
       "service": "looma-commerce-api"
+    },
+    {
+      "binding": "LOOMA_ADS_SERVICE",
+      "service": "looma-ads"
     }
   ],
   "vars": {
     "PUBLIC_APP_URL": "https://looma.prigidcollection.workers.dev",
     "ALLOWED_ORIGINS": "https://looma.prigidcollection.workers.dev,https://looma-admin.prigidcollection.workers.dev,https://looma-landing.prigidcollection.workers.dev,https://admin.prigidcollection.workers.dev",
     "COMMERCE_API_URL": "https://looma-commerce-api.prigidcollection.workers.dev",
+    "LOOMA_ADS_URL": "https://looma-ads.prigidcollection.workers.dev",
     "R2_PUBLIC_URL": "https://pub-f1df1e2ec071447e8f0fe928c50936a3.r2.dev"
   },
   "observability": {

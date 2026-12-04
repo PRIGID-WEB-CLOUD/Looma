@@ -2124,3 +2124,250 @@ test('Worker allows public GET /api/commerce/payments/checkout-config when X-Act
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Worker /api/feed/ad and /api/feed/ad/event use LOOMA_ADS_SERVICE binding, request.cf.country, https:// validation, single-use signed tokens, rate limiting, and fail-open timeout', async () => {
+  const app = createWorkerApp();
+  const capturedCalls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+
+  const mockAdsService: Fetcher = {
+    async fetch(input: RequestInfo | URL | Request, init?: RequestInit) {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const url = req.url;
+      const hdrs: Record<string, string> = {};
+      req.headers.forEach((v, k) => {
+        hdrs[k.toLowerCase()] = v;
+      });
+      const bodyText = await req.text();
+      const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+      capturedCalls.push({ url, headers: hdrs, body });
+
+      if (url.endsWith('/api/v1/looma/feed/ads')) {
+        return new Response(
+          JSON.stringify({
+            contractVersion: '2026-11-v1',
+            decisions: [
+              {
+                slotIndex: 0,
+                placementId: 'plc_looma_feed_native',
+                filled: true,
+                requestId: 'req_unsafe_http',
+                ad: {
+                  campaignId: 'cmp_unsafe',
+                  campaignName: 'Insecure Corp',
+                  creativeId: 'crt_unsafe',
+                  title: 'Insecure Ad',
+                  description: 'Should be rejected.',
+                  mediaUrl: 'http://cdn.insecure.example/ad.png',
+                  destinationUrl: 'https://safe.example.com',
+                  ctaText: 'Learn more',
+                  sponsoredLabel: 'Sponsored',
+                },
+                tracking: {
+                  impressionToken: 'up_imp_unsafe',
+                  clickToken: 'up_clk_unsafe',
+                },
+              },
+              {
+                slotIndex: 1,
+                placementId: 'plc_looma_feed_infeed',
+                filled: true,
+                requestId: 'req_safe_1',
+                ad: {
+                  campaignId: 'cmp_safe_1',
+                  campaignName: 'Atlas Coffee',
+                  creativeId: 'crt_safe_1',
+                  format: 'native',
+                  title: 'Fresh Single-Origin Roast',
+                  description: 'Roasted weekly.',
+                  mediaUrl: 'https://cdn.atlas.example/roast.jpg',
+                  destinationUrl: 'https://atlas.example/shop',
+                  ctaText: 'Shop now',
+                  sponsoredLabel: 'Sponsored · Looma Ads',
+                },
+                tracking: {
+                  impressionToken: 'up_imp_1',
+                  clickToken: 'up_clk_1',
+                  videoToken: 'up_vid_1',
+                },
+              },
+              {
+                slotIndex: 2,
+                placementId: 'plc_looma_discover_banner',
+                filled: true,
+                requestId: 'req_safe_dup',
+                ad: {
+                  campaignId: 'cmp_safe_1',
+                  campaignName: 'Atlas Coffee',
+                  creativeId: 'crt_safe_1',
+                  title: 'Duplicate Campaign',
+                  description: 'Should be deduplicated.',
+                  mediaUrl: 'https://cdn.atlas.example/roast.jpg',
+                  destinationUrl: 'https://atlas.example/shop',
+                  ctaText: 'Shop now',
+                },
+                tracking: {
+                  impressionToken: 'up_imp_dup',
+                  clickToken: 'up_clk_dup',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (url.endsWith('/api/v1/ad/impression') || url.endsWith('/api/v1/ad/click')) {
+        return new Response(JSON.stringify({ recorded: true, duplicate: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+    },
+  };
+
+  const env: WorkerEnv = {
+    LOOMA_ADS_SERVICE: mockAdsService,
+    LOOMA_ADAPTER_KEY: 'secret_looma_adapter_key_123',
+    CALLS_STATE_SECRET: 'worker_hmac_test_secret_abc',
+  };
+
+  // 1. Spoofed ?country=RU is ignored; request.cf.country ('GH') is used
+  const reqWithCf = new Request(
+    'https://looma.prigidcollection.workers.dev/api/feed/ad?country=RU&limit=3&category=tech',
+    {
+      method: 'GET',
+      headers: {
+        'CF-Connecting-IP': '198.51.100.10',
+        'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0)',
+      },
+    }
+  );
+  Object.defineProperty(reqWithCf, 'cf', {
+    value: { country: 'gh' },
+    configurable: true,
+  });
+
+  const serveRes = await app.fetch(reqWithCf, env);
+  assert.equal(serveRes.status, 200);
+  const serveText = await serveRes.text();
+  assert.equal(serveText.includes('secret_looma_adapter_key_123'), false, 'Adapter key must never leak');
+  const serveJson = JSON.parse(serveText) as {
+    filled: boolean;
+    ads: Array<{
+      campaignId: string;
+      advertiserName: string;
+      destinationUrl: string;
+      mediaUrl?: string;
+      requestId: string;
+      tracking?: { impressionToken: string; clickToken: string };
+    }>;
+  };
+
+  assert.equal(serveJson.filled, true);
+  assert.equal(serveJson.ads.length, 1, 'Unsafe http:// ad rejected and duplicate campaign deduped');
+  assert.equal(serveJson.ads[0].campaignId, 'cmp_safe_1');
+  assert.equal(serveJson.ads[0].advertiserName, 'Atlas Coffee');
+
+  assert.equal(capturedCalls.length, 1);
+  assert.equal(capturedCalls[0].headers['x-looma-adapter-key'], 'secret_looma_adapter_key_123');
+  assert.equal(capturedCalls[0].body.country, 'GH');
+  assert.equal(capturedCalls[0].body.deviceCategory, 'mobile');
+
+  // 2. Reject tampered event token
+  const tamperedRes = await app.fetch(
+    new Request('https://looma.prigidcollection.workers.dev/api/feed/ad/event', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.10',
+      },
+      body: JSON.stringify({
+        type: 'view',
+        token: `${serveJson.ads[0].tracking!.impressionToken}tampered`,
+        requestId: serveJson.ads[0].requestId,
+      }),
+    }),
+    env
+  );
+  assert.equal(tamperedRes.status, 401);
+
+  // 3. Valid single-use view event succeeds once, then replay returns 409
+  const viewRes1 = await app.fetch(
+    new Request('https://looma.prigidcollection.workers.dev/api/feed/ad/event', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.10',
+      },
+      body: JSON.stringify({
+        type: 'view',
+        token: serveJson.ads[0].tracking!.impressionToken,
+        requestId: serveJson.ads[0].requestId,
+      }),
+    }),
+    env
+  );
+  assert.equal(viewRes1.status, 200);
+  const viewJson1 = (await viewRes1.json()) as { recorded: boolean };
+  assert.equal(viewJson1.recorded, true);
+
+  const viewResReplay = await app.fetch(
+    new Request('https://looma.prigidcollection.workers.dev/api/feed/ad/event', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': '198.51.100.10',
+      },
+      body: JSON.stringify({
+        type: 'view',
+        token: serveJson.ads[0].tracking!.impressionToken,
+        requestId: serveJson.ads[0].requestId,
+      }),
+    }),
+    env
+  );
+  assert.equal(viewResReplay.status, 409);
+
+  // 4. Rate limiter blocks burst abuse on /api/feed/ad/event
+  let hit429 = false;
+  for (let i = 0; i < 10; i += 1) {
+    const burstRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/feed/ad/event', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'CF-Connecting-IP': '198.51.100.99',
+        },
+        body: JSON.stringify({
+          type: 'click',
+          token: 'invalid',
+        }),
+      }),
+      env
+    );
+    if (burstRes.status === 429) {
+      hit429 = true;
+      break;
+    }
+  }
+  assert.equal(hit429, true);
+
+  // 5. Fail-open behavior when LOOMA_ADS_SERVICE errors or throws
+  const failingEnv: WorkerEnv = {
+    LOOMA_ADAPTER_KEY: 'secret_looma_adapter_key_123',
+    LOOMA_ADS_SERVICE: {
+      async fetch() {
+        throw new Error('Upstream timeout');
+      },
+    },
+  };
+  const failOpenRes = await app.fetch(
+    new Request('https://looma.prigidcollection.workers.dev/api/feed/ad?limit=2'),
+    failingEnv
+  );
+  assert.equal(failOpenRes.status, 200);
+  const failOpenJson = (await failOpenRes.json()) as { filled: boolean; ads: unknown[] };
+  assert.deepEqual(failOpenJson, { filled: false, ads: [] });
+});

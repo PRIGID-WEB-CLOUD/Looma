@@ -601,18 +601,21 @@ test('canUseAutostart and isAuthorizedSession block unauthorized and remote bypa
   assert.equal(isAuthorizedSession(false, false, true), true);
 });
 
-test('parseRichUrl parses internal Cloudflare R2 /api/storage/file/ URLs for image, video, and audio', () => {
+test('parseRichUrl parses internal Cloudflare R2 /api/storage/file/ URLs for image, video, and audio without telemetry labels', () => {
   const img = parseRichUrl('/api/storage/file/uploads/uid1/posts/123-abc.webp');
   assert.equal(img?.kind, 'image');
   assert.equal(img?.hostname, 'cloudflare-r2');
+  assert.equal(img?.subtitle, '');
 
   const vid = parseRichUrl('/api/storage/file/uploads/uid1/posts/123-abc.mp4');
   assert.equal(vid?.kind, 'video');
   assert.equal(vid?.hostname, 'cloudflare-r2');
+  assert.equal(vid?.subtitle, '');
 
   const aud = parseRichUrl('/api/storage/file/uploads/uid1/posts/123-abc.mp3');
   assert.equal(aud?.kind, 'audio');
   assert.equal(aud?.hostname, 'cloudflare-r2');
+  assert.equal(aud?.subtitle, '');
 });
 
 test('canSharePostToStory and buildStoryFromPost enforce ownership, media fallback, and 280-char limit', () => {

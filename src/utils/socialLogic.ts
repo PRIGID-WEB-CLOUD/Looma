@@ -1045,6 +1045,27 @@ export function sanitizeUploadedFilenameTitle(filename: string): string {
   return normalized.slice(0, 120);
 }
 
+export function isInternalStorageHost(hostname: string | undefined | null): boolean {
+  if (!hostname) return false;
+  const lower = hostname.toLowerCase();
+  return (
+    lower === 'cloudflare-r2' ||
+    lower === 'r2-storage.local' ||
+    lower === 'uploaded-video' ||
+    lower === 'uploaded-audio' ||
+    lower === 'uploaded-image' ||
+    lower === 'media' ||
+    lower === 'audio' ||
+    lower === 'image' ||
+    lower.endsWith('.r2.dev') ||
+    lower.endsWith('.cloudflarestorage.com') ||
+    lower.includes('workers.dev') ||
+    lower.includes('run.app') ||
+    lower === 'localhost' ||
+    lower === '127.0.0.1'
+  );
+}
+
 export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUrl | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
@@ -1056,7 +1077,7 @@ export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUr
       kind: 'video',
       hostname: 'uploaded-video',
       displayTitle: safeCustomTitle || 'Uploaded Video',
-      subtitle: 'Embedded video clip',
+      subtitle: '',
     };
   }
   if (trimmed.startsWith('data:audio/')) {
@@ -1065,7 +1086,7 @@ export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUr
       kind: 'audio',
       hostname: 'uploaded-audio',
       displayTitle: safeCustomTitle || 'Uploaded Audio',
-      subtitle: 'Embedded audio track',
+      subtitle: '',
     };
   }
   if (trimmed.startsWith('data:image/')) {
@@ -1074,12 +1095,14 @@ export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUr
       kind: 'image',
       hostname: 'uploaded-image',
       displayTitle: safeCustomTitle || 'Uploaded Image',
-      subtitle: 'Image attachment',
+      subtitle: '',
     };
   }
 
   let parsed: URL;
-  const isInternalStorageUrl = trimmed.startsWith('/api/storage/file/');
+  const isInternalStorageUrl =
+    trimmed.startsWith('/api/storage/file/') ||
+    trimmed.startsWith('/api/storage/');
   try {
     parsed = isInternalStorageUrl
       ? new URL(trimmed, 'https://r2-storage.local')
@@ -1092,6 +1115,7 @@ export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUr
     ? 'cloudflare-r2'
     : parsed.hostname.replace(/^www\./, '');
   const pathnameLower = parsed.pathname.toLowerCase();
+  const isInternal = isInternalStorageUrl || isInternalStorageHost(parsed.hostname);
 
   const ytId = extractYouTubeVideoId(trimmed);
   if (ytId) {
@@ -1102,7 +1126,7 @@ export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUr
       embedUrl: `https://www.youtube-nocookie.com/embed/${ytId}`,
       thumbnailUrl: `https://img.youtube.com/vi/${ytId}/hqdefault.jpg`,
       displayTitle: safeCustomTitle || 'YouTube Video',
-      subtitle: `${hostname} · Interactive video embed`,
+      subtitle: 'YouTube',
     };
   }
 
@@ -1114,7 +1138,7 @@ export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUr
       hostname,
       embedUrl: `https://player.vimeo.com/video/${vimeoId}`,
       displayTitle: safeCustomTitle || 'Vimeo Video',
-      subtitle: `${hostname} · Interactive video embed`,
+      subtitle: 'Vimeo',
     };
   }
 
@@ -1124,7 +1148,7 @@ export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUr
       kind: 'video',
       hostname,
       displayTitle: safeCustomTitle || deriveTitleFromPath(parsed) || 'Video Clip',
-      subtitle: `${hostname} · Direct video playback`,
+      subtitle: isInternal ? '' : hostname,
     };
   }
 
@@ -1134,7 +1158,7 @@ export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUr
       kind: 'audio',
       hostname,
       displayTitle: safeCustomTitle || deriveTitleFromPath(parsed) || 'Audio Track',
-      subtitle: `${hostname} · Direct audio playback`,
+      subtitle: isInternal ? '' : hostname,
     };
   }
 
@@ -1144,7 +1168,7 @@ export function parseRichUrl(rawUrl: string, customTitle?: string): ParsedRichUr
       kind: 'image',
       hostname,
       displayTitle: safeCustomTitle || deriveTitleFromPath(parsed) || 'Image Link',
-      subtitle: `${hostname} · Image preview`,
+      subtitle: isInternal ? '' : hostname,
     };
   }
 
@@ -1805,15 +1829,18 @@ export function resolvePostMediaDescriptor(
         parsed.kind === 'youtube' ||
         parsed.kind === 'vimeo')
     ) {
+      const isInternal =
+        post.videoUrl.startsWith('/api/storage/') ||
+        isInternalStorageHost(parsed.hostname);
       return {
         postId: post.id,
         kind: parsed.kind,
         url: parsed.url,
         embedUrl: parsed.embedUrl,
         thumbnailUrl: parsed.thumbnailUrl,
-        title: parsed.displayTitle,
-        subtitle: parsed.subtitle,
-        hostname: parsed.hostname,
+        title: titleHint || parsed.displayTitle || `${post.authorName}'s video`,
+        subtitle: isInternal ? '' : parsed.subtitle,
+        hostname: isInternal ? 'media' : parsed.hostname,
       };
     }
   }
@@ -1821,13 +1848,20 @@ export function resolvePostMediaDescriptor(
   if (post.audioUrl) {
     const parsed = parseRichUrl(normalizeAssetUrl(post.audioUrl), titleHint);
     if (parsed && parsed.kind === 'audio') {
+      const isInternal =
+        post.audioUrl.startsWith('/api/storage/') ||
+        isInternalStorageHost(parsed.hostname);
       return {
         postId: post.id,
         kind: 'audio',
         url: parsed.url,
-        title: parsed.displayTitle,
-        subtitle: parsed.subtitle,
-        hostname: parsed.hostname,
+        title:
+          titleHint ||
+          (parsed.displayTitle && parsed.displayTitle !== 'Audio Track'
+            ? parsed.displayTitle
+            : `${post.authorName}'s audio`),
+        subtitle: isInternal ? '' : parsed.subtitle,
+        hostname: isInternal ? 'audio' : parsed.hostname,
       };
     }
   }
@@ -1835,13 +1869,20 @@ export function resolvePostMediaDescriptor(
   if (post.imageUrl && post.imageUrl.trim()) {
     const cleanImageUrl = normalizeAssetUrl(post.imageUrl.trim());
     const parsedImg = parseRichUrl(cleanImageUrl, titleHint);
+    const isInternal =
+      cleanImageUrl.startsWith('/api/storage/') ||
+      isInternalStorageHost(parsedImg?.hostname);
     return {
       postId: post.id,
       kind: 'image',
       url: cleanImageUrl,
-      title: titleHint || parsedImg?.displayTitle || `${post.authorName}'s photo`,
-      subtitle: parsedImg?.subtitle || `${post.category} photo`,
-      hostname: parsedImg?.hostname || 'media',
+      title:
+        titleHint ||
+        (parsedImg?.displayTitle && parsedImg.displayTitle !== 'Image Link'
+          ? parsedImg.displayTitle
+          : `${post.authorName}'s photo`),
+      subtitle: isInternal ? '' : (parsedImg?.subtitle || ''),
+      hostname: isInternal ? 'media' : (parsedImg?.hostname || 'media'),
     };
   }
 
@@ -1855,25 +1896,37 @@ export function resolvePostMediaDescriptor(
         parsed.kind === 'video' ||
         parsed.kind === 'audio')
     ) {
+      const isInternal = isInternalStorageHost(parsed.hostname);
       return {
         postId: post.id,
         kind: parsed.kind,
         url: parsed.url,
         embedUrl: parsed.embedUrl,
         thumbnailUrl: parsed.thumbnailUrl,
-        title: parsed.displayTitle,
-        subtitle: parsed.subtitle,
-        hostname: parsed.hostname,
+        title:
+          titleHint ||
+          (parsed.displayTitle &&
+          parsed.displayTitle !== 'Video Clip' &&
+          parsed.displayTitle !== 'Audio Track'
+            ? parsed.displayTitle
+            : `${post.authorName}'s ${parsed.kind}`),
+        subtitle: isInternal ? '' : parsed.subtitle,
+        hostname: isInternal ? 'media' : parsed.hostname,
       };
     }
     if (parsed && parsed.kind === 'image') {
+      const isInternal = isInternalStorageHost(parsed.hostname);
       return {
         postId: post.id,
         kind: 'image',
         url: parsed.url,
-        title: parsed.displayTitle || `${post.authorName}'s photo`,
-        subtitle: parsed.subtitle,
-        hostname: parsed.hostname,
+        title:
+          titleHint ||
+          (parsed.displayTitle && parsed.displayTitle !== 'Image Link'
+            ? parsed.displayTitle
+            : `${post.authorName}'s photo`),
+        subtitle: isInternal ? '' : parsed.subtitle,
+        hostname: isInternal ? 'media' : parsed.hostname,
       };
     }
   }

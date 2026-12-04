@@ -893,9 +893,14 @@ export function CreatePostModal({
                               <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                                 {parsedPreview.displayTitle}
                               </p>
-                              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                                {parsedPreview.subtitle}
-                              </p>
+                              {parsedPreview.subtitle &&
+                              !/cloudflare|r2\.dev|r2-storage|direct video|image preview/i.test(
+                                parsedPreview.subtitle
+                              ) ? (
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                  {parsedPreview.subtitle}
+                                </p>
+                              ) : null}
                             </div>
                             <Play className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" aria-hidden="true" />
                           </div>
@@ -926,9 +931,14 @@ export function CreatePostModal({
                             <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                               {parsedPreview.displayTitle}
                             </p>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                              {parsedPreview.subtitle}
-                            </p>
+                            {parsedPreview.subtitle &&
+                            !/cloudflare|r2\.dev|r2-storage|direct audio/i.test(
+                              parsedPreview.subtitle
+                            ) ? (
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                {parsedPreview.subtitle}
+                              </p>
+                            ) : null}
                           </div>
                         </div>
                         <audio src={parsedPreview.url} controls className="w-full" />
