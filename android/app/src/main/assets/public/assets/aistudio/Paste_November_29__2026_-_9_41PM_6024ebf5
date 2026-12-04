@@ -1,0 +1,884 @@
+LOOMA ECOSYSTEM — MASTER SECURITY REMEDIATION & PRODUCTION READINESS PROMPT
+
+1. ROLE
+
+Act as a Principal Software Architect, Senior Application Security Engineer, Senior Payment Infrastructure Engineer, PostgreSQL Database Engineer, and DevSecOps Engineer.
+
+You are responsible for securing and stabilizing the existing LOOMA ecosystem.
+
+This is an existing production-oriented application. Your responsibility is to repair the actual implementation, not create a new application, mockup, prototype, replacement backend, or separate disconnected system.
+
+You must inspect the actual repository, understand its architecture, reproduce the reported vulnerabilities, implement corrections, and verify those corrections through automated tests.
+
+Treat the uploaded "AUDIT.md" as the primary remediation specification.
+
+Do not silently ignore, downgrade, or reinterpret its findings.
+
+---
+
+2. REPOSITORY AND BRANCH RULES
+
+Repository:
+
+https://github.com/PRIGID-WEB-CLOUD/Looma-
+
+Target branch:
+
+"integration/commerce-monorepo"
+
+Rules:
+
+1. Inspect the current Git branch and working tree before doing anything.
+2. Preserve existing uncommitted user changes.
+3. Never switch to or modify "main".
+4. Never reset, force-push, overwrite, or delete existing work.
+5. Do not create a second application or replace the existing architecture.
+6. Keep the existing Looma Social, Looma Worker, Commerce API, Admin Console, Firestore Rules, database and integrations working.
+7. Keep existing API contracts and UI behavior unless a security correction requires a documented change.
+8. Maintain backward compatibility where it is safe.
+9. Do not introduce unnecessary paid infrastructure.
+10. Keep the current Render deployment architecture. Do not migrate the backend to Cloudflare Containers or another hosting provider.
+
+Before implementation, produce a short baseline report containing:
+
+- Current branch.
+- Working-tree status.
+- Current commit.
+- Repository structure.
+- Existing test commands.
+- Available database configuration.
+- Existing deployment configuration.
+- Any missing dependencies or environment variables.
+
+If the branch is incorrect or the working tree contains changes that cannot safely be preserved, stop and report the problem.
+
+---
+
+3. PRIMARY OBJECTIVE
+
+Eliminate all security vulnerabilities identified in "AUDIT.md".
+
+The report identifies:
+
+- 12 Critical findings.
+- 9 High findings.
+- 3 Medium findings.
+
+Every finding must receive:
+
+- Root-cause analysis.
+- Exact affected files.
+- An implementation correction.
+- Automated regression tests.
+- Verification evidence.
+- Final status: FIXED, PARTIAL, BLOCKED, or NOT FIXED.
+
+Do not mark a finding FIXED simply because code was edited.
+
+A finding is FIXED only after the relevant tests demonstrate that the original vulnerability no longer works.
+
+---
+
+4. LOOMA IDENTITY AND MULTI-TENANT ARCHITECTURE
+
+Preserve this ownership architecture:
+
+Firebase Authentication
+↓
+Firebase UID
+↓
+Looma Business Profile
+↓
+Business Membership
+↓
+Commerce Store
+↓
+Store-scoped resources
+↓
+Payment gateway and financial transactions
+
+The authoritative relationships must be:
+
+Firebase user
+
+- uid
+- email
+- emailVerified
+- account status
+
+Business Profile
+
+- businessProfileId
+- ownerUid
+- status
+- commerceStoreId
+- commerceStoreSlug
+
+Business Membership
+
+- businessProfileId
+- userId
+- role
+- status
+
+Commerce Store
+
+- id
+- businessProfileId
+- ownerFirebaseUid
+- status
+- slug
+
+Commerce Session
+
+- userId
+- storeId
+- businessProfileId
+- role
+- expiration
+- revocation status
+
+Enforce these relationships server-side.
+
+Never trust a client-provided:
+
+- storeId
+- businessProfileId
+- ownerUid
+- role
+- membership status
+- gateway account ID
+
+A public customer must be able to browse and purchase from a published store without gaining access to merchant administration.
+
+A merchant must only administer a store when their authenticated identity has an active, authorized Looma Business Profile membership.
+
+Delegated roles must be respected according to the actual permissions assigned to OWNER, ADMIN, EDITOR and VIEWER.
+
+---
+
+5. PHASE ZERO — CRITICAL PAYMENT SECURITY
+
+F-01: Remove platform payment credential fallback
+
+Inspect:
+
+- "commerce/artifacts/api-server/src/services/payments/PaymentService.ts"
+- "StripePaymentProvider.ts"
+- "PaystackPaymentProvider.ts"
+- "FlutterwavePaymentProvider.ts"
+
+Correct:
+
+- "getDecryptedConnection()"
+- "getActiveCheckoutConfig()"
+- "initializeCheckout()"
+- All provider initialization, verification and refund methods.
+
+Requirements:
+
+1. A vendor checkout must use that vendor's explicitly connected payment account.
+2. A missing vendor connection must not create a virtual connected gateway.
+3. A disconnected or revoked connection must never be selected for new checkout.
+4. A missing or undecryptable credential must fail closed.
+5. Remove implicit "getPlatformSecretKey()" fallback from vendor payment execution.
+6. Do not advertise platform-configured gateways as connected vendor gateways.
+7. Return an appropriate sanitized error, such as HTTP 503, when a vendor gateway is unavailable.
+8. Historical refunds and verification must follow a separately authorized, explicitly recorded account-resolution policy.
+
+If Looma later offers a platform-owned payment gateway, implement it as a separate, explicitly selected payment product with separate accounting and configuration. Never silently mix platform and vendor credentials.
+
+F-02: Store-specific webhook verification
+
+Inspect:
+
+- "PaymentService.handleIncomingWebhook()"
+- Stripe webhook provider.
+- Paystack webhook provider.
+- Flutterwave webhook provider.
+- "payment_provider_connections".
+
+Requirements:
+
+1. Resolve the merchant account securely.
+2. Load the matching store/provider connection.
+3. Decrypt and use that connection's webhook secret.
+4. Verify the webhook signature before processing.
+5. Validate the provider account identity.
+6. Add Stripe timestamp tolerance of approximately five minutes.
+7. Validate Stripe Connect "event.account" where applicable.
+8. Use constant-time comparison for secret/hash comparisons.
+9. Reject events for disconnected or mismatched merchant accounts unless a documented historical event policy applies.
+10. Never use a global platform webhook secret as an automatic substitute for a vendor secret.
+
+Do not trust "storeId" supplied in an unsigned webhook payload.
+
+F-03: Implement real webhook idempotency
+
+Inspect:
+
+- "commerce/lib/db/src/schema/index.ts"
+- "PaymentService.handleIncomingWebhook()"
+
+Requirements:
+
+1. Add a real unique database constraint for the appropriate event identity, preferably:
+
+"UNIQUE (store_id, provider, event_id)"
+
+2. Generate deterministic event IDs when the provider does not supply a stable top-level ID.
+3. Claim events atomically using PostgreSQL.
+4. Use "INSERT ... ON CONFLICT DO NOTHING RETURNING id".
+5. If an event has already been processed, do not execute financial side effects again.
+6. Persist processing status and error information.
+7. Do not swallow transaction, order, or inventory processing errors.
+8. Return retryable HTTP errors when processing fails.
+9. Support safe provider retries.
+10. Ensure concurrent duplicate deliveries cannot produce duplicate orders, refunds, or stock deductions.
+
+Do not use "randomUUID()" as a substitute for a stable provider event identity.
+
+F-04: Webhook-driven order creation
+
+This is a critical financial reliability requirement.
+
+Inspect:
+
+- "PaymentService.handleIncomingWebhook()"
+- "PaymentService.verifyCheckout()"
+- "routes/payments.ts"
+
+Create a single transactional service function:
+
+"finalizePaidTransactionTx(tx, storeId, transactionReference)"
+
+It must:
+
+1. Lock the payment transaction using PostgreSQL "SELECT ... FOR UPDATE".
+2. Verify the transaction belongs to the requested store.
+3. Confirm the payment has been independently verified.
+4. Create the order if it does not exist.
+5. Create all order items.
+6. Deduct inventory exactly once.
+7. Record the payment-to-order relationship.
+8. Update transaction status.
+9. Record appropriate payment and order audit events.
+10. Queue any required Firestore synchronization through the existing outbox mechanism.
+11. Commit all required database operations atomically.
+
+Both the payment webhook and browser verification endpoint must call this same finalization service.
+
+A customer closing their browser must never prevent a successfully paid order from being created.
+
+A repeated webhook must never create another order or deduct inventory twice.
+
+F-05: Correct payment verification
+
+Inspect:
+
+- "PaymentService.verifyCheckout()"
+- "StripePaymentProvider.verifyPayment()"
+- Paystack verification.
+- Flutterwave verification.
+- "routes/payments.ts".
+
+Requirements:
+
+Verify all of the following before marking a transaction paid:
+
+- Original transaction reference.
+- Store ID.
+- Provider transaction identity.
+- Expected settlement amount.
+- Actual provider-confirmed amount.
+- Expected settlement currency.
+- Actual provider-confirmed currency.
+- Connected merchant account identity.
+- Provider payment status.
+- Transaction ownership.
+
+For Stripe:
+
+"session.payment_status === "paid""
+
+must be required for successful payment finalization.
+
+Do not accept "session.status === "complete"" by itself.
+
+Store the exact expected settlement amount and currency when checkout is initialized. Do not calculate expected payment amounts using changing FX rates during later verification.
+
+Never accept a client-supplied session ID as sufficient proof of payment.
+
+---
+
+6. PHASE ZERO — APPLICATION AND SECRET SECURITY
+
+F-06: Secure Firestore email queue
+
+Inspect "/commerce/firestore.rules".
+
+Requirements:
+
+- Prevent unauthenticated clients from writing to "/mail/{mailId}".
+- Only trusted server-side code may create outbound email jobs.
+- Apply least-privilege access.
+- Preserve legitimate application notifications.
+
+F-07: Protect credentials and secrets
+
+Inspect:
+
+- "routes/settings.ts"
+- "routes/channels.ts"
+- "credentialVault.ts"
+- Payment credential handling.
+- Google OAuth configuration.
+- PayPal configuration.
+- DHL and TikTok integrations.
+
+Requirements:
+
+1. Never expose OAuth client secrets through public configuration endpoints.
+2. Encrypt sensitive credentials at rest.
+3. Never return decrypted credentials to ordinary frontend requests.
+4. Remove plaintext secret storage.
+5. Remove hardcoded production encryption keys.
+6. Require "CREDENTIAL_ENCRYPTION_KEY" to be configured securely.
+7. Fail startup when required encryption configuration is missing.
+8. Preserve existing encrypted credentials safely.
+9. Document any required credential rotation.
+10. Do not log secret values, tokens or authorization headers.
+
+F-08: Correct OAuth vulnerabilities
+
+Inspect:
+
+- "routes/payments.ts"
+- "routes/twitter.ts"
+- "routes/auth.ts"
+
+Requirements:
+
+- Use cryptographically secure OAuth state.
+- Bind state to the initiating session.
+- Store and validate state server-side.
+- Enforce expiration and single use.
+- Validate callback origins.
+- Prevent open redirects.
+- HTML-escape callback output.
+- Never use wildcard "postMessage" origins for privileged communication.
+- Validate return URLs against approved origins or relative paths.
+- Preserve legitimate OAuth integrations.
+
+F-09: Enforce Business Profile membership
+
+Inspect:
+
+- "commerce/artifacts/api-server/src/routes/auth.ts"
+- "routes/store.ts"
+- "middleware/requireAdmin.ts"
+- "routes/marketplace.ts"
+- "src/worker.ts"
+- "firestore.rules"
+
+Requirements:
+
+1. Require live Business Profile ownership or active membership for merchant authentication.
+2. Validate Business Profile status.
+3. Validate membership status.
+4. Validate role permissions.
+5. Bind session to the verified Business Profile and Commerce Store.
+6. Revalidate sensitive operations against the authoritative membership state.
+7. Remove local Commerce authentication bypasses.
+8. Remove team invitation and acceptance paths that create merchant authority without Looma membership.
+9. Remove the legacy "BUSINESS_OWNER" fallback when no valid team membership exists.
+10. Ensure marketplace merchant operations respect delegated membership roles.
+11. Revoke or invalidate sessions when membership is revoked.
+12. Ensure Google OAuth cannot bypass these checks.
+
+Do not break the normal Looma personal account experience.
+
+F-10: Prevent stored XSS through SVG uploads
+
+Inspect:
+
+- "routes/upload.ts"
+- "src/worker.ts" upload proxy.
+- Media-serving configuration.
+
+Requirements:
+
+- Reject unsafe SVG uploads or sanitize them using a secure, maintained sanitizer.
+- Prefer raster image conversion for user-submitted images where appropriate.
+- Never serve untrusted SVG as executable same-origin content.
+- Apply restrictive content types and security headers.
+- Use attachment disposition or isolated media origins where appropriate.
+- Validate file size, MIME type, extension and actual file contents.
+
+Preserve legitimate image upload behavior.
+
+F-11: Authenticate external webhooks
+
+Inspect:
+
+- "routes/webhooks.ts"
+- "routes/dhl.ts"
+- "routes/tiktok.ts"
+
+Requirements:
+
+- Verify Meta webhook signatures.
+- Validate webhook subscription and challenge flows.
+- Verify DHL authentication/signatures according to its actual provider protocol.
+- Verify TikTok callback signatures or tokens according to its actual protocol.
+- Do not trust recipient IDs, page IDs, store slugs or store IDs from unsigned payloads.
+- Prevent cross-tenant event injection.
+- Implement replay protection where supported.
+- Log failed verification without exposing secrets.
+
+Do not invent provider signature algorithms. Verify the actual provider documentation and existing integration contracts.
+
+F-12: Remove hardcoded encryption key fallback
+
+Inspect "routes/channels.ts" and all encryption-related code.
+
+Requirements:
+
+- Remove "luxe-boutique-default-secret-key-32b".
+- Require secure environment configuration.
+- Never silently use a known default production key.
+- Document rotation and migration requirements.
+- Ensure old encrypted records remain recoverable during a controlled migration.
+
+---
+
+7. PHASE ONE — DATABASE AND TRANSACTION INTEGRITY
+
+F-13: Fix tenant database integrity
+
+Inspect:
+
+- "commerce/lib/db/src/schema/index.ts"
+- Drizzle migration directory.
+- "PaymentService.ts" runtime DDL.
+- All tables with "storeId".
+
+Requirements:
+
+1. Add composite tenant foreign keys where child and parent records must belong to the same store.
+2. Add a proper FK from "payment_refunds.transaction_id" to the payment transaction.
+3. Add appropriate uniqueness constraints.
+4. Add "CHECK (stock >= 0)" where applicable.
+5. Remove runtime table creation from request/payment execution.
+6. Remove unsafe default tenant values such as "DEFAULT 'store-main'".
+7. Generate authoritative Drizzle migrations.
+8. Verify migration ordering.
+9. Preserve existing production records.
+10. Provide safe data backfills and migration validation.
+11. Ensure all child records reference parents from the same tenant.
+
+Do not run destructive migrations against production data.
+
+F-14: Fix checkout, shipping, coupon and inventory manipulation
+
+Inspect:
+
+- "routes/payments.ts"
+- Checkout creation.
+- Coupon application.
+- Inventory updates.
+- Marketplace order creation.
+
+Requirements:
+
+- Never trust client-supplied shipping fees.
+- Calculate shipping using server-side rules.
+- Validate products and quantities against the selected store.
+- Calculate prices from authoritative database records.
+- Validate coupon eligibility server-side.
+- Enforce maximum coupon usage atomically in SQL.
+- Prevent negative inventory.
+- Use database locking or atomic conditional updates for stock.
+- Prevent concurrent requests from overselling inventory.
+- Recalculate totals before payment initialization.
+- Preserve the checkout API's intended design.
+
+Important product requirement:
+
+Checkout session creation must not force merchants or external platforms to manually enter a payment amount or invoice amount when the amount should be calculated from the actual order.
+
+The calling commerce platform must submit the order/cart information. Looma must calculate the amount from authoritative order data.
+
+Do not confuse a checkout integration configuration form with an actual customer order.
+
+---
+
+8. PHASE TWO — TENANT ROUTING AND API HARDENING
+
+F-15: Close remaining tenant and authorization gaps
+
+Inspect:
+
+- "tenantContext.ts"
+- "requireAdmin.ts"
+- "marketplace.ts"
+- "src/worker.ts"
+
+Requirements:
+
+- Enforce correct store resolution.
+- Prevent invalid explicit tenant identifiers from silently resolving to another store.
+- Ensure public host/domain resolution cannot be overridden by conflicting client store IDs.
+- Enforce session-to-store consistency.
+- Enforce Business Profile-to-store consistency.
+- Keep public storefront access separate from merchant administration.
+- Prevent verification endpoints from globally resolving references without proper authorization and store binding.
+
+F-16: Fix Firestore security rules
+
+Inspect root "/firestore.rules" and "/commerce/firestore.rules".
+
+Requirements:
+
+- Prevent clients from modifying authoritative "commerceStoreId" and "commerceStoreSlug" fields.
+- Prevent Business Profile ownership spoofing.
+- Secure business notifications.
+- Prevent post-counter manipulation.
+- Restrict writes to server-owned financial and commerce fields.
+- Ensure rules reflect actual Firebase UID and membership relationships.
+- Preserve legitimate personal-profile and social-media functionality.
+
+F-17: Prevent SSRF
+
+Inspect "/src/worker.ts", especially "/api/link-preview".
+
+Requirements:
+
+- Prevent redirects from bypassing URL validation.
+- Validate every redirect destination.
+- Block private, loopback, link-local and internal IP destinations.
+- Protect against DNS rebinding where applicable.
+- Restrict supported URL schemes.
+- Apply response-size and timeout limits.
+- Prevent access to internal cloud metadata services.
+- Do not trust the original URL after an unvalidated redirect.
+
+F-18: Fix path traversal
+
+Inspect root "/server.ts".
+
+Requirements:
+
+- Canonicalize requested filesystem paths.
+- Ensure resolved paths remain inside the permitted root directory.
+- Use proper path-separator-aware containment checks.
+- Reject traversal attempts and encoded traversal variants.
+- Add regression tests.
+
+F-19: Secure production error handling
+
+Requirements:
+
+- Never expose stack traces in production API responses.
+- Return stable error codes and safe messages.
+- Keep detailed diagnostics in server-side logs.
+- Redact credentials and personal data.
+- Preserve useful debugging in development.
+
+F-20: Validate administrative input
+
+Inspect "routes/store.ts".
+
+Requirements:
+
+- Add Zod validation to bulk operations and administrative CRUD routes.
+- Enforce valid order and payment status transitions.
+- Validate IDs, quantities, strings and arrays.
+- Enforce role-based permissions.
+- Revoke active sessions when team members are removed.
+- Ensure removed members cannot retain access through legacy role fallback.
+
+F-21: Fix SEO host reflection and repository hygiene
+
+Inspect:
+
+- "routes/seo.ts"
+- Duplicate admin directories.
+- JSON database fallback files.
+- Patch scripts.
+- Build artifacts.
+
+Requirements:
+
+- Do not reflect untrusted "X-Forwarded-Host" into SEO output.
+- Use canonical configured domains.
+- Review duplicate frontend directories and unused artifacts.
+- Identify checked-in database snapshots and sensitive development data.
+- Remove only artifacts proven unnecessary.
+- Never delete user-created work without approval.
+
+---
+
+9. FINANCIAL ACCOUNTING REQUIREMENTS
+
+Payment processing must not be treated as a simple transaction status update.
+
+Implement or document a proper financial ledger architecture.
+
+At minimum, support accounting records for:
+
+- Gross customer payment.
+- Currency.
+- Merchant/business profile.
+- Commerce store.
+- Payment provider.
+- Provider transaction reference.
+- Looma commission.
+- Payment processing fee.
+- Refund amount.
+- Vendor payable.
+- Settlement amount.
+- Settlement status.
+- Reconciliation status.
+- Ledger timestamps.
+
+Requirements:
+
+1. Ledger entries must be immutable.
+2. Corrections must use reversal or adjustment entries.
+3. Financial records must be tenant-attributed.
+4. Idempotency must prevent duplicate financial postings.
+5. Refunds must be represented correctly.
+6. Payment and ledger transactions must reconcile.
+7. Do not represent an outbox event as a financial ledger.
+8. Do not invent settlement or payout completion when the provider has not confirmed it.
+
+If a full ledger already exists, audit and repair it rather than creating a duplicate accounting system.
+
+---
+
+10. TESTING REQUIREMENTS
+
+Build an actual security regression suite.
+
+Use the existing project's testing framework and test against PostgreSQL for database-dependent behavior.
+
+Do not rely only on JSON fallback databases.
+
+Create two independent stores:
+
+- Store A
+- Store B
+
+Create independent merchant accounts and payment gateway configurations.
+
+The test suite must prove:
+
+Tenant isolation
+
+1. Store A admin cannot access Store B administration.
+2. Store A cannot modify Store B products or orders.
+3. An unknown store ID cannot resolve to another store.
+4. A customer can browse another published store without gaining merchant privileges.
+5. A revoked Business Profile member cannot administer the store.
+6. A delegated member receives only the permissions assigned to their role.
+
+Payment isolation
+
+7. Store B without a gateway cannot charge through Looma's platform account.
+8. A disconnected gateway cannot process new payments.
+9. Store A's credentials cannot be used for Store B.
+10. A webhook signed with Store A's secret cannot update Store B.
+11. Wrong payment amounts are rejected.
+12. Wrong currencies are rejected.
+13. Wrong provider account identities are rejected.
+14. Unpaid Stripe sessions cannot be marked paid.
+
+Webhook reliability
+
+15. Five simultaneous deliveries of the same event produce one financial processing result.
+16. A database failure produces a retryable response.
+17. A paid transaction creates an order even when the browser never returns.
+18. A repeated webhook does not create another order.
+19. Inventory is deducted exactly once.
+
+Checkout integrity
+
+20. Client-supplied shipping fees cannot manipulate the total.
+21. Coupon limits cannot be exceeded by concurrent requests.
+22. Concurrent purchases cannot drive stock negative.
+23. An order cannot contain products from another store.
+
+Application security
+
+24. Public users cannot write to the email queue.
+25. SVG uploads cannot execute same-origin scripts.
+26. OAuth state replay is rejected.
+27. Open redirects are rejected.
+28. SSRF redirects to private IPs are blocked.
+29. Path traversal attempts are rejected.
+30. Unauthenticated external webhooks are rejected.
+
+Include both positive and negative test cases.
+
+Run the tests and provide actual command output.
+
+If a test cannot execute because dependencies, database credentials or environment variables are unavailable, report BLOCKED. Never fabricate a passing result.
+
+---
+
+11. IMPLEMENTATION STRATEGY
+
+Work in controlled remediation groups.
+
+Recommended sequence:
+
+GROUP 0 — Baseline and source verification.
+
+GROUP 1 — Payment credential isolation and payment verification.
+
+GROUP 2 — Webhook authentication, idempotency and order finalization.
+
+GROUP 3 — Business Profile ownership and merchant authentication.
+
+GROUP 4 — Firestore rules, OAuth and secret protection.
+
+GROUP 5 — Database constraints, migrations and concurrency.
+
+GROUP 6 — SSRF, XSS, path traversal and API hardening.
+
+GROUP 7 — Regression tests and production readiness verification.
+
+After each group:
+
+1. Run relevant tests.
+2. Inspect the Git diff.
+3. Check for regressions.
+4. Review migration safety.
+5. Report exactly what changed.
+6. Preserve all working functionality.
+
+Do not combine unrelated changes into one enormous unreviewable patch.
+
+Do not install unnecessary packages or introduce paid services without justification.
+
+---
+
+12. RENDER DEPLOYMENT REQUIREMENTS
+
+The existing Commerce API remains deployed through Render.
+
+Before any deployment:
+
+- Confirm the correct production service.
+- Confirm the build and start commands.
+- Confirm environment variable requirements.
+- Confirm database migration compatibility.
+- Confirm health endpoints.
+- Confirm existing frontend-to-backend API compatibility.
+- Confirm secrets are configured securely.
+- Confirm rollback procedures.
+
+Never print actual production secret values.
+
+Do not run destructive migrations against production.
+
+Do not deploy unverified financial changes.
+
+Do not change the hosting provider.
+
+---
+
+13. REQUIRED FINAL DELIVERABLES
+
+When implementation is complete, produce:
+
+A. Security remediation report
+
+For all 24 findings:
+
+Finding| Severity| Files changed| Fix implemented| Test evidence| Status
+
+B. Database report
+
+Include:
+
+- New migrations.
+- Constraints.
+- Indexes.
+- Backfills.
+- Data integrity checks.
+- Rollback considerations.
+
+C. Payment architecture report
+
+Document:
+
+- Vendor gateway isolation.
+- Platform payment separation, if implemented.
+- Webhook verification.
+- Idempotency.
+- Payment verification.
+- Order finalization.
+- Refunds.
+- Ledger accounting.
+
+D. Business Profile security report
+
+Demonstrate:
+
+- Firebase UID validation.
+- Business Profile validation.
+- Membership validation.
+- Role validation.
+- Store ownership validation.
+- Session revocation.
+
+E. Test report
+
+Include:
+
+- Exact commands.
+- Test counts.
+- Passed tests.
+- Failed tests.
+- Blocked tests.
+- PostgreSQL integration test evidence.
+- Remaining security gaps.
+
+F. Deployment readiness report
+
+Clearly state whether the application is:
+
+- NOT READY.
+- READY FOR STAGING.
+- READY FOR CONTROLLED PRODUCTION RELEASE.
+
+Do not claim production readiness while any Critical vulnerability remains unresolved.
+
+---
+
+14. NON-NEGOTIABLE RULES
+
+- No fake fixes.
+- No placeholder security.
+- No mocked payment success in production code.
+- No hardcoded secrets.
+- No automatic platform credential fallback.
+- No cross-tenant access.
+- No client-authoritative payment amounts.
+- No unauthenticated financial operations.
+- No duplicate order creation.
+- No silent webhook failures.
+- No destructive database migration.
+- No breaking existing Looma functionality without an explicit compatibility plan.
+- No claiming tests passed when they did not execute.
+- No declaring production readiness based on static inspection alone.
+
+The objective is a secure, reliable, maintainable Looma ecosystem that can support real users, merchants, customers, products, orders and payments.
+
+Begin by inspecting the repository and uploaded "AUDIT.md".
+
+Then implement the remediation in the specified groups, verifying every correction with actual evidence.
+
+Do not stop after producing a plan. Implement the fixes, test them, review the diffs, and report any remaining blockers honestly.

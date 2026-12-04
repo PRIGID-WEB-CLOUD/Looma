@@ -1268,6 +1268,14 @@ function mapUpstreamOrder(
     raw.shippingAddress && typeof raw.shippingAddress === 'object'
       ? (raw.shippingAddress as Record<string, unknown>)
       : {};
+  const storeObj =
+    raw.store && typeof raw.store === 'object'
+      ? (raw.store as Record<string, unknown>)
+      : raw.seller && typeof raw.seller === 'object'
+        ? (raw.seller as Record<string, unknown>)
+        : raw.storefront && typeof raw.storefront === 'object'
+          ? (raw.storefront as Record<string, unknown>)
+          : {};
   const rawItems = Array.isArray(raw.items) ? raw.items : [];
   const totalCents =
     typeof raw.totalCents === 'number'
@@ -1324,23 +1332,76 @@ function mapUpstreamOrder(
         : typeof shippingAddrObj.phone === 'string'
           ? shippingAddrObj.phone
           : undefined,
-    storeId: typeof raw.storeId === 'string' ? raw.storeId : fallbackStoreId,
-    storeName: typeof raw.storeName === 'string' ? raw.storeName : 'Storefront',
+    storeId:
+      typeof raw.storeId === 'string' && raw.storeId.trim()
+        ? raw.storeId.trim()
+        : typeof storeObj.id === 'string' && storeObj.id.trim()
+          ? storeObj.id.trim()
+          : fallbackStoreId,
+    storeName:
+      typeof raw.storeName === 'string' && raw.storeName.trim()
+        ? raw.storeName.trim()
+        : typeof storeObj.name === 'string' && storeObj.name.trim()
+          ? storeObj.name.trim()
+          : typeof storeObj.displayName === 'string' && storeObj.displayName.trim()
+            ? storeObj.displayName.trim()
+            : 'Storefront',
     storeLegalName:
-      typeof raw.storeLegalName === 'string' ? raw.storeLegalName : undefined,
+      typeof raw.storeLegalName === 'string' && raw.storeLegalName.trim()
+        ? raw.storeLegalName.trim()
+        : typeof storeObj.legalName === 'string' && storeObj.legalName.trim()
+          ? storeObj.legalName.trim()
+          : undefined,
     storeAddress:
-      typeof raw.storeAddress === 'string' ? raw.storeAddress : undefined,
+      typeof raw.storeAddress === 'string' && raw.storeAddress.trim()
+        ? raw.storeAddress.trim()
+        : typeof storeObj.address === 'string' && storeObj.address.trim()
+          ? storeObj.address.trim()
+          : typeof storeObj.location === 'string' && storeObj.location.trim()
+            ? storeObj.location.trim()
+            : undefined,
     storeEmail:
-      typeof raw.storeEmail === 'string' ? raw.storeEmail : undefined,
+      typeof raw.storeEmail === 'string' && raw.storeEmail.trim()
+        ? raw.storeEmail.trim()
+        : typeof storeObj.email === 'string' && storeObj.email.trim()
+          ? storeObj.email.trim()
+          : typeof storeObj.supportEmail === 'string' && storeObj.supportEmail.trim()
+            ? storeObj.supportEmail.trim()
+            : undefined,
     storePhone:
-      typeof raw.storePhone === 'string' ? raw.storePhone : undefined,
+      typeof raw.storePhone === 'string' && raw.storePhone.trim()
+        ? raw.storePhone.trim()
+        : typeof storeObj.phone === 'string' && storeObj.phone.trim()
+          ? storeObj.phone.trim()
+          : typeof storeObj.supportPhone === 'string' && storeObj.supportPhone.trim()
+            ? storeObj.supportPhone.trim()
+            : undefined,
     storeTaxId:
-      typeof raw.storeTaxId === 'string' ? raw.storeTaxId : undefined,
+      typeof raw.storeTaxId === 'string' && raw.storeTaxId.trim()
+        ? raw.storeTaxId.trim()
+        : typeof storeObj.taxId === 'string' && storeObj.taxId.trim()
+          ? storeObj.taxId.trim()
+          : typeof storeObj.tin === 'string' && storeObj.tin.trim()
+            ? storeObj.tin.trim()
+            : undefined,
     storeLogoUrl:
-      typeof raw.storeLogoUrl === 'string' ? raw.storeLogoUrl : undefined,
-    storeOwnerUid: typeof raw.storeOwnerUid === 'string' ? raw.storeOwnerUid : '',
+      typeof raw.storeLogoUrl === 'string' && raw.storeLogoUrl.trim()
+        ? raw.storeLogoUrl.trim()
+        : typeof storeObj.logoUrl === 'string' && storeObj.logoUrl.trim()
+          ? storeObj.logoUrl.trim()
+          : undefined,
+    storeOwnerUid:
+      typeof raw.storeOwnerUid === 'string' && raw.storeOwnerUid.trim()
+        ? raw.storeOwnerUid.trim()
+        : typeof storeObj.ownerUid === 'string' && storeObj.ownerUid.trim()
+          ? storeObj.ownerUid.trim()
+          : '',
     storeBusinessProfileId:
-      typeof raw.businessProfileId === 'string' ? raw.businessProfileId : undefined,
+      typeof raw.businessProfileId === 'string' && raw.businessProfileId.trim()
+        ? raw.businessProfileId.trim()
+        : typeof storeObj.businessProfileId === 'string' && storeObj.businessProfileId.trim()
+          ? storeObj.businessProfileId.trim()
+          : undefined,
     items: rawItems.map((entry) => {
       const item = (entry && typeof entry === 'object' ? entry : {}) as Record<string, unknown>;
       const unitCents =
@@ -1426,11 +1487,27 @@ function mapUpstreamOrder(
         ? shippingAddrObj.postalCode
         : undefined,
     supportEmail:
-      typeof raw.supportEmail === 'string' ? raw.supportEmail : undefined,
+      typeof raw.supportEmail === 'string' && raw.supportEmail.trim()
+        ? raw.supportEmail.trim()
+        : typeof storeObj.supportEmail === 'string' && storeObj.supportEmail.trim()
+          ? storeObj.supportEmail.trim()
+          : typeof storeObj.email === 'string' && storeObj.email.trim()
+            ? storeObj.email.trim()
+            : undefined,
     supportPhone:
-      typeof raw.supportPhone === 'string' ? raw.supportPhone : undefined,
+      typeof raw.supportPhone === 'string' && raw.supportPhone.trim()
+        ? raw.supportPhone.trim()
+        : typeof storeObj.supportPhone === 'string' && storeObj.supportPhone.trim()
+          ? storeObj.supportPhone.trim()
+          : typeof storeObj.phone === 'string' && storeObj.phone.trim()
+            ? storeObj.phone.trim()
+            : undefined,
     refundPolicy:
-      typeof raw.refundPolicy === 'string' ? raw.refundPolicy : undefined,
+      typeof raw.refundPolicy === 'string' && raw.refundPolicy.trim()
+        ? raw.refundPolicy.trim()
+        : typeof storeObj.refundPolicy === 'string' && storeObj.refundPolicy.trim()
+          ? storeObj.refundPolicy.trim()
+          : undefined,
     timeZone: typeof raw.timeZone === 'string' ? raw.timeZone : undefined,
     note: typeof raw.note === 'string' ? raw.note : '',
     createdAtMs: timestampToMs(raw.createdAt),
@@ -1867,6 +1944,14 @@ export async function saveMarketplaceStoreRecord(input: {
   country?: string;
   countryCode?: string;
   location?: string;
+  legalName?: string;
+  address?: string;
+  email?: string;
+  phone?: string;
+  taxId?: string;
+  supportEmail?: string;
+  supportPhone?: string;
+  refundPolicy?: string;
   verified: boolean;
   featured: boolean;
   isCreate: boolean;
@@ -1907,6 +1992,30 @@ export async function saveMarketplaceStoreRecord(input: {
   }
   if (input.location && input.location.trim()) {
     payload.location = input.location.trim().slice(0, 80);
+  }
+  if (input.legalName && input.legalName.trim()) {
+    payload.legalName = input.legalName.trim().slice(0, 120);
+  }
+  if (input.address && input.address.trim()) {
+    payload.address = input.address.trim().slice(0, 240);
+  }
+  if (input.email && input.email.trim()) {
+    payload.email = input.email.trim().slice(0, 120);
+  }
+  if (input.phone && input.phone.trim()) {
+    payload.phone = input.phone.trim().slice(0, 40);
+  }
+  if (input.taxId && input.taxId.trim()) {
+    payload.taxId = input.taxId.trim().slice(0, 60);
+  }
+  if (input.supportEmail && input.supportEmail.trim()) {
+    payload.supportEmail = input.supportEmail.trim().slice(0, 120);
+  }
+  if (input.supportPhone && input.supportPhone.trim()) {
+    payload.supportPhone = input.supportPhone.trim().slice(0, 40);
+  }
+  if (input.refundPolicy && input.refundPolicy.trim()) {
+    payload.refundPolicy = input.refundPolicy.trim().slice(0, 1000);
   }
   try {
     const ref = doc(db, 'marketplaceStores', id);
@@ -2061,6 +2170,16 @@ export async function createMarketplaceOrderRecord(input: {
   shippingCountryCode?: string;
   shippingState?: string;
   shippingPostalCode?: string;
+  supportEmail?: string;
+  supportPhone?: string;
+  refundPolicy?: string;
+  paymentProvider?: string;
+  paymentChannel?: string;
+  paymentReference?: string;
+  paymentLast4?: string;
+  paymentBrand?: string;
+  providerTransactionId?: string;
+  timeZone?: string;
   note: string;
 }): Promise<string> {
   const sanitizedProvidedId = (input.orderId || '')
@@ -2150,6 +2269,36 @@ export async function createMarketplaceOrderRecord(input: {
     }
     if (input.shippingPostalCode && input.shippingPostalCode.trim()) {
       orderDoc.shippingPostalCode = input.shippingPostalCode.trim().slice(0, 40);
+    }
+    if (input.supportEmail && input.supportEmail.trim()) {
+      orderDoc.supportEmail = input.supportEmail.trim().slice(0, 120);
+    }
+    if (input.supportPhone && input.supportPhone.trim()) {
+      orderDoc.supportPhone = input.supportPhone.trim().slice(0, 40);
+    }
+    if (input.refundPolicy && input.refundPolicy.trim()) {
+      orderDoc.refundPolicy = input.refundPolicy.trim().slice(0, 1000);
+    }
+    if (input.paymentProvider && input.paymentProvider.trim()) {
+      orderDoc.paymentProvider = input.paymentProvider.trim().slice(0, 40);
+    }
+    if (input.paymentChannel && input.paymentChannel.trim()) {
+      orderDoc.paymentChannel = input.paymentChannel.trim().slice(0, 40);
+    }
+    if (input.paymentReference && input.paymentReference.trim()) {
+      orderDoc.paymentReference = input.paymentReference.trim().slice(0, 120);
+    }
+    if (input.paymentLast4 && input.paymentLast4.trim()) {
+      orderDoc.paymentLast4 = input.paymentLast4.trim().slice(0, 10);
+    }
+    if (input.paymentBrand && input.paymentBrand.trim()) {
+      orderDoc.paymentBrand = input.paymentBrand.trim().slice(0, 40);
+    }
+    if (input.providerTransactionId && input.providerTransactionId.trim()) {
+      orderDoc.providerTransactionId = input.providerTransactionId.trim().slice(0, 120);
+    }
+    if (input.timeZone && input.timeZone.trim()) {
+      orderDoc.timeZone = input.timeZone.trim().slice(0, 80);
     }
     await setDoc(doc(db, 'marketplaceOrders', id), orderDoc);
     return id;

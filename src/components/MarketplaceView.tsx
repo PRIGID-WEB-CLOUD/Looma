@@ -153,6 +153,7 @@ import {
 } from '../utils/marketplaceLogic';
 import {
   clearPendingVerification,
+  enrichOrderWithStore,
   loadPendingVerification,
   savePendingVerification,
   shouldFallbackToLegacyFirestoreStore,
@@ -2457,7 +2458,7 @@ export function MarketplaceView({
             paymentMethod,
             paymentReference: createdOrder.paymentReference,
             couponCode: appliedCoupon?.code,
-            fullOrder: createdOrder,
+            fullOrder: enrichOrderWithStore(createdOrder, orderStore),
           });
           setBagItems([]);
           setCodConfirmed(false);
@@ -5959,6 +5960,7 @@ export function MarketplaceView({
 
       <OrderReceiptModal
         order={receiptOrder}
+        store={receiptOrder ? storesById[receiptOrder.storeId] || null : null}
         onClose={() => setReceiptOrder(null)}
       />
     </div>

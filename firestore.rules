@@ -639,14 +639,16 @@ service cloud.firestore {
           'verified', 'featured', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'id', 'slug', 'name', 'tagline', 'ownerUid', 'ownerHandle',
+          'id', 'slug', 'name', 'legalName', 'tagline', 'ownerUid', 'ownerHandle',
           'logoUrl', 'bannerUrl', 'category', 'currency', 'publishStatus',
           'externalStoreId', 'businessProfileId', 'country', 'countryCode', 'location',
+          'address', 'email', 'phone', 'taxId', 'supportEmail', 'supportPhone', 'refundPolicy',
           'verified', 'featured', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && isValidMarketplaceSlug(data.slug)
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 80
+        && (!('legalName' in data) || (data.legalName is string && data.legalName.size() <= 120))
         && data.tagline is string && data.tagline.size() <= 180
         && isValidId(data.ownerUid)
         && (isValidHandle(data.ownerHandle) || isValidMarketplaceSlug(data.ownerHandle))
@@ -660,6 +662,13 @@ service cloud.firestore {
         && (!('country' in data) || (data.country is string && data.country.size() <= 80))
         && (!('countryCode' in data) || (data.countryCode is string && data.countryCode.size() <= 10))
         && (!('location' in data) || (data.location is string && data.location.size() <= 80))
+        && (!('address' in data) || (data.address is string && data.address.size() <= 240))
+        && (!('email' in data) || (data.email is string && data.email.size() <= 120))
+        && (!('phone' in data) || (data.phone is string && data.phone.size() <= 40))
+        && (!('taxId' in data) || (data.taxId is string && data.taxId.size() <= 60))
+        && (!('supportEmail' in data) || (data.supportEmail is string && data.supportEmail.size() <= 120))
+        && (!('supportPhone' in data) || (data.supportPhone is string && data.supportPhone.size() <= 40))
+        && (!('refundPolicy' in data) || (data.refundPolicy is string && data.refundPolicy.size() <= 1000))
         && data.verified is bool
         && data.featured is bool
         && data.createdAt is timestamp
@@ -714,11 +723,15 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'buyerUid', 'buyerName', 'buyerEmail', 'storeId', 'storeName',
+          'storeLegalName', 'storeAddress', 'storeEmail', 'storePhone', 'storeTaxId', 'storeLogoUrl',
           'storeOwnerUid', 'storeBusinessProfileId',
           'items', 'subtotalCents', 'shippingCents', 'totalCents', 'currency',
           'paymentMethod', 'paymentStatus', 'status', 'shippingName', 'shippingPhone',
           'shippingAddress', 'shippingCity', 'shippingCountry', 'shippingCountryCode',
-          'shippingState', 'shippingPostalCode', 'note', 'createdAt', 'updatedAt'
+          'shippingState', 'shippingPostalCode',
+          'paymentProvider', 'paymentChannel', 'paymentReference', 'paymentLast4', 'paymentBrand', 'providerTransactionId',
+          'supportEmail', 'supportPhone', 'refundPolicy', 'timeZone',
+          'note', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.id)
         && isValidId(data.buyerUid)
@@ -726,6 +739,12 @@ service cloud.firestore {
         && data.buyerEmail is string && data.buyerEmail.size() <= 200
         && isValidId(data.storeId)
         && data.storeName is string && data.storeName.size() >= 1 && data.storeName.size() <= 80
+        && (!('storeLegalName' in data) || (data.storeLegalName is string && data.storeLegalName.size() <= 120))
+        && (!('storeAddress' in data) || (data.storeAddress is string && data.storeAddress.size() <= 240))
+        && (!('storeEmail' in data) || (data.storeEmail is string && data.storeEmail.size() <= 120))
+        && (!('storePhone' in data) || (data.storePhone is string && data.storePhone.size() <= 40))
+        && (!('storeTaxId' in data) || (data.storeTaxId is string && data.storeTaxId.size() <= 60))
+        && (!('storeLogoUrl' in data) || (data.storeLogoUrl is string && data.storeLogoUrl.size() <= 2000))
         && isValidId(data.storeOwnerUid)
         && (!('storeBusinessProfileId' in data) || isValidId(data.storeBusinessProfileId))
         && data.items is list && data.items.size() >= 1 && data.items.size() <= 25
@@ -745,6 +764,16 @@ service cloud.firestore {
         && (!('shippingCountryCode' in data) || (data.shippingCountryCode is string && data.shippingCountryCode.size() <= 10))
         && (!('shippingState' in data) || (data.shippingState is string && data.shippingState.size() <= 80))
         && (!('shippingPostalCode' in data) || (data.shippingPostalCode is string && data.shippingPostalCode.size() <= 40))
+        && (!('paymentProvider' in data) || (data.paymentProvider is string && data.paymentProvider.size() <= 40))
+        && (!('paymentChannel' in data) || (data.paymentChannel is string && data.paymentChannel.size() <= 40))
+        && (!('paymentReference' in data) || (data.paymentReference is string && data.paymentReference.size() <= 120))
+        && (!('paymentLast4' in data) || (data.paymentLast4 is string && data.paymentLast4.size() <= 10))
+        && (!('paymentBrand' in data) || (data.paymentBrand is string && data.paymentBrand.size() <= 40))
+        && (!('providerTransactionId' in data) || (data.providerTransactionId is string && data.providerTransactionId.size() <= 120))
+        && (!('supportEmail' in data) || (data.supportEmail is string && data.supportEmail.size() <= 120))
+        && (!('supportPhone' in data) || (data.supportPhone is string && data.supportPhone.size() <= 40))
+        && (!('refundPolicy' in data) || (data.refundPolicy is string && data.refundPolicy.size() <= 1000))
+        && (!('timeZone' in data) || (data.timeZone is string && data.timeZone.size() <= 80))
         && data.note is string && data.note.size() <= 400
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -1965,9 +1994,10 @@ service cloud.firestore {
             && incoming().featured == existing().featured
             && incoming().publishStatus in ['DRAFT', 'PUBLISHED']
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'slug', 'name', 'tagline', 'logoUrl', 'bannerUrl',
+              'slug', 'name', 'legalName', 'tagline', 'logoUrl', 'bannerUrl',
               'category', 'currency', 'publishStatus',
-              'country', 'countryCode', 'location', 'updatedAt'
+              'country', 'countryCode', 'location', 'address', 'email', 'phone',
+              'taxId', 'supportEmail', 'supportPhone', 'refundPolicy', 'updatedAt'
             ])
             && (!('businessProfileId' in existing()) || incoming().businessProfileId == existing().businessProfileId)
             && (!('externalStoreId' in existing()) || incoming().externalStoreId == existing().externalStoreId)

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Copy, Download, Printer, X } from 'lucide-react';
-import type { MarketplaceOrder } from '../types/marketplace';
+import type { MarketplaceOrder, MarketplaceStore } from '../types/marketplace';
 import {
   buildOrderReceiptData,
   buildPrintableReceiptHtml,
@@ -8,18 +8,20 @@ import {
 
 interface OrderReceiptModalProps {
   order: MarketplaceOrder | null;
+  store?: MarketplaceStore | null;
   onClose: () => void;
 }
 
 export const OrderReceiptModal: React.FC<OrderReceiptModalProps> = ({
   order,
+  store,
   onClose,
 }) => {
   const [copiedRef, setCopiedRef] = useState(false);
 
   if (!order) return null;
 
-  const receipt = buildOrderReceiptData(order);
+  const receipt = buildOrderReceiptData(order, store);
 
   const handleCopyRef = () => {
     const value = receipt.providerTransactionId || receipt.paymentReference || receipt.orderId;
@@ -31,7 +33,7 @@ export const OrderReceiptModal: React.FC<OrderReceiptModalProps> = ({
 
   const handleDownloadHtml = () => {
     try {
-      const html = buildPrintableReceiptHtml(order);
+      const html = buildPrintableReceiptHtml(order, store);
       const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');

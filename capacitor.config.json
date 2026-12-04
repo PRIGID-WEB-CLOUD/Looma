@@ -1,0 +1,6 @@
+{
+  "appId": "com.looma.app",
+  "appName": "Looma",
+  "webDir": "dist",
+  "bundledWebRuntime": false
+}

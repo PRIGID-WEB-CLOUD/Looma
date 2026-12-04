@@ -343,7 +343,62 @@ export interface FormattedOrderReceipt {
   currency: string;
 }
 
-export function buildOrderReceiptData(order: MarketplaceOrder): FormattedOrderReceipt {
+export function enrichOrderWithStore(
+  order: MarketplaceOrder,
+  store?: Partial<MarketplaceStore> | null,
+  businessProfile?: { logoUrl?: string; displayName?: string; location?: string } | null
+): MarketplaceOrder {
+  if (!store && !businessProfile) return order;
+  return {
+    ...order,
+    storeName:
+      order.storeName && order.storeName !== 'Storefront'
+        ? order.storeName
+        : store?.name || businessProfile?.displayName || order.storeName,
+    storeLegalName:
+      order.storeLegalName ||
+      store?.legalName ||
+      store?.name ||
+      businessProfile?.displayName,
+    storeAddress:
+      order.storeAddress ||
+      store?.address ||
+      store?.location ||
+      businessProfile?.location,
+    storeEmail:
+      order.storeEmail ||
+      store?.email ||
+      store?.supportEmail,
+    storePhone:
+      order.storePhone ||
+      store?.phone ||
+      store?.supportPhone,
+    storeTaxId:
+      order.storeTaxId ||
+      store?.taxId,
+    storeLogoUrl:
+      order.storeLogoUrl ||
+      store?.logoUrl ||
+      businessProfile?.logoUrl,
+    supportEmail:
+      order.supportEmail ||
+      store?.supportEmail ||
+      store?.email,
+    supportPhone:
+      order.supportPhone ||
+      store?.supportPhone ||
+      store?.phone,
+    refundPolicy:
+      order.refundPolicy ||
+      store?.refundPolicy,
+  };
+}
+
+export function buildOrderReceiptData(
+  rawOrder: MarketplaceOrder,
+  storeFallback?: Partial<MarketplaceStore> | null
+): FormattedOrderReceipt {
+  const order = storeFallback ? enrichOrderWithStore(rawOrder, storeFallback) : rawOrder;
   const currency = (order.currency || 'USD').toUpperCase();
   const shortCode = (order.id || '').slice(0, 8).toUpperCase() || 'ORDER';
   const timeZoneLabel = (order.timeZone || 'UTC').trim() || 'UTC';
@@ -524,8 +579,11 @@ export function buildOrderReceiptData(order: MarketplaceOrder): FormattedOrderRe
   };
 }
 
-export function buildPrintableReceiptHtml(order: MarketplaceOrder): string {
-  const data = buildOrderReceiptData(order);
+export function buildPrintableReceiptHtml(
+  order: MarketplaceOrder,
+  storeFallback?: Partial<MarketplaceStore> | null
+): string {
+  const data = buildOrderReceiptData(order, storeFallback);
   const rows = data.items
     .map(
       (item) => `

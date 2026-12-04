@@ -55,8 +55,11 @@ import {
   MarketplaceCheckoutView,
   type ConfirmedCheckoutOrderSummary,
 } from './MarketplaceCheckoutView';
+import {
+  enrichOrderWithStore,
+  shouldFallbackToLegacyFirestoreStore,
+} from '../utils/paymentHardeningLogic';
 import { OrderReceiptModal } from './OrderReceiptModal';
-import { shouldFallbackToLegacyFirestoreStore } from '../utils/paymentHardeningLogic';
 import { LoomaMapsProvider, ProductStoreLocationMap } from './MarketplaceMaps';
 import { VerifiedBadge } from './VerifiedBadge';
 
@@ -707,13 +710,11 @@ export function ProductDetailPage({
             paymentMethod,
             paymentReference: offlineRes.order.paymentReference,
             couponCode: appliedCoupon?.code,
-            fullOrder: {
-              ...offlineRes.order,
-              storeLogoUrl:
-                offlineRes.order.storeLogoUrl ||
-                detail.businessProfile?.logoUrl ||
-                detail.store.logoUrl,
-            },
+            fullOrder: enrichOrderWithStore(
+              offlineRes.order,
+              detail.store,
+              detail.businessProfile
+            ),
           });
           setCodConfirmed(false);
           setAppliedCoupon(null);
@@ -803,6 +804,9 @@ export function ProductDetailPage({
         storePhone: detail.store.phone,
         storeTaxId: detail.store.taxId,
         storeLogoUrl: detail.businessProfile?.logoUrl || detail.store.logoUrl,
+        supportEmail: detail.store.supportEmail || detail.store.email,
+        supportPhone: detail.store.supportPhone || detail.store.phone,
+        refundPolicy: detail.store.refundPolicy,
         storeOwnerUid:
           detail.businessProfile?.ownerUid || detail.store.ownerUid || detail.product.ownerUid || currentProfile.uid,
         storeBusinessProfileId: detail.businessProfile?.id || detail.store.businessProfileId,
@@ -835,6 +839,9 @@ export function ProductDetailPage({
         storePhone: detail.store.phone,
         storeTaxId: detail.store.taxId,
         storeLogoUrl: detail.businessProfile?.logoUrl || detail.store.logoUrl,
+        supportEmail: detail.store.supportEmail || detail.store.email,
+        supportPhone: detail.store.supportPhone || detail.store.phone,
+        refundPolicy: detail.store.refundPolicy,
         storeOwnerUid:
           detail.businessProfile?.ownerUid || detail.store.ownerUid || detail.product.ownerUid || currentProfile.uid,
         storeBusinessProfileId: detail.businessProfile?.id || detail.store.businessProfileId,
@@ -1054,6 +1061,7 @@ export function ProductDetailPage({
         />
         <OrderReceiptModal
           order={receiptOrder}
+          store={detail?.store || null}
           onClose={() => setReceiptOrder(null)}
         />
       </>
