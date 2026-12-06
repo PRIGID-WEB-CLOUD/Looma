@@ -514,9 +514,6 @@ export function ChatView({
   const [threadSearch, setThreadSearch] = useState('');
   const [showNewPicker, setShowNewPicker] = useState(false);
   const [pickerMode, setPickerMode] = useState<'direct' | 'group'>('direct');
-  const [selectedSenderIdentityId, setSelectedSenderIdentityId] = useState<string>(
-    activeBusinessProfile?.id || profile.uid
-  );
   const [directorySearch, setDirectorySearch] = useState('');
   const [onlineOnlyFilter, setOnlineOnlyFilter] = useState(false);
   const [groupTitle, setGroupTitle] = useState('');
@@ -595,34 +592,18 @@ export function ChatView({
   const isBusinessMode = resolvedMode === 'business';
   const activeIdentityKey = `${resolvedMode}:${activeBusinessProfile?.id || profile.uid}`;
 
-  const senderIdentityOptions = useMemo(() => {
+  const selectedSenderIdentity: SenderIdentityOption = useMemo(() => {
     const allOpts = buildSenderIdentityOptions(profile, memberships, knownBusinesses);
     if (isBusinessMode && activeBusinessProfile?.id) {
-      const matched = allOpts.filter(
+      const matchedBusiness = allOpts.find(
         (opt) =>
           opt.type === 'business' &&
           opt.businessProfileId === activeBusinessProfile.id
       );
-      return matched.length > 0 ? matched : allOpts;
+      if (matchedBusiness) return matchedBusiness;
     }
-    const personalOnly = allOpts.filter((opt) => opt.type === 'personal');
-    return personalOnly.length > 0 ? personalOnly : allOpts;
+    return allOpts.find((opt) => opt.type === 'personal') || allOpts[0];
   }, [activeBusinessProfile?.id, isBusinessMode, knownBusinesses, memberships, profile]);
-
-  const selectedSenderIdentity: SenderIdentityOption = useMemo(() => {
-    const matched = senderIdentityOptions.find(
-      (opt) => opt.id === selectedSenderIdentityId
-    );
-    return matched || senderIdentityOptions[0];
-  }, [selectedSenderIdentityId, senderIdentityOptions]);
-
-  useEffect(() => {
-    if (isBusinessMode && activeBusinessProfile?.id) {
-      setSelectedSenderIdentityId(activeBusinessProfile.id);
-    } else {
-      setSelectedSenderIdentityId(profile.uid);
-    }
-  }, [activeBusinessProfile?.id, isBusinessMode, profile.uid]);
 
   const prevIdentityKeyRef = useRef<string>(activeIdentityKey);
   useEffect(() => {
@@ -2899,46 +2880,9 @@ export function ChatView({
             </div>
           </header>
 
-          {/* Search, Sender Identity & Group Name Controls */}
+          {/* Search & Group Name Controls */}
           <div className="px-4 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/40 shrink-0">
             <div className="max-w-6xl mx-auto w-full space-y-3">
-              {pickerMode === 'direct' && senderIdentityOptions.length > 1 && (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                    Send message as:
-                  </span>
-                  {senderIdentityOptions.map((opt) => {
-                    const isSelected = selectedSenderIdentity.id === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setSelectedSenderIdentityId(opt.id)}
-                        aria-pressed={isSelected}
-                        className={`min-h-[36px] px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors ${
-                          isSelected
-                            ? 'bg-blue-600 text-white border-blue-600'
-                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
-                        }`}
-                      >
-                        <Avatar
-                          src={opt.avatarUrl}
-                          name={opt.displayName}
-                          shape={opt.type === 'business' ? 'business' : 'circle'}
-                          size="xs"
-                        />
-                        <span>
-                          {opt.displayName}{' '}
-                          <span className="opacity-75 font-normal">
-                            (@{opt.type === 'business' ? opt.slug : opt.handle})
-                          </span>
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
                 <div className="relative flex-1">
                   <Search

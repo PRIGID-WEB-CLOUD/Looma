@@ -85,14 +85,16 @@ export function NormalPlatformLayout({
   children,
 }: NormalPlatformLayoutProps) {
   const isMessagesFullScreen = activeTab === 'messages';
+  const isCommentsFullScreen = activeTab === 'post-comments';
+  const isViewportLockedFullScreen =
+    isMessagesFullScreen || isCommentsFullScreen;
   const isMessageProfileFullScreen =
     activeTab === 'public-profile' && publicProfileReturnTab === 'messages';
   const isMarketplaceFullScreen =
     activeTab === 'marketplace' || activeTab === 'product-detail';
-  const isFullWidthStage =
-    activeTab === 'search' || activeTab === 'post-comments';
+  const isFullWidthStage = activeTab === 'search';
   const hideWorkspaceRail =
-    isMessagesFullScreen ||
+    isViewportLockedFullScreen ||
     isMessageProfileFullScreen ||
     isMarketplaceFullScreen ||
     isFullWidthStage;
@@ -101,7 +103,7 @@ export function NormalPlatformLayout({
     <div
       data-platform-mode="normal"
       className={
-        isMessagesFullScreen
+        isViewportLockedFullScreen
           ? 'h-[100dvh] overflow-hidden flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors looma-stage-enter'
           : 'min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 pb-20 md:pb-10 transition-colors looma-stage-enter'
       }
@@ -190,7 +192,7 @@ export function NormalPlatformLayout({
 
       <main
         className={
-          isMessagesFullScreen
+          isViewportLockedFullScreen
             ? 'flex-1 min-h-0 w-full flex flex-col overflow-hidden'
             : isMarketplaceFullScreen || isMessageProfileFullScreen || isFullWidthStage
               ? 'w-full flex-1 min-w-0'
@@ -365,7 +367,7 @@ export function NormalPlatformLayout({
 
         <div
           className={
-            isMessagesFullScreen
+            isViewportLockedFullScreen
               ? 'w-full flex-1 min-h-0 flex flex-col pb-14 md:pb-0'
               : isMarketplaceFullScreen || isFullWidthStage
                 ? 'w-full flex-1 min-w-0'

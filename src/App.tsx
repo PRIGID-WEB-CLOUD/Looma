@@ -1913,7 +1913,7 @@ function AppContent({ store }: { store: ReturnType<typeof useSocialStore> }) {
 
           {effectiveBusinessTab === 'post-comments' && (
             <Suspense fallback={<RouteSkeleton variant="feed" />}>
-              <div className="max-w-3xl mx-auto px-4 md:px-6 py-5 md:py-7">
+              <div className="w-full max-w-3xl mx-auto flex-1 min-h-0 flex flex-col px-4 md:px-6 py-4 md:py-6 overflow-hidden">
                 <CommentThreadView
                   post={activeCommentPost}
                   comments={
@@ -2339,7 +2339,7 @@ function AppContent({ store }: { store: ReturnType<typeof useSocialStore> }) {
 
           {activeTab === 'post-comments' && (
             <Suspense fallback={<RouteSkeleton variant="feed" />}>
-              <div className="max-w-3xl mx-auto px-4 md:px-6 py-5 md:py-7">
+              <div className="w-full max-w-3xl mx-auto flex-1 min-h-0 flex flex-col px-4 md:px-6 py-4 md:py-6 overflow-hidden">
                 <CommentThreadView
                   post={activeCommentPost}
                   comments={

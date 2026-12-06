@@ -77,7 +77,6 @@ export function CommentThreadView({
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [preferPersonalComment, setPreferPersonalComment] = useState(false);
 
   useEffect(() => {
     if (!post?.id) return;
@@ -89,13 +88,10 @@ export function CommentThreadView({
     [comments, sortOrder]
   );
 
-  const eligibleBusiness =
+  const actingBusiness =
     canCommentAsBusiness && platformMode === 'business' && activeBusinessProfile
       ? activeBusinessProfile
       : null;
-
-  const actingBusiness =
-    eligibleBusiness && !preferPersonalComment ? eligibleBusiness : null;
 
   const canModifyComment = (cmt: PostComment): boolean => {
     if (cmt.authorId === currentProfile.uid || cmt.actorUid === currentProfile.uid) {
@@ -179,7 +175,7 @@ export function CommentThreadView({
 
   if (!post) {
     return (
-      <section aria-label="Post Comments" className="max-w-3xl mx-auto space-y-4">
+      <section aria-label="Post Comments" className="w-full max-w-3xl mx-auto flex-1 min-h-0 flex flex-col gap-4 overflow-y-auto">
         <button
           type="button"
           onClick={onBack}
@@ -355,10 +351,11 @@ export function CommentThreadView({
   return (
     <section
       aria-label="Full-Screen Comment Thread"
-      className="max-w-3xl mx-auto space-y-5"
+      data-testid="comment-thread-page"
+      className="w-full max-w-3xl mx-auto flex-1 min-h-0 flex flex-col gap-3 sm:gap-4 overflow-hidden"
     >
       {/* Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 shrink-0">
         <button
           type="button"
           onClick={onBack}
@@ -393,7 +390,7 @@ export function CommentThreadView({
       </div>
 
       {/* Pinned Original Post Summary */}
-      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 flex items-start gap-4">
+      <div className="shrink-0 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3.5 sm:p-4 flex items-start gap-3.5 sm:gap-4">
         <button
           type="button"
           onClick={() => onOpenAuthor?.(post)}
@@ -411,7 +408,7 @@ export function CommentThreadView({
               </span>
             </div>
             {post.caption && (
-              <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 mt-1.5 line-clamp-3 leading-relaxed">
+              <p className="text-xs sm:text-sm text-slate-700 dark:text-slate-200 mt-1 line-clamp-2 sm:line-clamp-3 leading-relaxed">
                 {post.caption}
               </p>
             )}
@@ -422,15 +419,42 @@ export function CommentThreadView({
           <img
             src={normalizeAssetUrl(post.imageUrl)}
             alt="Post attachment thumbnail"
-            className="w-16 h-16 rounded-2xl object-cover shrink-0 border border-slate-200 dark:border-slate-800"
+            className="w-14 h-14 sm:w-16 sm:h-16 rounded-2xl object-cover shrink-0 border border-slate-200 dark:border-slate-800"
           />
+        )}
+      </div>
+
+      {/* Threaded Comments List */}
+      <div
+        data-testid="comment-thread-scroll-container"
+        className="flex-1 min-h-0 overflow-y-auto overscroll-contain rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-5"
+      >
+        {threadNodes.length === 0 ? (
+          <div className="py-10 text-center space-y-2">
+            <MessageCircle className="w-7 h-7 text-slate-400 mx-auto" aria-hidden="true" />
+            <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+              No comments yet
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Start the discussion below.
+            </p>
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 dark:divide-slate-800 space-y-4">
+            {threadNodes.map((node) => (
+              <div key={node.comment.id} className="pt-4 first:pt-0 space-y-2">
+                {renderCommentRow(node.comment, false)}
+                {node.replies.map((reply) => renderCommentRow(reply, true))}
+              </div>
+            ))}
+          </div>
         )}
       </div>
 
       {error && (
         <div
           role="alert"
-          className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300"
+          className="shrink-0 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-xs text-rose-700 dark:text-rose-300"
         >
           {error}
         </div>
@@ -439,7 +463,8 @@ export function CommentThreadView({
       {/* Composer */}
       <form
         onSubmit={handleSubmitComment}
-        className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3"
+        data-testid="comment-composer-card"
+        className="shrink-0 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3.5 sm:p-4 space-y-2.5 sm:space-y-3"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
           <span>
@@ -450,41 +475,7 @@ export function CommentThreadView({
                 : `${currentProfile.displayName} (@${currentProfile.handle})`}
             </strong>
           </span>
-          <div className="flex items-center gap-2">
-            {eligibleBusiness && (
-              <div
-                role="group"
-                aria-label="Comment identity"
-                className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
-              >
-                <button
-                  type="button"
-                  aria-pressed={!preferPersonalComment}
-                  onClick={() => setPreferPersonalComment(false)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
-                    !preferPersonalComment
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  Business
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={preferPersonalComment}
-                  onClick={() => setPreferPersonalComment(true)}
-                  className={`px-2 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
-                    preferPersonalComment
-                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-2xs'
-                      : 'text-slate-600 dark:text-slate-400'
-                  }`}
-                >
-                  Personal
-                </button>
-              </div>
-            )}
-            <span className="tabular-nums">{comments.length} comments</span>
-          </div>
+          <span className="tabular-nums">{comments.length} comments</span>
         </div>
 
         {replyTo && (
@@ -533,30 +524,6 @@ export function CommentThreadView({
           </button>
         </div>
       </form>
-
-      {/* Threaded Comments List */}
-      <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-5">
-        {threadNodes.length === 0 ? (
-          <div className="py-10 text-center space-y-2">
-            <MessageCircle className="w-7 h-7 text-slate-400 mx-auto" aria-hidden="true" />
-            <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">
-              No comments yet
-            </p>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Start the discussion above.
-            </p>
-          </div>
-        ) : (
-          <div className="divide-y divide-slate-100 dark:divide-slate-800 space-y-4">
-            {threadNodes.map((node) => (
-              <div key={node.comment.id} className="pt-4 first:pt-0 space-y-2">
-                {renderCommentRow(node.comment, false)}
-                {node.replies.map((reply) => renderCommentRow(reply, true))}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
     </section>
   );
 }

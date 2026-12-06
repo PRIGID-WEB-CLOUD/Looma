@@ -121,20 +121,16 @@ export function CreatePostModal({
   const [submitting, setSubmitting] = useState(false);
   const [gifPickerOpen, setGifPickerOpen] = useState(false);
   const [identitySwitchWarning, setIdentitySwitchWarning] = useState(false);
-  const [preferPersonalAuthor, setPreferPersonalAuthor] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const prevAuthorKeyRef = useRef<string>('');
 
-  const eligibleBusinessAuthor =
-    canPublishAsBusiness && activeBusinessProfile ? activeBusinessProfile : null;
   const activeBusinessAuthor =
-    eligibleBusinessAuthor && !preferPersonalAuthor ? eligibleBusinessAuthor : null;
+    canPublishAsBusiness && activeBusinessProfile ? activeBusinessProfile : null;
 
   const currentAuthorKey = activeBusinessAuthor ? `biz:${activeBusinessAuthor.id}` : `user:${profile.uid}`;
 
   useEffect(() => {
     if (!open) {
-      setPreferPersonalAuthor(false);
       prevAuthorKeyRef.current = currentAuthorKey;
       setIdentitySwitchWarning(false);
       return;
@@ -569,40 +565,6 @@ export function CreatePostModal({
                     </p>
                   </div>
                 </div>
-
-                {eligibleBusinessAuthor && (
-                  <div
-                    role="group"
-                    aria-label="Posting identity"
-                    data-testid="post-identity-toggle"
-                    className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shrink-0"
-                  >
-                    <button
-                      type="button"
-                      aria-pressed={!preferPersonalAuthor}
-                      onClick={() => setPreferPersonalAuthor(false)}
-                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                        !preferPersonalAuthor
-                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      Business
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={preferPersonalAuthor}
-                      onClick={() => setPreferPersonalAuthor(true)}
-                      className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
-                        preferPersonalAuthor
-                          ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                      }`}
-                    >
-                      Personal
-                    </button>
-                  </div>
-                )}
               </div>
 
               {identitySwitchWarning && (
