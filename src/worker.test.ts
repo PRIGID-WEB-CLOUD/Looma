@@ -2371,3 +2371,134 @@ test('Worker /api/feed/ad and /api/feed/ad/event use LOOMA_ADS_SERVICE binding, 
   const failOpenJson = (await failOpenRes.json()) as { filled: boolean; ads: unknown[] };
   assert.deepEqual(failOpenJson, { filled: false, ads: [] });
 });
+
+test('Worker mobile auth handoff endpoints require verified Firebase JWT, seal AES-GCM tokens, enforce state match, and reject replay', async () => {
+  const originalFetch = globalThis.fetch;
+  clearJwkCacheForTests();
+
+  const authFixture = await setupAuthFixture('mobile_user_1', true);
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('securetoken@system.gserviceaccount.com')) {
+      return new Response(JSON.stringify({ keys: [authFixture.publicJwk] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=300' },
+      });
+    }
+    if (url.includes('accounts:lookup')) {
+      return new Response(
+        JSON.stringify({
+          users: [{ localId: 'mobile_user_1', email: 'mobile_user_1@looma.app', emailVerified: true }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('Not found', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const app = createWorkerApp();
+    const env: WorkerEnv = {
+      FIREBASE_PROJECT_ID: authFixture.projectId,
+      FIREBASE_API_KEY: 'test-firebase-api-key',
+      CALLS_STATE_SECRET: 'mobile-auth-test-secret-key',
+    };
+    const state = '11223344556677889900aabbccddeeff';
+
+    // 1. Unauthenticated create is rejected with 401
+    const unauthRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/auth/mobile-handoff/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.201' },
+        body: JSON.stringify({ provider: 'google', state, idToken: 'google-id-token' }),
+      }),
+      env
+    );
+    assert.equal(unauthRes.status, 401);
+
+    // 2. Authenticated create returns sealed AES-GCM handoff token
+    const createRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/auth/mobile-handoff/create', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authFixture.token}`,
+          'CF-Connecting-IP': '198.51.100.201',
+        },
+        body: JSON.stringify({
+          provider: 'google',
+          state,
+          idToken: 'google-oidc-id-token-123',
+          accessToken: 'google-access-token-456',
+        }),
+      }),
+      env
+    );
+    assert.equal(createRes.status, 200);
+    assert.equal(createRes.headers.get('cache-control'), 'no-store');
+    const createJson = (await createRes.json()) as { ok: boolean; handoff: string; expiresIn: number };
+    assert.equal(createJson.ok, true);
+    assert.equal(createJson.expiresIn, 120);
+    assert.ok(createJson.handoff.length > 48);
+    assert.ok(!createJson.handoff.includes('google-oidc-id-token-123'));
+
+    // 3. Exchange rejects mismatched state
+    const badStateRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/auth/mobile-handoff/exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.202' },
+        body: JSON.stringify({
+          handoff: createJson.handoff,
+          state: 'ffeeddccbbaa00998877665544332211',
+        }),
+      }),
+      env
+    );
+    assert.equal(badStateRes.status, 403);
+
+    // 4. Exchange succeeds with matching state
+    const exchangeRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/auth/mobile-handoff/exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.202' },
+        body: JSON.stringify({
+          handoff: createJson.handoff,
+          state,
+        }),
+      }),
+      env
+    );
+    assert.equal(exchangeRes.status, 200);
+    assert.equal(exchangeRes.headers.get('cache-control'), 'no-store');
+    const exchangeJson = (await exchangeRes.json()) as {
+      ok: boolean;
+      provider: string;
+      idToken: string;
+      accessToken: string;
+    };
+    assert.deepEqual(exchangeJson, {
+      ok: true,
+      provider: 'google',
+      idToken: 'google-oidc-id-token-123',
+      accessToken: 'google-access-token-456',
+    });
+
+    // 5. Replaying the same handoff is rejected with 409
+    const replayRes = await app.fetch(
+      new Request('https://looma.prigidcollection.workers.dev/api/auth/mobile-handoff/exchange', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.202' },
+        body: JSON.stringify({
+          handoff: createJson.handoff,
+          state,
+        }),
+      }),
+      env
+    );
+    assert.equal(replayRes.status, 409);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearJwkCacheForTests();
+  }
+});
+

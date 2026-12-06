@@ -1,1 +1,0 @@
-import"./src-DwKfE1lg.js";import{n as e,t}from"./vendor-react-DErszoFW.js";import{t as n}from"./AdminApp-DeytFF2J.js";var r=e(),i=t();(0,r.createRoot)(document.getElementById(`root`)).render((0,i.jsx)(n,{}));

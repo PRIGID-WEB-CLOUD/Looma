@@ -22,6 +22,7 @@ import {
 } from 'firebase/firestore';
 import {
   auth,
+  completePendingNativeMobileAuth,
   db,
   deleteCurrentAuthUser,
   handleFirestoreError,
@@ -1548,6 +1549,13 @@ export function useSocialStore() {
 
   // Auth listener & Firestore bootstrapping
   useEffect(() => {
+    void completePendingNativeMobileAuth().catch((err) => {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to finish mobile sign-in.';
+      setAuthError(msg);
+    });
     const unsub = onAuthStateChanged(auth, async (user) => {
       if (user) {
         if (!user.emailVerified) {

@@ -123,6 +123,10 @@ import {
   type LoomaAdEventTokenPayload,
   type ServedAd,
 } from './utils/adFeedLogic.ts';
+import {
+  openMobileAuthHandoff,
+  sealMobileAuthHandoff,
+} from './utils/mobileAuthHandoff.ts';
 
 export interface WorkerEnv {
   ASSETS?: Fetcher;
@@ -217,6 +221,7 @@ interface UploadTicketPayload {
 const rateLimiter = new InMemoryRateLimiter();
 const adEventReplayGuard = new AdEventReplayGuard(10_000);
 const consumedUploadTickets = new Map<string, number>();
+const consumedMobileAuthHandoffs = new Map<string, number>();
 const recentCallSessionCache = new Map<
   string,
   {
@@ -620,6 +625,103 @@ export function createWorkerApp() {
       ok: true,
       profileType: 'personal',
       profileId: authUser.uid,
+    });
+  });
+
+  // --- Mobile Native App Auth Handoff Endpoints (AES-256-GCM Sealed, Short-Lived) ---
+  app.post('/api/auth/mobile-handoff/create', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const rate = rateLimiter.check(`mobile-auth-create:${getRateLimitClientKey(c)}`, 20, 60_000);
+    if (!rate.allowed) {
+      return c.json({ error: 'Too many sign-in attempts. Please wait a moment.' }, 429);
+    }
+
+    const header = c.req.header('authorization') || '';
+    const match = header.match(/^Bearer\s+(.+)$/i);
+    if (!match) {
+      return c.json({ error: 'Authentication token required.' }, 401);
+    }
+
+    const fb = getFirebaseSettings(c.env);
+    try {
+      await verifyFirebaseIdTokenCrypto(match[1].trim(), {
+        expectedProjectId: fb.projectId,
+        firebaseApiKey: fb.apiKey,
+        requireVerifiedEmail: false,
+        checkAccountActive: Boolean(fb.apiKey),
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Invalid authentication token.' },
+        401
+      );
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      provider?: unknown;
+      state?: unknown;
+      idToken?: unknown;
+      accessToken?: unknown;
+    };
+
+    try {
+      const secret = await deriveHmacSecret(c.env, 'mobile-auth-handoff');
+      const sealed = await sealMobileAuthHandoff(
+        {
+          provider: body.provider,
+          state: body.state,
+          idToken: body.idToken,
+          accessToken: body.accessToken,
+        },
+        secret
+      );
+      return c.json({
+        ok: true,
+        handoff: sealed.handoff,
+        expiresIn: sealed.expiresIn,
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'Invalid mobile auth handoff payload.' },
+        400
+      );
+    }
+  });
+
+  app.post('/api/auth/mobile-handoff/exchange', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const rate = rateLimiter.check(`mobile-auth-exchange:${getRateLimitClientKey(c)}`, 20, 60_000);
+    if (!rate.allowed) {
+      return c.json({ error: 'Too many sign-in attempts. Please wait a moment.' }, 429);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      handoff?: unknown;
+      state?: unknown;
+    };
+
+    const secret = await deriveHmacSecret(c.env, 'mobile-auth-handoff');
+    const opened = await openMobileAuthHandoff(body.handoff, body.state, secret);
+    if (!opened.ok) {
+      return c.json({ error: opened.error }, 403);
+    }
+
+    const nowMs = Date.now();
+    for (const [jti, expMs] of consumedMobileAuthHandoffs.entries()) {
+      if (expMs <= nowMs) {
+        consumedMobileAuthHandoffs.delete(jti);
+      }
+    }
+    if (consumedMobileAuthHandoffs.has(opened.jti)) {
+      return c.json({ error: 'Mobile sign-in handoff has already been used.' }, 409);
+    }
+    consumedMobileAuthHandoffs.set(opened.jti, nowMs + 180_000);
+
+    return c.json({
+      ok: true,
+      provider: opened.provider,
+      ...(opened.idToken ? { idToken: opened.idToken } : {}),
+      ...(opened.accessToken ? { accessToken: opened.accessToken } : {}),
     });
   });
 
